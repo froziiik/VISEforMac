@@ -190,7 +190,7 @@ void test_story_flow_layout() {
 
         // Place a large unused thread_local buffer so the test binary's static PE TLS
         // block (gs:[0x58][0]) safely covers offset +0x1478 without touching CRT TLS.
-        static thread_local alignas(16) uint8_t g_story_tls_pad[0x4000]{};
+        alignas(16) static thread_local uint8_t g_story_tls_pad[0x4000]{};
         volatile uint8_t touch_tls = g_story_tls_pad[0];
         (void)touch_tls;
         const auto tls_slots = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58));

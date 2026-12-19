@@ -7,7 +7,7 @@ Builds <OutDir>\VISE-Runner-Bundle-<Version>-windows-x64.zip containing the
 1-click Windows installer (Install-VISE.cmd), xinput1_4.dll proxy adapter,
 vise_core.dll, ViceHook.dll compatibility bridge, build profile and native map
 catalog, built-in plugins (vise-menu.asi, vise-vfs.asi, vise-mnk.asi,
-vise-luau.asi, hello.asi), starter scripts & shared libraries, default
+vise-textures.asi, vise-luau.asi, hello.asi), starter scripts & shared libraries, default
 vise.ini, vise-bundle.json manifest, runner integration README and docs,
 licenses, and SHA256SUMS.txt.
 Verifies PE32+ x64 headers on all packaged binaries and validates the archive
@@ -31,6 +31,8 @@ param(
     [switch]$IncludeVfs = $true,
 
     [switch]$IncludeMnk = $true,
+
+    [switch]$IncludeTextures = $true,
 
     [switch]$IncludeViceHook = $true,
 
@@ -169,6 +171,7 @@ $includeLuauBool     = [bool]$IncludeLuau
 $includeMenuBool     = [bool]$IncludeMenu
 $includeVfsBool      = [bool]$IncludeVfs
 $includeMnkBool      = [bool]$IncludeMnk
+$includeTexturesBool = [bool]$IncludeTextures
 $includeViceHookBool = [bool]$IncludeViceHook
 $bundledKeroseneVersion = ''
 
@@ -523,6 +526,25 @@ if ($includeMnkBool) {
         Write-Warning "vise-mnk.asi not found at '$mnkPluginPath'; omitting from runner bundle."
     }
 }
+if ($includeTexturesBool) {
+    $texturesPluginPath = Join-Path $BuildRoot "plugins/vise-textures/$Config/vise-textures.asi"
+    if (Test-Path -LiteralPath $texturesPluginPath -PathType Leaf) {
+        $items.Add([PSCustomObject]@{
+            RelPath    = 'plugins/vise-textures.asi'
+            SourcePath = $texturesPluginPath
+            Bytes      = $null
+            IsPeX64    = $true
+        })
+        $items.Add([PSCustomObject]@{
+            RelPath    = 'mods/textures/README.txt'
+            SourcePath = $null
+            Bytes      = $Utf8NoBom.GetBytes("VISE Runtime Textures (mods/textures/)`r`n=========================================`r`nDrop .dgtex texture files built with scripts/stream-texture/stream_texture.py here (subfolders are scanned).`r`nplugins/vise-textures.asi serves them through the game's DirectStorage texture-pool reads without changing any game file.`r`n`r`nWorkflow:`r`n  stream_texture.py slots <model.zdr>                         list shader 0 texture slots`r`n  stream_texture.py find --game <game> --key <hex>            find the pool holding a stock key`r`n  stream_texture.py add --pool <pool.ttpf> --template <key> --png tex.png --name my_tex --out mods/textures/my_tex.dgtex`r`n  stream_texture.py slot <model.zdr> --slot DiffuseTex --texture my_tex`r`n`r`nSee docs/custom-textures.md. Remove .dgtex files to undo; do not run texswap.asi alongside vise-textures.asi.`r`n")
+            IsPeX64    = $false
+        })
+    } else {
+        Write-Warning "vise-textures.asi not found at '$texturesPluginPath'; omitting from runner bundle."
+    }
+}
 $items.Add([PSCustomObject]@{
     RelPath    = 'tools/validate-luau-scripts.py'
     SourcePath = Join-Path $RepoRoot 'scripts/validate-luau-scripts.py'
@@ -673,7 +695,7 @@ if ($Kelvaroq) {
         IsPeX64    = $false
     })
     foreach ($required in @('plugins/vise-menu.asi', 'plugins/vise-luau.asi', 'plugins/vise-mnk.asi',
-                            'plugins/vise-vfs.asi', 'licenses/Luau.txt', 'ViceHook.dll')) {
+                            'plugins/vise-vfs.asi', 'plugins/vise-textures.asi', 'licenses/Luau.txt', 'ViceHook.dll')) {
         if ($items.RelPath -notcontains $required) { throw "Missing Kelvaroq bundle file: $required" }
     }
 }
@@ -714,6 +736,7 @@ $bundleManifestText = @(
     '  "platform": "windows-x64",'
     '  "target_build": "1.0.2.1",'
     '  "abi": "1.1",'
+    '  "vicehook_abi": "0.17.0",'
     if ($Kelvaroq) {
         '  "entry_hook": "vise_kelvaroq_hook.dll",'
         '  "entry_export": "kelvaroq_on_title_mapped",'
@@ -862,7 +885,7 @@ if ($Kelvaroq) {
     Write-Output "Packaged VISE runner bundle ZIP:"
 }
 Write-Output "  Archive : $ZipPath"
-Write-Output "  Config  : $Config (IncludeLuau=$includeLuauBool, IncludeMenu=$includeMenuBool, IncludeVfs=$includeVfsBool, IncludeMnk=$includeMnkBool, IncludeViceHook=$includeViceHookBool)"
+Write-Output "  Config  : $Config (IncludeLuau=$includeLuauBool, IncludeMenu=$includeMenuBool, IncludeVfs=$includeVfsBool, IncludeMnk=$includeMnkBool, IncludeTextures=$includeTexturesBool, IncludeViceHook=$includeViceHookBool)"
 Write-Output "  Files   : $($preparedEntries.Count)"
 Write-Output "  PE x64  : $($verifiedBinaries -join ', ')"
 Write-Output "  SHA256  : $archiveSha256"

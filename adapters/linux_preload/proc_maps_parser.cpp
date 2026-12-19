@@ -24,7 +24,6 @@ namespace vise::linux_preload {
 namespace {
 
 constexpr std::size_t pe_header_scan_bytes = 4096u;
-constexpr std::size_t max_proc_maps_bytes = 64u * 1024u * 1024u;
 
 int hex_digit_value(char ch) noexcept
 {
@@ -398,6 +397,7 @@ bool read_proc_self_maps(std::string& out_text)
 {
     out_text.clear();
 #if defined(__linux__)
+    constexpr std::size_t max_proc_maps_bytes = 64u * 1024u * 1024u;
     std::ifstream stream("/proc/self/maps", std::ios::in | std::ios::binary);
     if (!stream.is_open())
         return false;

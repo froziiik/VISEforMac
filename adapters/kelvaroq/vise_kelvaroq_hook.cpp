@@ -32,6 +32,7 @@ struct KelvaroqTitleInfo {
 static_assert(sizeof(KelvaroqTitleInfo) == 32, "KelvaroqTitleInfo layout changed");
 
 using ViseCoreBootstrapFn = int(__cdecl*)(const wchar_t* root_dir);
+using ViseCoreSetGameImageFn = void(__cdecl*)(const void*, std::uint64_t);
 
 HMODULE g_self_module = nullptr;
 
@@ -129,6 +130,10 @@ int start_core(const KelvaroqTitleInfo& info)
                              " size=" + std::to_string(info.image_size) +
                              " root=" + utf16_to_utf8(root_dir));
 
+    const auto set_image = reinterpret_cast<ViseCoreSetGameImageFn>(reinterpret_cast<void*>(
+        GetProcAddress(core, "vise_core_set_game_image")));
+    if (set_image)
+        set_image(info.image_base, info.image_size);
     const int bootstrap_result = bootstrap_fn(root_dir.c_str());
     if (bootstrap_result != 1) {
         FreeLibrary(core);

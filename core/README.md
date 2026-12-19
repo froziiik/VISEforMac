@@ -72,7 +72,10 @@ as tick dispatch.
 - **Runtime configuration parser** (`<vise/core_config.hpp>`): parses optional
   `vise.ini` files (`parse_core_config`, `load_core_config_file`) with bounded
   ranges for `tick_hz` (`[1, 240]`) and `poll_interval_ms` (`[5, 1000]`),
-  `log_level`, `enable_luau_watch`, `enable_overlay`, the debug-only
+  `log_level`, `enable_luau_watch`, `enable_overlay` (alias `overlay_enabled`),
+  `overlay_defer_until_ready` (default true) and `overlay_init_delay_ms`
+  (default 2000, the post-first-tick settle before any dummy D3D12 device),
+  the debug-only
   `stop_game_watchdog` (see `<vise/game_watchdog.hpp>`), and safe relative
   subdirectory names
   (`profiles_dir`, `plugins_dir`, `scripts_dir`) rejecting path traversal and
@@ -120,7 +123,9 @@ On Windows, `core/CMakeLists.txt` builds a separate static library
   `IDXGISwapChain::ResizeBuffers` (slot 13), and
   `ID3D12CommandQueue::ExecuteCommandLists` (slot 10) via a temporary hidden
   Win32 window and DX12/DXGI objects, releasing all temporary resources before
-  returning.
+  returning. Live installers wait until the first script tick plus
+  `overlay_init_delay_ms` before that probe. Creating the dummy device while
+  VODKA is still compiling boot pipelines deadlocks `nvwgf2umx`.
 
 ## Windows core runtime DLL (`vise_core.dll`)
 

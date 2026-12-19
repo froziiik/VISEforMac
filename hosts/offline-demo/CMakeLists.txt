@@ -54,7 +54,7 @@ if(BUILD_TESTING AND
         COMMAND "${CMAKE_COMMAND}"
             "-DHOST_EXE=$<TARGET_FILE:vise_sdk_host>"
             "-DPLUGIN_PATH=$<TARGET_FILE:vise_incompatible_abi_fixture>"
-            "-DEXPECTED_REGEX=VISE SDK host: plugin 'incompatible-abi\\.asi' declared incompatible ABI 2\\.0 \\(host ABI is 1\\.8. ABI major version must match 1\\)"
+            "-DEXPECTED_REGEX=VISE SDK host: plugin 'incompatible-abi\\.asi' declared incompatible ABI 2\\.0 \\(host ABI is 1\\.10. ABI major version must match 1\\)"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_sdk_host_diagnostic.cmake"
     )
     add_test(
@@ -62,7 +62,7 @@ if(BUILD_TESTING AND
         COMMAND "${CMAKE_COMMAND}"
             "-DHOST_EXE=$<TARGET_FILE:vise_sdk_host>"
             "-DPLUGIN_PATH=$<TARGET_FILE:vise_incompatible_minor_fixture>"
-            "-DEXPECTED_REGEX=VISE SDK host: plugin 'incompatible-minor\\.asi' declared incompatible ABI 1\\.9 \\(host ABI is 1\\.8. plugin requires host ABI minor >= 9\\)"
+            "-DEXPECTED_REGEX=VISE SDK host: plugin 'incompatible-minor\\.asi' declared incompatible ABI 1\\.11 \\(host ABI is 1\\.10. plugin requires host ABI minor >= 11\\)"
             -P "${CMAKE_CURRENT_SOURCE_DIR}/check_sdk_host_diagnostic.cmake"
     )
     set_tests_properties(

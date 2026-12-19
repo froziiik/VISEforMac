@@ -17,7 +17,7 @@ extern "C" {
 #endif
 
 #define VISE_ABI_MAJOR 1
-#define VISE_ABI_MINOR 8
+#define VISE_ABI_MINOR 10
 
 #if defined(_WIN32)
 #  define VISE_CALL __cdecl
@@ -137,6 +137,12 @@ enum {
 /* 2D immediate-mode overlay drawing primitives passed to vise_hud_fn (ABI 1.4).
  * Coordinates are in pixels (origin top-left); RGBA channels are 0.0f..1.0f.
  * Borrowed table valid only for the duration of the vise_hud_fn callback. */
+/* Gradient directions for vise_draw_api_v1::draw_rect_gradient (ABI 1.10). */
+enum {
+    VISE_GRADIENT_HORIZONTAL = 0, /* Left (r0..a0) -> Right (r1..a1) */
+    VISE_GRADIENT_VERTICAL   = 1  /* Top (r0..a0) -> Bottom (r1..a1) */
+};
+
 typedef struct vise_draw_api_v1 {
     uint32_t size; /* sizeof(vise_draw_api_v1) */
     void *ctx;
@@ -198,6 +204,43 @@ typedef struct vise_draw_api_v1 {
         int32_t weight,
         float *out_width,
         float *out_height);
+
+    /* ABI 1.10: hardware linear gradient rect, clip rect stack, and RGBA
+     * canvas/sprite helpers backed by the DX12 ImGui overlay. Present when
+     * size >= offsetof(vise_draw_api_v1, destroy_canvas) + sizeof(void *). */
+    void (VISE_CALL *draw_rect_gradient)(
+        void *ctx,
+        float x, float y, float w, float h,
+        float r0, float g0, float b0, float a0,
+        float r1, float g1, float b1, float a1,
+        int32_t direction);
+
+    void (VISE_CALL *push_clip_rect)(
+        void *ctx,
+        float x, float y, float w, float h);
+
+    void (VISE_CALL *pop_clip_rect)(
+        void *ctx);
+
+    uint32_t (VISE_CALL *create_canvas)(
+        void *ctx,
+        uint32_t width, uint32_t height);
+
+    int32_t (VISE_CALL *update_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        const uint8_t *rgba, size_t byte_len,
+        uint32_t stride_bytes);
+
+    int32_t (VISE_CALL *draw_canvas)(
+        void *ctx,
+        uint32_t canvas_id,
+        float x, float y, float w, float h,
+        float r, float g, float b, float a);
+
+    void (VISE_CALL *destroy_canvas)(
+        void *ctx,
+        uint32_t canvas_id);
 } vise_draw_api_v1;
 
 /* Per-frame 2D overlay / HUD draw callback invoked on the overlay render thread
@@ -261,13 +304,28 @@ typedef int32_t (VISE_CALL *vise_pause_command_fn)(
     vise_handle_t entry,
     const vise_pause_command_v1 *command);
 
+/* ABI 1.5 callers retain their 48-byte prefix; incomplete tails are ignored. */
+#define VISE_PAUSE_ENTRY_DESC_V15_SIZE 48u
+#define VISE_PAUSE_ENTRY_DESC_ICON_SIZE 64u
+
+typedef enum vise_pause_icon_kind {
+    VISE_PAUSE_ICON_DEFAULT = 0, /* Clone Settings (stock child 5). */
+    VISE_PAUSE_ICON_NONE = 1,    /* NOT_SUPPORTED: no verified hide operation. */
+    VISE_PAUSE_ICON_STOCK = 2,   /* Clone stock child icon_index (0..5). */
+    VISE_PAUSE_ICON_KEY = 3      /* NOT_SUPPORTED: reserved texture key. */
+} vise_pause_icon_kind_t;
+
 typedef struct vise_pause_entry_desc_v1 {
-    uint32_t size;                    /* Must be sizeof(vise_pause_entry_desc_v1) */
+    uint32_t size;                    /* sizeof, or the ABI 1.5 prefix size */
     uint32_t flags;                   /* Reserved; must be 0 in ABI 1.5 */
     vise_str_view_t label;            /* 1..255 UTF-8 bytes, no control characters */
     vise_pause_select_fn on_select;   /* Required: selection callback */
     vise_pause_command_fn on_command; /* Optional: command handler while page active */
     void *user;                       /* Opaque pointer passed to callbacks */
+    /* ABI 1.9: present when size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE. */
+    uint32_t icon_kind;               /* vise_pause_icon_kind_t */
+    uint32_t icon_index;              /* Stock source child, only for STOCK */
+    uint64_t icon_key;                /* Reserved; KEY is not supported */
 } vise_pause_entry_desc_v1;
 
 /* A hook on one function of the matched game image (ABI 1.6, "hooks"
@@ -565,12 +623,16 @@ typedef struct vise_host_api_v1 {
 enum {
     VISE_ANIM_POSE_WRITE_ROTATION    = 1u << 0, /* rot_x..rot_w is a quaternion */
     VISE_ANIM_POSE_WRITE_TRANSLATION = 1u << 1, /* pos_x..pos_z */
-    VISE_ANIM_POSE_ADDITIVE          = 1u << 2  /* otherwise replace */
+    VISE_ANIM_POSE_ADDITIVE          = 1u << 2, /* otherwise replace */
+    VISE_ANIM_POSE_WRITE_SCALE       = 1u << 3  /* scale_x..scale_z */
 };
 
 /* One bone on one ped. ttl_ms == 0 stays until clear_ped / clear_owner.
  * A positive ttl_ms expires that many milliseconds after set_override.
- * Callers set size to sizeof(vise_anim_pose_override_v1). */
+ * Callers set size to sizeof(vise_anim_pose_override_v1). A caller that
+ * leaves VISE_ANIM_POSE_WRITE_SCALE clear may still pass the historical
+ * size (offset of scale_x). WRITE_SCALE requires the full struct. The w
+ * lane of the scale float4 is not part of this struct and is left as stored. */
 typedef struct vise_anim_pose_override_v1 {
     uint32_t size;
     uint32_t bone;   /* JOAAT32 of the lowercased bone name */
@@ -584,6 +646,9 @@ typedef struct vise_anim_pose_override_v1 {
     float pos_y;
     float pos_z;
     int64_t ttl_ms;
+    float scale_x;
+    float scale_y;
+    float scale_z;
 } vise_anim_pose_override_v1;
 
 /* Size-tagged. A table is usable when size >= sizeof(vise_anim_pose_api_v1),

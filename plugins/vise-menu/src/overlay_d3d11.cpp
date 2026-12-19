@@ -25,6 +25,8 @@
 #include <imgui_impl_win32.h>
 #include <vise.hpp>
 
+#include "overlay_boot_wait.hpp"
+
 #include <algorithm>
 #include <array>
 #include <chrono>
@@ -1005,15 +1007,41 @@ void clamp_rect_to_target_monitor(HWND target_hwnd, const RECT& target_rect, REC
     io_rect.bottom = io_rect.top + h;
 }
 
+// Keep the overlay immediately above the game window without activating it.
+// While the game process is foreground the overlay stays TOPMOST (it only
+// covers the game client rect). When another app is focused, drop TOPMOST and
+// insert directly above the game HWND so a maximized window on the same
+// monitor covers the menu instead of the menu floating over it.
+void place_overlay_above_game(HWND overlay, HWND game, bool game_foreground) noexcept {
+    if (!overlay || !IsWindow(overlay) || !game || !IsWindow(game)) {
+        return;
+    }
+    LONG_PTR ex = GetWindowLongPtrW(overlay, GWL_EXSTYLE);
+    if (game_foreground) {
+        if ((ex & WS_EX_TOPMOST) == 0) {
+            SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex | WS_EX_TOPMOST);
+        }
+    } else if ((ex & WS_EX_TOPMOST) != 0) {
+        SetWindowLongPtrW(overlay, GWL_EXSTYLE, ex & ~static_cast<LONG_PTR>(WS_EX_TOPMOST));
+    }
+    const HWND insert_after = game_foreground ? HWND_TOPMOST : game;
+    SetWindowPos(
+        overlay,
+        insert_after,
+        0, 0, 0, 0,
+        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOSENDCHANGING);
+}
+
 // Verifies and enforces mandatory click-through extended window styles so mouse
-// input to the game window is NEVER intercepted.
+// input to the game window is NEVER intercepted. TOPMOST is applied per frame
+// (only while the game is foreground) so a covering window on the same monitor
+// can hide the overlay with the game.
 void ensure_click_through_styles(HWND hwnd, bool use_noredirection_bitmap) noexcept {
     if (!hwnd || !IsWindow(hwnd)) {
         return;
     }
     constexpr LONG_PTR kRequiredExStyles =
-        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE |
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW;
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
     const LONG_PTR cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     if ((cur & kRequiredExStyles) != kRequiredExStyles) {
         SetWindowLongPtrW(hwnd, GWL_EXSTYLE, cur | kRequiredExStyles);
@@ -1049,6 +1077,29 @@ ImFont* load_first_font(ImGuiIO& io, const char* const* candidates, std::size_t 
     for (std::size_t i = 0; i < count; ++i) {
         if (file_exists_ansi(candidates[i])) {
             if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kOverlayGlyphRanges)) {
+                return f;
+            }
+        }
+    }
+    return nullptr;
+}
+
+// Banner wordmark only. Rasterize at the size draw_vise_banner actually paints
+// (up to ~75px) so VISE is not a 30px atlas scaled up on 1080p/1440p/4K.
+ImFont* load_title_font(ImGuiIO& io, const char* const* candidates, std::size_t count, float size_px) {
+    static constexpr ImWchar kTitleAsciiRanges[] = {
+        0x0020, 0x007E,
+        0,
+    };
+
+    ImFontConfig cfg{};
+    cfg.OversampleH = 2;
+    cfg.OversampleV = 2;
+    cfg.PixelSnapH = false;
+
+    for (std::size_t i = 0; i < count; ++i) {
+        if (file_exists_ansi(candidates[i])) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(candidates[i], size_px, &cfg, kTitleAsciiRanges)) {
                 return f;
             }
         }
@@ -1163,7 +1214,7 @@ void build_d3d11_overlay_fonts(ImGuiIO& io,
         bold_font = body_font;
     }
 
-    title_font = load_first_font(io, kTitleFonts, 3, 30.0f);
+    title_font = load_title_font(io, kTitleFonts, 3, 72.0f);
     if (!title_font) {
         title_font = bold_font;
     }
@@ -1965,6 +2016,9 @@ void OverlayD3D11::thread_main() {
         shutdown_d3d_backends,
     };
 
+    // Captured once. Without vise_core.dll (unit tests) settled() is immediate.
+    OverlayBootWait boot_wait = OverlayBootWait::capture();
+
     try {
     bool quit = false;
     while (!quit && !stop_requested_.load(std::memory_order_acquire)) {
@@ -1994,10 +2048,13 @@ void OverlayD3D11::thread_main() {
         }
 
         RECT target_rect{};
+        // Stay visible while the game window is on screen, including when the
+        // player focuses another monitor. Navigation input is still gated on
+        // is_process_foreground() inside InputPoller::tick.
         const bool target_ready = target_hwnd && IsWindow(target_hwnd) &&
                                   IsWindowVisible(target_hwnd) && !IsIconic(target_hwnd) &&
-                                  is_process_foreground() &&
                                   get_client_screen_rect(target_hwnd, target_rect);
+        const bool game_foreground = target_ready && is_process_foreground();
 
         if (!target_ready) {
             if (overlay_visible && hwnd) {
@@ -2074,7 +2131,13 @@ void OverlayD3D11::thread_main() {
         // Lazy-initialize D3D11 + ImGui only after the game window is live and the user
         // actually opens the menu or enables visible HUD content (avoids early-boot DXGI
         // deadlocks under Wine/DXVK and keeps zero overlay HWND during idle gameplay).
+        // Also wait out VODKA's boot shader compile: D3D11CreateDevice takes the same
+        // NVIDIA driver lock as the DX12 dummy device.
         if (!graphics_ready) {
+            if (!boot_wait.settled()) {
+                Sleep(16);
+                continue;
+            }
             if (now < next_device_retry) {
                 Sleep(16);
                 continue;
@@ -2135,9 +2198,10 @@ void OverlayD3D11::thread_main() {
 
         if (rect_changed || !overlay_visible) {
             ensure_click_through_styles(hwnd, d3d.mode == RenderMode::DirectComposition);
+            const HWND insert_after = game_foreground ? HWND_TOPMOST : target_hwnd;
             SetWindowPos(
                 hwnd,
-                HWND_TOPMOST,
+                insert_after,
                 desired_rect.left,
                 desired_rect.top,
                 static_cast<int>(desired_w),
@@ -2149,6 +2213,7 @@ void OverlayD3D11::thread_main() {
             }
             last_overlay_rect = desired_rect;
         }
+        place_overlay_above_game(hwnd, target_hwnd, game_foreground);
 
         if (desired_w != d3d.width || desired_h != d3d.height || d3d.rtv == nullptr) {
             HRESULT resize_hr = E_FAIL;

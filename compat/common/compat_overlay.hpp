@@ -60,6 +60,8 @@ public:
         int32_t align = VISE_TEXT_ALIGN_LEFT;
         uint32_t texture_id = 0u;
         int32_t font = 0;
+        // -1 follows the GIF clock (drawImage / drawImageAdd). >= 0 pins that frame.
+        int32_t image_frame = -1;
         uint16_t mask_w = 0u;
         uint16_t mask_h = 0u;
         std::string text;
@@ -107,10 +109,11 @@ public:
     void add_rect(float x, float y, float w, float h, uint32_t rgba) noexcept;
     void add_text(std::string_view utf8, float x, float y, float size_fraction,
                   uint32_t rgba, int32_t align, int32_t font = 0) noexcept;
+    // frame < 0 follows the GIF clock. frame >= 0 pins that frame (drawImageFrame).
     bool add_image(uint32_t texture_id, float x, float y, float w, float h,
-                   uint32_t rgba) noexcept;
+                   uint32_t rgba, int frame = -1) noexcept;
     bool add_image_additive(uint32_t texture_id, float x, float y, float w, float h,
-                            uint32_t tint) noexcept;
+                            uint32_t tint, int frame = -1) noexcept;
     void add_polygon(const float* xy, int count, uint32_t rgba) noexcept;
     void add_line(float x1, float y1, float x2, float y2, float width, uint32_t rgba) noexcept;
     void begin_mask(const uint8_t* alpha, int w, int h) noexcept;
@@ -141,6 +144,8 @@ public:
     // Copies straight RGBA8 out. Returns false when the id is missing or file-backed.
     bool copy_memory_pixels(uint32_t texture_id, std::vector<uint8_t>& rgba,
                             uint32_t& width, uint32_t& height) const noexcept;
+    // Size of a memory texture without copying its pixels. False for file ids.
+    bool memory_texture_size(uint32_t texture_id, uint32_t& width, uint32_t& height) const noexcept;
 
     void push_notification(std::string_view utf8, int32_t duration_ms = 4500) noexcept;
 

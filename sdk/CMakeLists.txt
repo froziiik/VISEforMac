@@ -52,6 +52,7 @@ install(FILES
     include/vise.h
     include/vise.hpp
     include/vise_natives.hpp
+    include/vise_startup_vfs.h
     include/vise_game.hpp
     include/vise_story.hpp
     include/vise_builtins.hpp

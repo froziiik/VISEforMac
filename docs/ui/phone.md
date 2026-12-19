@@ -12,6 +12,19 @@ script command stream and mutate those objects with the VM's type registration, 
 writes; VISE core has no general VM object writer, so calling a title constructor alone would produce
 an unregistered object and no draw.
 
+The app-grid field defaults to `home+0x28`, where `home` is the registered object's
+VM fields at object `+8`. Issue #339 reports `home+0x30` on `victory-amd.exe` / 1.0.2.1:
+script-heap field placement is not established by the executable profile alone. The bridge
+accepts that alternate only when the script clears that exact field on the registered home
+and a guarded probe validates its list, pointer-sized array elements, grid-wrapper class,
+and bounded count/length/capacity (including an empty array). Other nearby fields are ignored.
+The selected offset drives all grid reads and append/remove notifications and survives home
+recreation; hook/runtime reset restores the default. No other home-field offsets are inferred.
+
+Repeated peeks of an Accept record queue one pending app launch. Queue drain, another live
+event, a changed input index, or a fully polled app permits a later launch even when the script
+reuses its event buffer. Pager repeats are consumed without advancing again.
+
 | Surface | State | Missing piece |
 |---|---|---|
 | `phone.app_add` / `app_remove` | implemented | Tiles use an explicit picture key and land during the title?s fill window. |
@@ -247,7 +260,8 @@ the phone's own fill window**.
   watched label of the first row sets the two bytes 8 and 7 bytes before the label to 1 (section and first row;
   the byte 6 before it would show the second row) and notifies (at once if the field is known, else when the
   screen builds), keeps the script's own values (0 or 1) when it writes them again, and puts them back on `false`
-  or when the watch ends. It forces only while the label still sits there and both bytes read 0 or 1 (else
+  or when the watch ends. `phone.label_rows(hash, true, false)` shows the first row without the section's header
+  (the section's byte reads 0 instead). It forces only while the label still sits there and both bytes read 0 or 1 (else
   `not_supported`; a repeat request keeps the rows already forced; a failed write or notify is `internal`). One label
   at a time: turning rows on for another label puts the first one's back. Use it only while a screen of yours is
   up.

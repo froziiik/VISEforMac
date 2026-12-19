@@ -7,7 +7,10 @@
 // 5 slots of stride 0xA8) without freeing or mutating the game's own heap
 // buffers, overrides _ITEMDATABASE_IS_ITEM_BLOCKED for force-unlocked items,
 // and records observed shop collection filters in a bounded ring buffer for
-// live inspection.
+// live inspection. The ring is readable through observed_collections.
+// price_override is queried by lookup_price_override. The live shop-cost
+// handler is recognized, but its cash field is not, so that value is not
+// written into the game.
 
 #include <vise.h>
 
@@ -19,6 +22,23 @@ extern "C" {
 #endif
 
 #define VISE_SHOP_CATALOG_API_VERSION 1u
+
+/* Retained window of _ITEMDATABASE_CREATE_ITEM_COLLECTION observations. */
+#define VISE_SHOP_OBSERVED_MAX 16u
+#define VISE_SHOP_OBSERVED_FILTER_BYTES 48u
+#define VISE_SHOP_OBSERVED_SAMPLE_MAX 16u
+
+typedef struct vise_shop_observed_collection_v1 {
+    uint32_t size;            /* sizeof(vise_shop_observed_collection_v1) */
+    uint32_t collection_id;   /* collection slot 0..4 */
+    uint32_t filter_hash;     /* packed 9-bit filter mask; 0 matches every item */
+    uint32_t item_count;      /* stock hashes in the collection when it was created */
+    uint32_t sample_count;    /* 0..VISE_SHOP_OBSERVED_SAMPLE_MAX */
+    uint32_t reserved0;
+    uint64_t sequence;        /* monotonic, oldest retained record has the smaller value */
+    uint8_t  filter_bytes[VISE_SHOP_OBSERVED_FILTER_BYTES];
+    uint32_t sample_hashes[VISE_SHOP_OBSERVED_SAMPLE_MAX];
+} vise_shop_observed_collection_v1;
 
 typedef struct vise_shop_item_v1 {
     uint32_t size;              /* sizeof(vise_shop_item_v1) */
@@ -51,6 +71,20 @@ typedef struct vise_shop_catalog_api_v1 {
     int32_t (VISE_CALL* is_available)(void* ctx);
 
     uint32_t (VISE_CALL* get_observed_count)(void* ctx);
+
+    /* Appended. An older caller has
+       size < offsetof(observed_collections) + sizeof(observed_collections)
+       and must not read or call this field.
+       Copies the retained ring into out[0 .. *out_count). The returned window
+       is the newest min(cap, retained) records, oldest of that window first.
+       Each out[i].size must be >= sizeof(vise_shop_observed_collection_v1).
+       *out_count is written only when the result is VISE_OK.
+       cap 0 writes *out_count = 0 and does not read out. */
+    vise_status_t (VISE_CALL* observed_collections)(
+        void* ctx,
+        vise_shop_observed_collection_v1* out,
+        uint32_t cap,
+        uint32_t* out_count);
 } vise_shop_catalog_api_v1;
 
 #ifdef __cplusplus
@@ -66,6 +100,20 @@ typedef struct vise_shop_catalog_api_v1 {
 #include <mutex>
 #include <vector>
 
+static_assert(sizeof(void*) == 8u, "vise_shop_catalog_api_v1 is a 64-bit table");
+static_assert(sizeof(vise_shop_observed_collection_v1) == 144u);
+static_assert(offsetof(vise_shop_observed_collection_v1, collection_id) == 4u);
+static_assert(offsetof(vise_shop_observed_collection_v1, filter_hash) == 8u);
+static_assert(offsetof(vise_shop_observed_collection_v1, item_count) == 12u);
+static_assert(offsetof(vise_shop_observed_collection_v1, sample_count) == 16u);
+static_assert(offsetof(vise_shop_observed_collection_v1, sequence) == 24u);
+static_assert(offsetof(vise_shop_observed_collection_v1, filter_bytes) == 32u);
+static_assert(offsetof(vise_shop_observed_collection_v1, sample_hashes) == 80u);
+static_assert(offsetof(vise_shop_catalog_api_v1, get_observed_count) == 48u);
+static_assert(offsetof(vise_shop_catalog_api_v1, observed_collections) == 56u);
+static_assert(sizeof(vise_shop_catalog_api_v1) ==
+              offsetof(vise_shop_catalog_api_v1, observed_collections) + sizeof(void*));
+
 namespace vise::core {
 
 // Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe, image base 0x140000000) RVAs.
@@ -76,8 +124,20 @@ inline constexpr uint32_t kItemDbReleaseCollectionImplRva   = 0x03E9AF30u;
 inline constexpr uint32_t kItemDbCollectionSlotReaderRva    = 0x03E9BFE0u;
 inline constexpr uint32_t kItemDbCollectionPoolRva          = 0x093F7460u;
 inline constexpr uint32_t kItemDbIsItemBlockedHandlerRva    = 0x03E8DFD0u;
+inline constexpr uint32_t kItemDbGetItemShopCostHandlerRva  = 0x03E8DA70u;
 inline constexpr uint32_t kItemDbItemSetsSingletonRva       = 0x0ABB8E50u;
 inline constexpr uint32_t kItemDbItemDefsSingletonRva       = 0x0ABB9AA8u;
+
+// Cash dword inside the _ITEMDATABASE_GET_ITEM_SHOP_COST out-buffer.
+// Both published signatures agree args[0] is the item hash and the return
+// cell is a bool. Neither names the price byte. 0xFFFFFFFF keeps the live
+// detour from storing.
+inline constexpr uint32_t kItemDbShopCostPriceOffset = 0xFFFFFFFFu;
+
+inline constexpr bool shop_cost_price_store_enabled() noexcept
+{
+    return kItemDbShopCostPriceOffset != 0xFFFFFFFFu;
+}
 
 // Verified runtime collection pool layout at kItemDbCollectionPoolRva.
 inline constexpr std::size_t kItemDbCollectionSlotCount          = 5u;
@@ -112,6 +172,15 @@ inline constexpr std::array<uint8_t, 16> kItemDbCreateCollectionFillPrologue = {
 inline constexpr std::array<uint8_t, 16> kItemDbIsItemBlockedHandlerPrologue = {
     0x56u, 0x57u, 0x48u, 0x83u, 0xECu, 0x28u, 0x83u, 0x79u,
     0x10u, 0x00u, 0x48u, 0x89u, 0xCEu, 0x78u, 0x31u, 0x48u
+};
+
+// RVA 0x03E8DA70: push rsi; push rdi; sub rsp, 0x38; cmp dword [rcx+0x10], 0; mov rsi, rcx; js +0x4E
+// Live probe of game_scarlett_master.exe 1.0.2.1 (TimeDateStamp 0x6AF783D4):
+// 56 57 48 83 EC 38 83 79 10 00 48 89 CE 78 4E 48
+// Stolen length 6 is push rsi; push rdi; sub rsp, 0x38.
+inline constexpr std::array<uint8_t, 16> kItemDbGetItemShopCostHandlerPrologue = {
+    0x56u, 0x57u, 0x48u, 0x83u, 0xECu, 0x38u, 0x83u, 0x79u,
+    0x10u, 0x00u, 0x48u, 0x89u, 0xCEu, 0x78u, 0x4Eu, 0x48u
 };
 
 // RVA 0x03E9BFE0: cmp ecx, 4; ja +0x33; mov eax, ecx; imul rcx, rax, 0xA8; lea ...
@@ -209,6 +278,17 @@ public:
     // Returns the latest non-negative price_override registered for `item_hash`, or -1.
     int32_t get_price_override(uint32_t item_hash) const noexcept;
 
+    // Writes that price to out_price and returns true when some live registration
+    // of item_hash has price_override >= 0 (0 is a real price). Highest vector
+    // index wins. Removed owners and clear_owner drop out of the scan. On false,
+    // out_price is left unchanged. item_hash 0 returns false.
+    bool lookup_price_override(uint32_t item_hash, int32_t& out_price) const noexcept;
+
+    // Fills out[0 .. *out_count) from the observed ring. See observed_collections.
+    vise_status_t copy_observed_collections(vise_shop_observed_collection_v1* out,
+                                            uint32_t cap,
+                                            uint32_t* out_count) const noexcept;
+
     // Records an observed collection creation in the 16-entry ring buffer.
     void record_observed_collection(std::size_t slot_index,
                                     const uint8_t* filter_bytes_48,
@@ -265,6 +345,11 @@ private:
     static uint32_t VISE_CALL api_clear_owner(void* ctx, uint64_t owner_tag) noexcept;
     static int32_t VISE_CALL api_is_available(void* ctx) noexcept;
     static uint32_t VISE_CALL api_get_observed_count(void* ctx) noexcept;
+    static vise_status_t VISE_CALL api_observed_collections(
+        void* ctx,
+        vise_shop_observed_collection_v1* out,
+        uint32_t cap,
+        uint32_t* out_count) noexcept;
 
     mutable std::mutex mutex_;
     std::vector<ShopItemRegistration> items_;

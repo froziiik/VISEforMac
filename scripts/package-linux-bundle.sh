@@ -3,6 +3,7 @@
 #
 # Builds <out_dir>/VISE-Linux-Runner-Bundle-<version>-linux-x64.tar.gz containing:
 #   - Install-VISE.sh (1-step Linux / SteamOS / PengVIn installer)
+#   - README-LINUX.txt (do not import .so files as PengVIn launcher plugins)
 #   - libvise_core.so
 #   - plugins/libvise-luau.so (unless --no-luau)
 #   - plugins/hello.so (if built and unless --no-hello)
@@ -521,6 +522,43 @@ cat <<EOF > "${BUNDLE_ROOT}/vise-bundle.json"
 }
 EOF
 chmod 0644 "${BUNDLE_ROOT}/vise-bundle.json"
+
+# run-with-vise.sh is generated at install time so it names this machine's binary.
+cat <<'EOF' > "${BUNDLE_ROOT}/README-LINUX.txt"
+VISE Linux runner bundle
+========================
+
+This folder is an LD_PRELOAD runtime for native Linux runners
+(PengVIn ELF, xmem, Linux Vesper).
+
+DO NOT import libvise_core.so or plugins/libvise-luau.so as PengVIn
+launcher plugins. PengVIn's plugin UI uses a different ABI and reports
+"Built for an old PengVIn".
+
+Install:
+  ./Install-VISE.sh --install /path/to/pengvin
+  ./Install-VISE.sh --game-dir /path/to/pengvin
+  ./Install-VISE.sh --pengvin /path/to/pengvin
+
+The installer looks in ~/pengvin, ~/PengVIn, ~/.local/share/pengvin,
+~/Games/PengVIn, launcher/versions/<ver>/bin, nightly/, and PENGVIN_DIR.
+
+Launch after install, from the runner directory:
+  ./run-with-vise.sh
+or:
+  LD_PRELOAD="$PWD/libvise_core.so" VISE_ROOT_DIR="$PWD" ./pengvin
+
+run-with-vise.sh is written by the installer. It sets LD_PRELOAD,
+VISE_ROOT_DIR, and VISE_LINUX_TARGET_COMM so helper processes
+(bwrap, sh, steam-runtime, the launcher GUI) stay dormant.
+
+Steam launch options, when the shortcut already starts pengvin:
+  LD_PRELOAD="/absolute/path/to/runner/libvise_core.so" VISE_ROOT_DIR="/absolute/path/to/runner" VISE_LINUX_TARGET_COMM="pengvin" %command%
+
+Proton / Wine PengVIn needs the Windows bundle and WINEDLLOVERRIDES,
+not this tarball.
+EOF
+chmod 0644 "${BUNDLE_ROOT}/README-LINUX.txt"
 
 # Generate deterministic SHA256SUMS.txt over all staged payload files.
 EXPECTED_LIST="${WORK_DIR}/expected_files.txt"

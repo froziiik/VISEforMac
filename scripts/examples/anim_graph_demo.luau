@@ -37,10 +37,10 @@ local graph = AnimGraph.new({
         },
         salute = {
             dict = "vise_anim_smoke",
-            clip = "wave_test",
+            clip = "salute_test",
             loop = true,
             rate = 0.6,
-            duration = 2.0,
+            duration = 1.3,
             upper_body = true,
         },
     },

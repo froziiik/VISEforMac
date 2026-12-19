@@ -12,6 +12,10 @@ struct MappedImageMatch {
     PeIdentity identity{};
 };
 
+// Validates an explicit mapped-image hint without trusting its PE header or size.
+std::optional<MappedImageMatch> match_mapped_pe_for_profile(
+    const void* base, uint64_t size, const Profile& profile) noexcept;
+
 // Scans committed, readable virtual memory regions of the current process for
 // a mapped PE image header whose SizeOfImage and COFF TimeDateStamp match
 // the given profile. Returns std::nullopt on non-Windows platforms or when no

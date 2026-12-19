@@ -45,4 +45,38 @@ struct FocusGateDecision {
     return out;
 }
 
+// What the poll thread may do to the cursor and to Raw Input this tick.
+// show_cursor and touch_f6_cursor_lock stay false: vise-mnk never calls
+// ShowCursor and never handles the runner's F6 cursor-lock toggle.
+// ClipCursor(nullptr) is allowed only as release_our_clip, and only when this
+// plugin itself confined the cursor. A blanket ClipCursor(nullptr) on standby
+// or shutdown unlocks a clip the runner installed.
+struct MouseHookPolicy {
+    bool register_raw_mouse = false;
+    bool clip_cursor = false;
+    bool show_cursor = false;
+    bool release_our_clip = false;
+    bool touch_f6_cursor_lock = false;
+};
+
+// native_runner_standby: auto-standby on a runner that already has native MnK
+// (or the plugin is disabled). focus_wants_* come from decide_focus_gate.
+// we_own_clip is true only after this plugin's ClipCursor(rect) succeeded.
+[[nodiscard]] constexpr MouseHookPolicy decide_mouse_hook_policy(
+    bool plugin_enabled,
+    bool native_runner_standby,
+    bool focus_wants_raw,
+    bool focus_wants_clip,
+    bool we_own_clip) noexcept {
+    MouseHookPolicy out{};
+    if (!plugin_enabled || native_runner_standby) {
+        out.release_our_clip = we_own_clip;
+        return out;
+    }
+    out.register_raw_mouse = focus_wants_raw;
+    out.clip_cursor = focus_wants_clip;
+    out.release_our_clip = we_own_clip && !focus_wants_clip;
+    return out;
+}
+
 } // namespace vise_mnk

@@ -58,7 +58,7 @@ python tools/vise-manage.py install --target "<runner_dir>" --dry-run
 ### 1. `install` — Install or Update VISE
 
 ```text
-vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--platform auto|windows|linux] [--dry-run] [--force-config] [--json]
+vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--platform auto|windows|linux] [--dry-run] [--force-config] [--keep-kerosene-hotkeys] [--json]
 ```
 
 - `--bundle`: Accepts a release `.zip`, Linux `.tar.gz`, or extracted bundle directory (automatically strips single top-level archive directories). If omitted, the source checkout searches for a local build or archive under `build*/dist/`. The CLI in an extracted release uses its own bundle when both `vise-bundle.json` and `SHA256SUMS.txt` are present. Keep the extracted folder separate from your runner.
@@ -70,6 +70,7 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - Before clicking **Play**, open the VIctory-Bogdy Launcher's **Mods** tab and toggle **Bogdy Menu** off. When enabled, the launcher re-copies `mods/BogdyMenu.asi` and its own `mods/ViceHook.dll` into the version folder on launch. The installers and `vise-manage doctor` flag the runtime marker or the launcher copy under `%LOCALAPPDATA%\VIctoryBogdy\mods\menu-bogdy`.
 - `--dry-run`: Prints planned actions (`CREATE`, `UPDATE`, `KEEP`, `UNCHANGED`) without writing to disk.
 - `--force-config`: Overwrites an existing `vise.ini` while keeping `enable_overlay = false`. A `vise.ini` that differs from the new one is first copied to `vise.ini.bak-<YYYYmmdd-HHMMSS>`, and the install summary prints its path (`vise_ini_backup` in `--json`).
+- On Windows, when `plugins/Kerosene.asi` or `plugins/Kerosene/settings.ini` is present, install sets Kerosene's extra hotkeys that are still `auto` (`clean_key`, `ghost_key`, `noclip_key`, `first_person_key`, `waypoint_key`, `undo_teleport_key`, `auto_drive_key`, `vehicle_jump_key`, `restore_character_key`, `spooner_key`) to `none`. `menu_key` stays `auto`, and a binding the user already set (for example `F7` or `J`) is left alone. Comments and key order are preserved. If the ASI is present and `settings.ini` is not, install writes a minimal file so the first launch does not bind those keys. `--keep-kerosene-hotkeys` skips the edit. `doctor` warns when those keys are still `auto`, because they resolve to VictoryBogdy and VODKA keys such as F5 (on-foot), F8 (auto-center), and F9 (Bogdy FPS overlay).
 - On Windows, an `xinput1_4.dll` or `ViceHook.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `<name>.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
 - User plugin configs (`plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`) and community translation overrides under `plugins/locales/` are always preserved across upgrades and uninstalls.
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.

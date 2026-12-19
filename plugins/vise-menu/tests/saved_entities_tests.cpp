@@ -26,8 +26,7 @@ void check(bool condition, const char* expression, int line) {
 
 class TempDirectory {
 public:
-    TempDirectory() : path(fs::temp_directory_path() / ("vise-menu-saved-entities-" +
-        std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()))) {
+    TempDirectory() : path(make_path()) {
         fs::create_directory(path);
     }
 
@@ -37,6 +36,14 @@ public:
     }
 
     const fs::path path;
+
+private:
+    static fs::path make_path() {
+        static unsigned sequence = 0;
+        return fs::temp_directory_path() / ("vise-menu-saved-entities-" +
+            std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()) + "-" +
+            std::to_string(++sequence));
+    }
 };
 
 std::string read_file(const fs::path& path) {
@@ -50,10 +57,183 @@ void write_file(const fs::path& path, std::string_view text) {
     CHECK(out.good());
 }
 
+std::string index_text(std::size_t index, std::size_t width) {
+    auto text = std::to_string(index);
+    if (text.size() < width) text.insert(0, width - text.size(), '0');
+    return text;
+}
+
+// Full mods, lights, and handling so 256 of these pass the raised JSON node
+// budget and would have been rejected by the old 65536-node ceiling.
+GarageVehicle rich_garage_vehicle(std::size_t index) {
+    GarageVehicle car;
+    car.name = "Slot-" + index_text(index, 3) + "-";
+    car.name.resize(64, 'a');
+    car.model_hash = 0xA100000000000000ull + static_cast<uint64_t>(index) + 1ull;
+    car.model_name = "comet-" + index_text(index, 3) + "-";
+    car.model_name.resize(128, 'm');
+    car.mods.resize(kMaxGarageMods);
+    for (std::size_t mod = 0; mod < car.mods.size(); ++mod) {
+        car.mods[mod] = 1000000000u + static_cast<uint32_t>(index) * 1000u + static_cast<uint32_t>(mod) + 1u;
+    }
+    car.primary_paint = car.mods[0];
+    car.secondary_paint = car.mods[1];
+    car.pearlescent_paint = car.mods[2];
+    car.tertiary_paint = car.mods[3];
+    car.plate_style = car.mods[4];
+    car.plate_text = "S" + index_text(index, 3);
+    car.plate_type = static_cast<int>(index % 4u);
+    car.lights.resize(kMaxGarageLightGroups);
+    for (std::size_t light = 0; light < car.lights.size(); ++light) {
+        car.lights[light].group = 2000000000u + static_cast<uint32_t>(index) * 100u + static_cast<uint32_t>(light) + 1u;
+        car.lights[light].on = (light % 2u) == 0u;
+    }
+    car.handling = {true, 2.7f, 19.125f, 1.84f, -0.75f, -82, -71, -4.25f, 3.25f, 37, 23};
+    car.handling.front_height_mm = -80 + static_cast<int>(index % 40u);
+    car.handling.rear_track_mm = static_cast<int>(index % 50u);
+    constexpr float kFractions[] = {0.0f, 0.25f, 0.5f, 0.75f, 1.0f};
+    car.dirt = kFractions[index % 5u];
+    car.interior_dirt = kFractions[(index + 1u) % 5u];
+    car.engine_health = kFractions[(index + 2u) % 5u];
+    car.body_health = kFractions[(index + 3u) % 5u];
+    car.tank_health = kFractions[(index + 4u) % 5u];
+    return car;
+}
+
+bool garage_vehicle_matches(const GarageVehicle& got, const GarageVehicle& want) {
+    if (got.name != want.name || got.model_hash != want.model_hash || got.model_name != want.model_name) return false;
+    if (got.primary_paint != want.primary_paint || got.secondary_paint != want.secondary_paint ||
+        got.pearlescent_paint != want.pearlescent_paint || got.tertiary_paint != want.tertiary_paint) return false;
+    if (got.plate_text != want.plate_text || got.plate_type != want.plate_type || got.plate_style != want.plate_style) {
+        return false;
+    }
+    if (got.mods != want.mods || got.lights.size() != want.lights.size()) return false;
+    for (std::size_t i = 0; i < want.lights.size(); ++i) {
+        if (got.lights[i].group != want.lights[i].group || got.lights[i].on != want.lights[i].on) return false;
+    }
+    if (got.dirt != want.dirt || got.interior_dirt != want.interior_dirt || got.engine_health != want.engine_health ||
+        got.body_health != want.body_health || got.tank_health != want.tank_health) return false;
+    const auto& g = got.handling;
+    const auto& w = want.handling;
+    return g.drift_mode == w.drift_mode && g.power_mult == w.power_mult &&
+           g.top_speed_boost_pct == w.top_speed_boost_pct && g.brake_strength == w.brake_strength &&
+           g.brake_bias == w.brake_bias && g.front_height_mm == w.front_height_mm &&
+           g.rear_height_mm == w.rear_height_mm && g.front_camber_deg == w.front_camber_deg &&
+           g.rear_camber_deg == w.rear_camber_deg && g.front_track_mm == w.front_track_mm &&
+           g.rear_track_mm == w.rear_track_mm;
+}
+
+void test_garage_capacity() {
+    constexpr std::size_t kFixedNodesPerVehicle = 29;
+    constexpr std::size_t kNodesPerVehicle =
+        kFixedNodesPerVehicle + kMaxGarageMods + 3u * kMaxGarageLightGroups;
+    constexpr std::size_t kDocumentNodes = 3u + saved_entities::kMaxEntries * kNodesPerVehicle;
+    static_assert(kDocumentNodes > 65536u);
+    static_assert(kDocumentNodes <= saved_entities::kMaxJsonNodes);
+
+    TempDirectory legacy_dir;
+    const auto legacy_path = legacy_dir.path / "vise-menu-garage.json";
+    const char* legacy = R"({
+  "version": 1,
+  "vehicles": [
+    {"name": "Legacy Comet", "model_hash": "0x00000000000000ab", "model_name": "comet", "primary_paint": 11, "secondary_paint": 12, "pearlescent_paint": 13, "tertiary_paint": 14, "plate_text": "LEGACY", "plate_type": 1, "plate_style": 15, "dirt": 0.25, "interior_dirt": 0.5, "engine_health": 1, "body_health": 1, "tank_health": 1, "mods": [11, 12, 13, 14, 15], "lights": [{"group": 7, "on": true}], "handling": {"drift": false, "power": 1, "top_speed_pct": 0, "brake_strength": 1, "brake_bias": 0, "front_height_mm": 0, "rear_height_mm": 0, "front_camber_deg": 0, "rear_camber_deg": 0, "front_track_mm": 0, "rear_track_mm": 0}}
+  ]
+}
+)";
+    write_file(legacy_path, legacy);
+    GarageStore legacy_store;
+    CHECK(legacy_store.limit() == 256);
+    CHECK(legacy_store.load(legacy_dir.path));
+    CHECK(legacy_store.entries().size() == 1);
+    if (!legacy_store.entries().empty()) {
+        const auto& saved = legacy_store.entries().front();
+        CHECK(saved.name == "Legacy Comet");
+        CHECK(saved.model_hash == 0xabull);
+        CHECK(saved.model_name == "comet");
+        CHECK(saved.plate_text == "LEGACY" && saved.plate_type == 1);
+        CHECK(saved.mods.size() == 5 && saved.lights.size() == 1 && saved.lights.front().on);
+        CHECK(!saved.handling.drift_mode && saved.handling.power_mult == 1.0f);
+        CHECK(saved.dirt == 0.25f && saved.engine_health == 1.0f);
+    }
+
+    TempDirectory temp;
+    const auto path = temp.path / "vise-menu-garage.json";
+    GarageStore store;
+    CHECK(store.load(temp.path));
+    CHECK(store.limit() == saved_entities::kMaxEntries);
+    for (std::size_t i = 0; i < saved_entities::kMaxEntries; ++i) {
+        CHECK(store.put(rich_garage_vehicle(i)));
+    }
+    CHECK(store.entries().size() == 256);
+    const auto saved_text = read_file(path);
+    CHECK(saved_text.size() > 1024u * 1024u);
+    CHECK(saved_text.size() <= saved_entities::kMaxFileBytes);
+
+    GarageStore loaded;
+    CHECK(loaded.load(temp.path));
+    CHECK(loaded.limit() == 256);
+    CHECK(loaded.entries().size() == saved_entities::kMaxEntries);
+    if (loaded.entries().size() == saved_entities::kMaxEntries) {
+        for (std::size_t i = 0; i < loaded.entries().size(); ++i) {
+            const auto want = rich_garage_vehicle(i);
+            const auto& got = loaded.entries()[i];
+            CHECK(got.name == want.name);
+            CHECK(got.mods.size() == kMaxGarageMods);
+            CHECK(got.lights.size() == kMaxGarageLightGroups);
+            CHECK(garage_vehicle_matches(got, want));
+        }
+    }
+
+    const auto overflow_vehicle = rich_garage_vehicle(saved_entities::kMaxEntries);
+    CHECK(!store.put(overflow_vehicle));
+    CHECK(store.entries().size() == 256);
+    CHECK(read_file(path) == saved_text);
+
+    const auto first_line = saved_text.find("\n    {");
+    const auto line_break = first_line == std::string::npos ? std::string::npos : saved_text.find('\n', first_line + 1);
+    const auto closing = saved_text.rfind("\n  ]");
+    CHECK(first_line != std::string::npos && line_break != std::string::npos && closing != std::string::npos);
+    if (first_line != std::string::npos && line_break != std::string::npos && closing != std::string::npos &&
+        line_break > first_line + 5 && closing > line_break) {
+        auto vehicle_json = saved_text.substr(first_line + 5, line_break - (first_line + 5));
+        if (!vehicle_json.empty() && vehicle_json.back() == ',') vehicle_json.pop_back();
+        CHECK(!vehicle_json.empty() && vehicle_json.front() == '{' && vehicle_json.back() == '}');
+        auto overflow = saved_text;
+        overflow.insert(closing, ",\n    " + vehicle_json);
+        write_file(path, overflow);
+        GarageStore blocked;
+        CHECK(!blocked.load(temp.path));
+        CHECK(blocked.entries().empty());
+        CHECK(!blocked.put(overflow_vehicle));
+        write_file(path, saved_text);
+        CHECK(store.load(temp.path));
+        CHECK(store.entries().size() == 256);
+    }
+
+    auto replaced = rich_garage_vehicle(3);
+    replaced.dirt = 0.25f;
+    CHECK(store.put(replaced, true));
+    CHECK(store.entries().size() == 256);
+    CHECK(store.entries()[3].name == replaced.name);
+    CHECK(store.entries()[3].dirt == 0.25f);
+    CHECK(store.entries()[3].mods == replaced.mods);
+
+    CHECK(store.erase(rich_garage_vehicle(10).name));
+    CHECK(store.entries().size() == 255);
+    CHECK(store.put(rich_garage_vehicle(256)));
+    CHECK(store.entries().size() == 256);
+    CHECK(!store.put(rich_garage_vehicle(257)));
+    CHECK(store.entries().size() == 256);
+}
+
 void test_garage() {
     TempDirectory temp;
     const auto path = temp.path / "vise-menu-garage.json";
     GarageStore store;
+    CHECK(saved_entities::kMaxEntries == 256);
+    CHECK(saved_entities::kMaxFileBytes == 8u * 1024u * 1024u);
+    CHECK(saved_entities::kMaxJsonNodes == 262144u);
+    CHECK(store.limit() == 256);
     CHECK(store.load(temp.path));
     CHECK(store.entries().empty());
 
@@ -147,14 +327,62 @@ void test_garage() {
     CHECK(store.load(temp.path));
     CHECK(store.erase("Vice Sunset"));
     CHECK(loaded.load(temp.path) && loaded.entries().empty());
+    test_garage_capacity();
 }
 
 bool approx(float a, float b) { return std::abs(a - b) < 0.0001f; }
+
+void test_prop_set_cap() {
+    TempDirectory temp;
+    const auto path = temp.path / "vise-menu-propsets.json";
+    PropSetStore store;
+    CHECK(store.load(temp.path));
+    CHECK(kMaxPropSets == 64);
+    CHECK(store.limit() == 64);
+    for (std::size_t i = 0; i < kMaxPropSets; ++i) {
+        PropSet set;
+        set.name = "Layout " + std::to_string(i);
+        set.anchor = {100.0f, 200.0f, 30.0f};
+        set.heading = 0.25f;
+        set.props.push_back(
+            {0x1000000000000001ull, "prop_cone", {100.0f, 200.0f, 30.0f}, {0.0f, 0.0f, 0.0f}, true, false, true});
+        CHECK(store.put(set));
+    }
+    CHECK(store.entries().size() == 64);
+    PropSetStore loaded;
+    CHECK(loaded.load(temp.path));
+    CHECK(loaded.limit() == kMaxPropSets);
+    CHECK(loaded.entries().size() == 64);
+    if (loaded.entries().size() == 64) {
+        CHECK(loaded.entries().front().name == "Layout 0");
+        CHECK(loaded.entries().back().name == "Layout 63");
+        CHECK(loaded.entries().front().props.size() == 1);
+    }
+
+    PropSet extra;
+    extra.name = "Layout overflow";
+    extra.anchor = {100.0f, 200.0f, 30.0f};
+    extra.heading = 0.25f;
+    extra.props.push_back(
+        {0x1000000000000001ull, "prop_cone", {100.0f, 200.0f, 30.0f}, {0.0f, 0.0f, 0.0f}, true, false, true});
+    const auto full = read_file(path);
+    CHECK(!store.put(extra));
+    CHECK(store.entries().size() == 64);
+    CHECK(read_file(path) == full);
+
+    auto replaced = store.entries().front();
+    replaced.heading = 1.0f;
+    CHECK(store.put(replaced, true));
+    CHECK(store.entries().size() == 64);
+    CHECK(store.entries().front().heading == 1.0f);
+    CHECK(store.entries().front().name == "Layout 0");
+}
 
 void test_prop_sets() {
     TempDirectory temp;
     const auto path = temp.path / "vise-menu-propsets.json";
     PropSetStore store;
+    CHECK(store.limit() == kMaxPropSets);
     CHECK(store.load(temp.path));
     PropSet set;
     set.name = "Docks \"Night Layout\"";
@@ -206,6 +434,7 @@ void test_prop_sets() {
     CHECK(loaded.load(temp.path));
     CHECK(loaded.erase(set.name));
     CHECK(store.load(temp.path) && store.entries().empty());
+    test_prop_set_cap();
 }
 
 void test_weapon_catalog() {

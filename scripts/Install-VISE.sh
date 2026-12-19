@@ -20,11 +20,14 @@ Usage:
   ./Install-VISE.sh                              Interactive menu (TTY) or auto-detect install
   ./Install-VISE.sh <runner_dir>                 Install / update VISE into <runner_dir>
   ./Install-VISE.sh --install [runner_dir]       Install / update VISE (auto-detects runner if omitted)
+  ./Install-VISE.sh --pengvin [runner_dir]       Print the LD_PRELOAD command and write run-with-vise.sh
   ./Install-VISE.sh --doctor <runner_dir>        Verify installation, profiles, plugins, and vise.log
   ./Install-VISE.sh --uninstall <runner_dir>     Cleanly remove VISE files (keeps runner, saves, edits)
 
 Options:
   -t, --target <dir>              Target runner directory (PengVIn, xmem, Vesper, or Proton runner root)
+      --game-dir <dir>            Alias for --target (PengVIn game directory)
+      --runner-dir <dir>          Alias for --target (PengVIn runner directory)
   -b, --bundle <path>             VISE bundle directory, .tar.gz (native Linux), or .zip (Proton/Wine)
   -p, --platform <auto|linux|windows>
                                   Target runtime layout (default: auto)
@@ -41,7 +44,10 @@ Examples:
 
   # PengVIn / xmem (Native Linux ELF — use VISE-Linux-Runner-Bundle-*-linux-x64.tar.gz):
   ./Install-VISE.sh --install /opt/pengvin
+  cd /opt/pengvin && ./run-with-vise.sh
   cd /opt/pengvin && LD_PRELOAD="$PWD/libvise_core.so" ./pengvin
+  # Do not import libvise_core.so or plugins/libvise-luau.so in the PengVIn
+  # launcher plugin UI. That ABI is different and reports "Built for an old PengVIn".
 
 Environment:
   PENGVIN_DIR                     Explicit PengVIn directory for automatic runner detection
@@ -130,6 +136,23 @@ while [ "$#" -gt 0 ]; do
                 TARGET_DIR="$1"
                 shift
             fi
+            ;;
+        --pengvin)
+            ACTION="pengvin"
+            shift
+            if [ "$#" -gt 0 ] && [[ "$1" != -* ]] && [ -z "$TARGET_DIR" ]; then
+                TARGET_DIR="$1"
+                shift
+            fi
+            ;;
+        --game-dir|--runner-dir)
+            [ "$#" -ge 2 ] || die "Missing value for $1"
+            TARGET_DIR="$2"
+            shift 2
+            ;;
+        --game-dir=*|--runner-dir=*)
+            TARGET_DIR="${1#*=}"
+            shift
             ;;
         -t|--target)
             [ "$#" -ge 2 ] || die "Missing value for $1"
@@ -551,6 +574,8 @@ warn_pengvin_mods_manager_drop() {
     printf 'Move the libraries out of the manager folder.\n' >&2
     printf 'Native ELF: place libvise_core.so beside the runner and launch with LD_PRELOAD:\n' >&2
     printf '  LD_PRELOAD="$PWD/libvise_core.so" ./pengvin\n' >&2
+    printf '  or ./run-with-vise.sh\n' >&2
+    printf 'Do not import libvise_core.so or plugins/libvise-luau.so in the PengVIn launcher plugin UI ("Built for an old PengVIn").\n' >&2
     printf 'Proton / Wine (PengVIn run.sh): install the Windows bundle beside the .exe and launch with:\n' >&2
     printf '  ./run.sh play '\''WINEDLLOVERRIDES=mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d'\''\n' >&2
     return 0
@@ -783,6 +808,21 @@ run_doctor() {
     "${cmd[@]}"
 }
 
+run_pengvin() {
+    local target="$1"
+    local cmd=("$PYTHON_BIN" "$MANAGE_PY" pengvin)
+    if [ -n "$target" ]; then
+        cmd+=(--target "$target")
+    fi
+    if [ "$DRY_RUN" -eq 1 ]; then
+        cmd+=(--dry-run)
+    fi
+    if [ "$JSON_OUT" -eq 1 ]; then
+        cmd+=(--json)
+    fi
+    "${cmd[@]}"
+}
+
 run_uninstall() {
     local target="$1"
     [ -n "$target" ] || die "Specify a runner directory for --uninstall (e.g. ./Install-VISE.sh --uninstall ~/Games/PengVIn)."
@@ -908,6 +948,9 @@ case "$ACTION" in
         ;;
     uninstall)
         run_uninstall "$TARGET_DIR"
+        ;;
+    pengvin)
+        run_pengvin "$TARGET_DIR"
         ;;
     *)
         die "Unsupported action '$ACTION'."

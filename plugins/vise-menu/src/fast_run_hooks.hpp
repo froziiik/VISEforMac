@@ -501,7 +501,9 @@ public:
         cleanup_cave();
     }
 
-    [[nodiscard]] bool is_active() const noexcept { return installed_ && phys_patch_.active; }
+    [[nodiscard]] bool is_active() const noexcept {
+        return installed_ && phys_patch_.active && shared_ != nullptr && shared_->player_phys != 0u;
+    }
 
 private:
     void cleanup_cave() noexcept {

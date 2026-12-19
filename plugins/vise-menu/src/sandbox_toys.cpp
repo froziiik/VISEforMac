@@ -234,6 +234,72 @@ struct NearbyEntity {
 
 } // namespace
 
+namespace sandbox {
+
+void wake_cannon_vehicle(const natives::Invoker& inv,
+                         vise::NativeHandle veh,
+                         vise::Vec3 velocity,
+                         bool apply_impulse) noexcept {
+    if (!inv.ready() || !Trainer::entity_guid_callable(veh)) {
+        return;
+    }
+    struct Ops {
+        const natives::Invoker& inv;
+        vise::NativeHandle veh;
+        void set_mission_entity(bool a, bool b) {
+            inv.call<void>(natives::hash::SET_ENTITY_AS_MISSION_ENTITY, veh, a, b);
+        }
+        void load_collision(bool on) {
+            inv.call<void>(natives::hash::SET_ENTITY_LOAD_COLLISION_FLAG, veh, on);
+        }
+        void clear_freeze_waiting_on_collision(bool on) {
+            inv.call<void>(natives::hash::SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION, veh, on);
+        }
+        void enable_collision(bool on, bool keep_physics, bool p3) {
+            inv.call<void>(natives::hash::SET_ENTITY_COLLISION, veh, on, keep_physics, p3);
+        }
+        void unfreeze(bool frozen) {
+            inv.call<void>(natives::hash::FREEZE_ENTITY_POSITION, veh, frozen);
+        }
+        void set_dynamic(bool on) {
+            inv.call<void>(natives::hash::SET_ENTITY_DYNAMIC, veh, on);
+        }
+        void set_entity_gravity(bool on) {
+            inv.call<void>(natives::hash::SET_ENTITY_HAS_GRAVITY, veh, on);
+        }
+        void set_vehicle_gravity(bool on) {
+            inv.call<void>(natives::hash::SET_VEHICLE_GRAVITY, veh, on);
+        }
+        void activate_physics() {
+            inv.call<void>(natives::hash::ACTIVATE_PHYSICS, veh);
+        }
+        void set_engine_on(bool on, bool instantly, bool disable_auto_start) {
+            inv.call<void>(natives::hash::SET_VEHICLE_ENGINE_ON, veh, on, instantly, disable_auto_start);
+        }
+        void set_forward_speed(float speed, bool deferred) {
+            inv.call<void>(natives::hash::SET_VEHICLE_FORWARD_SPEED, veh, speed, deferred);
+        }
+        void set_velocity(vise::Vec3 vel) {
+            inv.call<void>(natives::hash::SET_ENTITY_VELOCITY, veh, vel);
+        }
+        void apply_launch_impulse(vise::Vec3 impulse) {
+            if (!finite_vec(impulse)) {
+                return;
+            }
+            inv.call<void>(natives::hash::APPLY_FORCE_TO_ENTITY,
+                           veh,
+                           static_cast<int32_t>(1),
+                           impulse,
+                           vise::Vec3{0.0f, 0.0f, 0.0f},
+                           static_cast<int32_t>(0),
+                           false, true, true, false, true);
+        }
+    };
+    run_vehicle_cannon_wake(Ops{inv, veh}, velocity, apply_impulse);
+}
+
+} // namespace sandbox
+
 void Trainer::apply_sandbox_toys_tick(vise::NativeHandle ped, double dt) {
     sandbox_rt_.clock_sec += dt;
     const double now = sandbox_rt_.clock_sec;

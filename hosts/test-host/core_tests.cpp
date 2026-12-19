@@ -2251,6 +2251,9 @@ struct MockPauseBackendState {
     uint32_t active_row = 0u;
     uint32_t last_restored_row = 0u;
     uint32_t last_removed_row = 0u;
+    uint32_t icon_kind = 0u;
+    uint32_t icon_index = 0u;
+    uint64_t icon_key = 0u;
 };
 
 vise_status_t mock_pause_add(void* user, std::string_view, uint32_t* out_id) noexcept
@@ -2259,6 +2262,17 @@ vise_status_t mock_pause_add(void* user, std::string_view, uint32_t* out_id) noe
     ++s.add_calls;
     *out_id = s.next_id++;
     return VISE_OK;
+}
+
+vise_status_t mock_pause_add_ex(void* user, std::string_view label,
+                               uint32_t kind, uint32_t index, uint64_t key,
+                               uint32_t* out_id) noexcept
+{
+    auto& s = *static_cast<MockPauseBackendState*>(user);
+    s.icon_kind = kind;
+    s.icon_index = index;
+    s.icon_key = key;
+    return mock_pause_add(user, label, out_id);
 }
 
 vise_status_t mock_pause_remove(void* user, uint32_t row_id) noexcept
@@ -2298,6 +2312,97 @@ int32_t VISE_CALL drain_pause_select(void* user, vise_handle_t)
 
 bool abi_15_pause_menu()
 {
+    static_assert(sizeof(vise_pause_entry_desc_v1) == 64u);
+    static_assert(offsetof(vise_pause_entry_desc_v1, icon_kind) == 48u);
+    static_assert(offsetof(vise_pause_entry_desc_v1, icon_index) == 52u);
+    static_assert(offsetof(vise_pause_entry_desc_v1, icon_key) == 56u);
+    {
+        MockPauseBackendState state{};
+        const Core::PauseMenuBackend backend{
+            &state, mock_pause_add, mock_pause_remove, mock_pause_set_active, mock_pause_add_ex};
+        Core core;
+        core.set_pause_menu_backend(&backend);
+        Core::Plugin plugin(core);
+        CHECK(plugin.start(init_first) == VISE_OK);
+        const vise::Host api(first_api);
+        PauseTestContext ctx{api};
+        // An actual ABI 1.5 allocation, with no tail storage to read.
+        struct LegacyDesc {
+            uint32_t size;
+            uint32_t flags;
+            vise_str_view_t label;
+            vise_pause_select_fn on_select;
+            vise_pause_command_fn on_command;
+            void* user;
+        } legacy{VISE_PAUSE_ENTRY_DESC_V15_SIZE, 0u, vise::view("Legacy"),
+                 pause_test_select, nullptr, &ctx};
+        static_assert(sizeof(LegacyDesc) == VISE_PAUSE_ENTRY_DESC_V15_SIZE);
+        vise_handle_t handle{};
+        CHECK(api.register_pause_entry(
+            reinterpret_cast<const vise_pause_entry_desc_v1*>(&legacy), &handle) == VISE_OK);
+        CHECK(state.icon_kind == VISE_PAUSE_ICON_DEFAULT && state.icon_index == 5u);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+
+        vise_pause_entry_desc_v1 desc{};
+        desc.label = vise::view("Icon row");
+        desc.on_select = pause_test_select;
+        desc.user = &ctx;
+        desc.icon_kind = VISE_PAUSE_ICON_KEY;
+        desc.icon_index = UINT32_MAX;
+        desc.icon_key = UINT64_MAX;
+        for (uint32_t size = 48u; size < 64u; ++size) {
+            desc.size = size;
+            CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+            CHECK(state.icon_kind == VISE_PAUSE_ICON_DEFAULT && state.icon_index == 5u &&
+                  state.icon_key == 0u);
+            CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        }
+        desc.size = 47u;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_INVALID_ARG);
+        CHECK(!vise_handle_valid(handle));
+        desc.size = sizeof(desc);
+        desc.icon_kind = VISE_PAUSE_ICON_DEFAULT;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+        CHECK(state.icon_kind == VISE_PAUSE_ICON_DEFAULT && state.icon_index == 5u);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+        for (uint32_t index = 0u; index <= 5u; ++index) {
+            desc.icon_index = index;
+            CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+            CHECK(state.icon_kind == VISE_PAUSE_ICON_STOCK && state.icon_index == index);
+            CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        }
+        desc.icon_index = 6u;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_INVALID_ARG);
+        desc.icon_kind = 4u;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_INVALID_ARG);
+        desc.icon_kind = VISE_PAUSE_ICON_NONE;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_NOT_SUPPORTED);
+        desc.icon_kind = VISE_PAUSE_ICON_KEY;
+        for (const uint64_t key : {uint64_t{0u}, UINT64_MAX}) {
+            desc.icon_key = key;
+            CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_NOT_SUPPORTED);
+            CHECK(!vise_handle_valid(handle));
+        }
+        desc.size = 80u; // Future suffixes stay accepted.
+        desc.icon_kind = VISE_PAUSE_ICON_STOCK;
+        desc.icon_index = 2u;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        CHECK(api.register_pause_entry("Wrapper", pause_test_select, nullptr, &ctx,
+            VISE_PAUSE_ICON_STOCK, 0u, &handle) == VISE_OK);
+        CHECK(state.icon_kind == VISE_PAUSE_ICON_STOCK && state.icon_index == 0u);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        // Older backends must not silently replace a requested stock icon.
+        const Core::PauseMenuBackend older{
+            &state, mock_pause_add, mock_pause_remove, mock_pause_set_active};
+        core.set_pause_menu_backend(&older);
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_ERR_NOT_SUPPORTED);
+        desc.icon_index = 5u;
+        CHECK(api.register_pause_entry(&desc, &handle) == VISE_OK);
+        CHECK(api.unregister_pause_entry(handle) == VISE_OK);
+        plugin.stop();
+    }
     // 1. Disabled by default: capability is 0 and registration returns NOT_SUPPORTED.
     {
         Core core;

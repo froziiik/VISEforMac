@@ -1,6 +1,9 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
-#include <vise/compat/vicehook_v010.h>
+#include <vise/compat/keyboard_poll.hpp>
+#include <vise/compat/vicehook_v017.h>
+#include <vise/text_labels.hpp>
+#include "vh_audio.hpp"
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
 #include <vise/object_spawn.hpp>
@@ -11,6 +14,7 @@
 
 #include "compat_overlay.hpp"
 #include "vicehook_flow.hpp"
+#include "vicehook_keys.hpp"
 #include "vicehook_pad.hpp"
 #include "vicehook_raster.hpp"
 
@@ -27,6 +31,7 @@
 #include <cwchar>
 #include <filesystem>
 #include <memory>
+#include <system_error>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -39,12 +44,18 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x000E00u;
+constexpr uint32_t kCompatHookVersion = 0x001100u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
 constexpr size_t kMaxPhoneApps = 6u;
 constexpr size_t kMaxWatchersPerNative = 4u;
+
+void extended_tick() noexcept;
+void extended_cleanup(HMODULE owner) noexcept;
+void forget_marker_colour(int id) noexcept;
+int extended_feature(const char* name) noexcept;
+int game_picture_texture(const char* name);
 
 struct NativeStage {
     uint64_t hash = 0u;
@@ -54,6 +65,8 @@ struct NativeStage {
 };
 
 thread_local NativeStage g_tls_stage{};
+thread_local bool g_in_plugin_callback = false;
+thread_local HMODULE g_callback_owner = nullptr;
 thread_local bool g_in_on_load = false;
 thread_local bool g_in_unload_handler = false;
 thread_local bool g_in_native_watcher = false;
@@ -115,6 +128,9 @@ struct ViceHookRuntime {
     std::recursive_mutex key_dispatch_mutex;
     const vise_host_api_v1* host = nullptr;
     HANDLE process_token = nullptr;
+    void* hinted_image = nullptr;
+    uint64_t hinted_image_size = 0;
+    uint32_t hinted_timestamp = 0;
     vise_handle_t tick_handle{};
     vise_handle_t hud_handle{};
     vise_handle_t key_handle{};
@@ -126,12 +142,13 @@ struct ViceHookRuntime {
     size_t key_event_count = 0;
     std::vector<std::string> queued_notifications;
     std::array<bool, 256> key_down_state{};
-    // GetAsyncKeyState fallback (GameInput runners that never post WM_KEY*).
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_since{};
-    std::array<std::chrono::steady_clock::time_point, 256> key_poll_repeat{};
-    std::array<uint8_t, 256> key_poll_armed{};
+    std::array<vise::compat::KeyboardPollState, 256> key_poll{};
     WORD pad_keys = 0;
     std::atomic<uint32_t> input_block_flags{0u};
+    // Release-stored after the flag / blocked-key bit, so a reader that acquires
+    // this timestamp also sees that write. Not cleared on the tick: a stalled
+    // tick must expire through the 500 ms check, not wipe a call that just landed.
+    std::atomic<uint64_t> keyboard_block_armed_ms{0u};
     std::array<std::atomic_bool, 256> blocked_keys{};
     std::array<int, VH_KEY_COUNT> hook_keys{VK_OEM_3, VK_INSERT};
     bool perf_log = false;
@@ -257,7 +274,7 @@ bool on_script_context(const ViceHookRuntime& rt) noexcept
 {
     if (g_in_on_load || g_in_native_watcher || !rt.host)
         return false;
-    return on_script_fiber(rt) || g_in_unload_handler;
+    return on_script_fiber(rt) || g_in_unload_handler || g_in_plugin_callback;
 }
 
 HMODULE module_from_address(const void* address) noexcept
@@ -274,6 +291,8 @@ HMODULE module_from_address(const void* address) noexcept
 
 HMODULE current_script_module(const ViceHookRuntime& rt, const void* return_address) noexcept
 {
+    if (g_in_plugin_callback)
+        return g_callback_owner;
     if (IsThreadAFiber()) {
         const void* fiber = GetCurrentFiber();
         for (const auto& script : rt.scripts) {
@@ -494,6 +513,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
 {
     auto& rt = runtime();
     const auto started = std::chrono::steady_clock::now();
+    extended_tick();
     rt.overlay.commit_frame();
     submit_raster_frame(rt);
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
@@ -507,6 +527,7 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
     std::array<KeyEvent, 256> keys;
     size_t key_count = 0;
     bool poll_pad = false;
+    bool poll_kbd_fallback = false;
     std::vector<std::string> notifications;
     {
         std::scoped_lock lock(rt.mutex);
@@ -519,13 +540,12 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
             std::copy_n(rt.key_events.begin(), key_count, keys.begin());
             notifications.swap(rt.queued_notifications);
             poll_pad = !rt.key_handlers.empty();
+            poll_kbd_fallback = poll_pad;
         } else {
             rt.pad_keys = 0;
             if (services.live_game) {
                 rt.key_down_state.fill(false);
-                rt.key_poll_since.fill({});
-                rt.key_poll_repeat.fill({});
-                rt.key_poll_armed.fill(0);
+                rt.key_poll.fill({});
             }
         }
         rt.key_event_count = 0;
@@ -559,10 +579,10 @@ void VISE_CALL bridge_tick(void* /*user*/, double /*dt_seconds*/) noexcept
             seen_wndproc[keys[i].vk] = true;
         dispatch_key(keys[i].vk, keys[i].down, keys[i].modifiers);
     }
-    if (poll_pad) {
+    if (poll_kbd_fallback)
         poll_keyboard_fallback(rt, seen_wndproc);
+    if (poll_pad)
         poll_pad_keys(rt);
-    }
     for (const auto& notification : notifications)
         rt.overlay.push_notification(notification);
 
@@ -668,6 +688,10 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
         std::scoped_lock lock(rt.mutex);
         if (vk_code < rt.key_down_state.size()) {
             was_down = rt.key_down_state[vk_code];
+            if (down == 0 && !was_down)
+                return;
+            if (down != 0 && was_down && (modifiers & VISE_KEY_MOD_REPEAT) == 0u)
+                return;
             rt.key_down_state[vk_code] = (down != 0);
         }
         if (rt.services.live_game && !gameInView())
@@ -732,8 +756,6 @@ void dispatch_key(uint32_t vk_code, int32_t down, uint32_t modifiers) noexcept
 
 void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& seen_wndproc) noexcept
 {
-    constexpr auto kRepeatDelay = std::chrono::milliseconds(400);
-    constexpr auto kRepeatEvery = std::chrono::milliseconds(33);
     const auto now = std::chrono::steady_clock::now();
 
     uint32_t mods = VISE_KEY_MOD_NONE;
@@ -744,51 +766,22 @@ void poll_keyboard_fallback(ViceHookRuntime& rt, const std::array<bool, 256>& se
     if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)
         mods |= VISE_KEY_MOD_ALT;
 
-    // 0 = idle, 1 = rising, 2 = auto-repeat, 3 = falling. Handlers run after the lock drops.
-    std::array<uint8_t, 256> action{};
+    using Action = vise::compat::KeyboardPollAction;
+    std::array<Action, 256> action{};
     {
         std::scoped_lock lock(rt.mutex);
-        for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-            if (vk >= static_cast<uint32_t>(VK_LBUTTON) && vk <= static_cast<uint32_t>(VK_XBUTTON2))
-                continue;
-            if (seen_wndproc[vk])
-                continue;
+        for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
             const bool down = (GetAsyncKeyState(static_cast<int>(vk)) & 0x8000) != 0;
-            const bool was = rt.key_down_state[vk];
-            if (down && !was) {
-                action[vk] = 1u;
-                rt.key_poll_since[vk] = now;
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 1u;
-            } else if (down && was) {
-                if (rt.key_poll_armed[vk] == 0u) {
-                    rt.key_poll_since[vk] = now;
-                    rt.key_poll_repeat[vk] = {};
-                    rt.key_poll_armed[vk] = 1u;
-                }
-                const auto since = rt.key_poll_since[vk];
-                const auto last = rt.key_poll_repeat[vk];
-                const bool delay_met = (now - since) >= kRepeatDelay;
-                const bool interval_met = last.time_since_epoch().count() == 0 || (now - last) >= kRepeatEvery;
-                if (delay_met && interval_met) {
-                    action[vk] = 2u;
-                    rt.key_poll_repeat[vk] = now;
-                }
-            } else if (!down && was) {
-                action[vk] = 3u;
-                rt.key_poll_since[vk] = {};
-                rt.key_poll_repeat[vk] = {};
-                rt.key_poll_armed[vk] = 0u;
-            }
+            action[vk] = rt.key_poll[vk].update(now, down, rt.key_down_state[vk], seen_wndproc[vk]);
         }
     }
 
-    for (uint32_t vk = 1u; vk <= 254u; ++vk) {
-        if (action[vk] == 1u)
+    for (uint32_t vk = VK_BACK; vk <= 254u; ++vk) {
+        if (action[vk] == Action::press)
             dispatch_key(vk, 1, mods);
-        else if (action[vk] == 2u)
+        else if (action[vk] == Action::repeat)
             dispatch_key(vk, 1, mods | VISE_KEY_MOD_REPEAT);
-        else if (action[vk] == 3u)
+        else if (action[vk] == Action::release)
             dispatch_key(vk, 0, mods);
     }
 }
@@ -891,13 +884,46 @@ void VISE_CALL on_load(vise_vh_on_load_fn callback)
         log_to_host(VISE_LOG_ERROR, "[ViceHook] ViceHookOnLoad faulted");
 }
 
+// Game/runner polls only. Plugin and VISE Menu imports are not patched, so they
+// never enter this callback.
+bool game_hides_polled_key(int vk) noexcept
+{
+    if (vk <= 0 || vk >= 256)
+        return false;
+    auto& rt = runtime();
+    const uint64_t armed = rt.keyboard_block_armed_ms.load(std::memory_order_acquire);
+    const uint32_t flags = rt.input_block_flags.load(std::memory_order_acquire);
+    const bool specific = rt.blocked_keys[static_cast<size_t>(vk)].load(std::memory_order_relaxed);
+    return vise::compat::vh_keyboard_hide_key(flags, specific, vise::compat::VhKeyCaller::Game, vk,
+                                             GetTickCount64(), armed);
+}
+
+// SDL_GetKeyboardState is the whole map. Blank it only for VH_BLOCK_KEYBOARD,
+// not for a single blockGameKey (that would hide every key from SDL).
+bool game_blanks_polled_keyboard() noexcept
+{
+    auto& rt = runtime();
+    const uint64_t armed = rt.keyboard_block_armed_ms.load(std::memory_order_acquire);
+    const uint32_t flags = rt.input_block_flags.load(std::memory_order_acquire);
+    return vise::compat::vh_keyboard_hide_key(flags, false, vise::compat::VhKeyCaller::Game, VK_ESCAPE,
+                                             GetTickCount64(), armed);
+}
+
+std::atomic<bool> g_logged_keyboard_block{false};
+
+void ensure_keyboard_hooks() noexcept
+{
+    if (!vise::compat::refresh_game_keyboard_block())
+        return;
+    if (g_logged_keyboard_block.exchange(true, std::memory_order_relaxed))
+        return;
+    log_to_host(VISE_LOG_INFO, "[ViceHook] blocking polled keyboard input from the runner");
+}
+
 int VISE_CALL key_blocked(uint32_t vk)
 {
     auto& rt = runtime();
-    if (vk >= rt.blocked_keys.size())
-        return 0;
-    if (rt.blocked_keys[vk].load(std::memory_order_relaxed) ||
-        (rt.input_block_flags.load(std::memory_order_acquire) & VH_BLOCK_KEYBOARD))
+    if (vk < rt.blocked_keys.size() && game_hides_polled_key(static_cast<int>(vk)))
         return 1;
     std::scoped_lock lock(rt.mutex);
     return vk && (vk == static_cast<uint32_t>(rt.hook_keys[VH_KEY_CONSOLE]) ||
@@ -928,6 +954,7 @@ void VISE_CALL before_unload(void* module)
         }
     }
     run_unload_handlers(to_run);
+    extended_cleanup(mod);
 
     unbind_owned_native_watches(rt, mod, false);
     wait_watch_calls_idle();
@@ -1106,7 +1133,7 @@ bool native_on_script_fiber() noexcept
         return false;
     auto& rt = runtime();
     std::scoped_lock lock(rt.mutex);
-    return on_script_fiber(rt);
+    return on_script_fiber(rt) || g_in_plugin_callback;
 }
 
 void note_native_refused() noexcept
@@ -1178,16 +1205,20 @@ bool name_is(const char* name, const char* const* table, size_t count) noexcept
     return false;
 }
 
-bool name_has_prefix(const char* name, const char* prefix) noexcept
-{
-    const size_t length = std::strlen(prefix);
-    return std::strncmp(name, prefix, length) == 0;
-}
-
 int probe_hook_feature(const char* name) noexcept
 {
     if (!name || name[0] == '\0')
         return -1;
+    static constexpr const char* exports[] = {
+#define VH_EXPORT(symbol, since) #symbol,
+#include "../exports0170.inc"
+#undef VH_EXPORT
+    };
+    if (!name_is(name, exports, std::size(exports)))
+        return -1;
+    const int extended = extended_feature(name);
+    if (extended != -2)
+        return runtime().canonical_name ? extended : 0;
 
     static constexpr const char* kUnavailable[] = {
         "giveItem", "spawnPedOutfit", "worldGetAll",
@@ -1207,6 +1238,7 @@ int probe_hook_feature(const char* name) noexcept
         "getPadState", "getPadKind", "getMouseState",
         "drawRect", "drawText", "drawTextFont", "drawPoly", "drawLine", "beginMask", "endMask",
         "createTexture", "createTextureFromPixels", "setTexturePixels", "drawImage", "drawImageAdd",
+        "drawImageFrame", "getImageInfo", "createFont", "getTextWidthFont",
         "preloadTextures", "releaseTexture", "showNotification", "getTextWidth", "keyToText",
         "spawnObject", "spawnVehicle", "spawnPed", "giveWeapon",
         "getVehicleParts", "addVehiclePart", "removeVehiclePart",
@@ -1219,18 +1251,11 @@ int probe_hook_feature(const char* name) noexcept
         "phoneAppAdd", "phoneAppRemove", "phoneAppShown",
         "mapMarkerAdd", "mapMarkerAddForEntity", "mapMarkerMove", "mapMarkerRemove", "mapMarkerName",
     };
-    static constexpr const char* kUnavailablePrefix[] = {
-        "audio", "hud", "rpfMod", "menu", "event", "outfit", "timecycle", "money", "present",
-    };
-
-    const bool unavailable = name_is(name, kUnavailable, std::size(kUnavailable)) ||
-                             std::ranges::any_of(kUnavailablePrefix, [name](const char* prefix) {
-                                 return name_has_prefix(name, prefix);
-                             });
+    const bool unavailable = name_is(name, kUnavailable, std::size(kUnavailable));
     const bool story = name_is(name, kStory, std::size(kStory));
     const bool ready = name_is(name, kReady, std::size(kReady));
     if (!unavailable && !story && !ready)
-        return -1;
+        return 0;
     if (!runtime().canonical_name)
         return 0;
     if (unavailable)
@@ -1277,7 +1302,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.10.1-compat";
+    static constexpr char kVersion[] = "0.17.0-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1340,11 +1365,17 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         }
     }
     start_mouse_hook();
+    if (vise::compat::install_game_keyboard_block(&game_hides_polled_key, &game_blanks_polled_keyboard)) {
+        g_logged_keyboard_block.store(true, std::memory_order_relaxed);
+        log_to_host(VISE_LOG_INFO, "[ViceHook] blocking polled keyboard input from the runner");
+    }
     return VISE_OK;
 }
 
 VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_api_v1* /*host*/)
 {
+    vise::compat::uninstall_game_keyboard_block();
+    g_logged_keyboard_block.store(false, std::memory_order_relaxed);
     stop_mouse_hook();
     reset_native_faults();
     auto& rt = runtime();
@@ -1384,10 +1415,12 @@ VISE_PLUGIN_EXPORT void VISE_CALL vise_compat_vicehook_shutdown(const vise_host_
         rec->pending_spawn = true;
         rec->running_fiber = nullptr;
     }
+    rt.keyboard_block_armed_ms.store(0u, std::memory_order_relaxed);
     if (rt.input_block_flags.exchange(0u, std::memory_order_acq_rel) & VH_BLOCK_PAD_NAV)
         vise::compat::block_vicehook_pad_navigation(false);
     rt.overlay.clear_all();
     rt.key_down_state.fill(false);
+    rt.key_poll.fill({});
     rt.key_event_count = 0;
     rt.pad_keys = 0;
     rt.queued_notifications.clear();
@@ -1406,6 +1439,8 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
     const vise_vh_compat_services_v1* services, vise_vh_compat_control_v1* control)
 {
     auto& rt = runtime();
+    if (!services)
+        extended_cleanup(nullptr);
     rt.raster.stop(); // restarted on the next tick if the new services can show its pictures
     std::scoped_lock lock(rt.mutex);
     if (!services) {
@@ -1463,6 +1498,8 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
                               sizeof(rt.services.native_watch_tap));
     if (services->size < kNativeTapEnd)
         rt.services.native_watch_tap = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, set_game_image) + sizeof(rt.services.set_game_image))
+        rt.services.set_game_image = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -1568,6 +1605,8 @@ VH_API void scriptUnregister(HMODULE module)
 
 VH_API void scriptWait(DWORD ms)
 {
+    if (g_in_plugin_callback)
+        return;
     if (g_in_unload_handler || g_in_native_watcher || g_in_on_load)
         return;
     const vise_host_api_v1* host = nullptr;
@@ -1688,9 +1727,18 @@ VH_API void keyboardHandlerUnregister(KeyboardHandler handler)
 
 VH_API void blockGameInput(uint32_t what)
 {
-    const uint32_t previous = runtime().input_block_flags.fetch_or(
-        what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE), std::memory_order_acq_rel);
-    if ((what & VH_BLOCK_PAD_NAV) && !(previous & VH_BLOCK_PAD_NAV))
+    auto& rt = runtime();
+    uint32_t masked = what & (VH_BLOCK_KEYBOARD | VH_BLOCK_PAD_NAV | VH_BLOCK_MOUSE);
+    // Bit 8 is the 0.15 cursor flag. No clip layer: fold it into the mouse block and
+    // do not store the bit, so vh_mouse_eat keeps seeing VH_BLOCK_MOUSE.
+    if ((what & VH_BLOCK_MOUSE_POINTER) != 0u)
+        masked |= VH_BLOCK_MOUSE;
+    if ((masked & VH_BLOCK_KEYBOARD) != 0u)
+        ensure_keyboard_hooks();
+    const uint32_t previous = rt.input_block_flags.fetch_or(masked, std::memory_order_acq_rel);
+    if ((masked & VH_BLOCK_KEYBOARD) != 0u)
+        rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
+    if ((masked & VH_BLOCK_PAD_NAV) != 0u && (previous & VH_BLOCK_PAD_NAV) == 0u)
         vise::compat::block_vicehook_pad_navigation(true);
 }
 
@@ -1798,6 +1846,8 @@ VH_API int createTexture(const char* utf8Path)
 {
     if (!utf8Path || utf8Path[0] == '\0')
         return -1;
+    if (std::string_view(utf8Path).starts_with("game-picture:"))
+        return game_picture_texture(utf8Path + 13);
     auto& rt = runtime();
     uint32_t id = rt.overlay.register_texture(nullptr, rt.self_dir, utf8Path);
     if (id != 0u)
@@ -1848,14 +1898,24 @@ VH_API void drawImage(int texture, float x, float y, float w, float h, float opa
     const float clamped = std::clamp(opacity, 0.0f, 1.0f);
     const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
     const uint32_t rgba = 0xFFFFFF00u | alpha;
-    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba);
+    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, -1);
+}
+
+VH_API void drawImageFrame(int texture, int frame, float x, float y, float w, float h, float opacity)
+{
+    if (texture <= 0 || frame < 0 || !std::isfinite(opacity) || opacity <= 0.0f)
+        return;
+    const float clamped = std::clamp(opacity, 0.0f, 1.0f);
+    const uint32_t alpha = static_cast<uint32_t>(std::lround(clamped * 255.0f)) & 0xFFu;
+    const uint32_t rgba = 0xFFFFFF00u | alpha;
+    (void)runtime().overlay.add_image(static_cast<uint32_t>(texture), x, y, w, h, rgba, frame);
 }
 
 VH_API void drawImageAdd(int texture, float x, float y, float w, float h, uint32_t tint)
 {
     if (texture <= 0)
         return;
-    (void)runtime().overlay.add_image_additive(static_cast<uint32_t>(texture), x, y, w, h, tint);
+    (void)runtime().overlay.add_image_additive(static_cast<uint32_t>(texture), x, y, w, h, tint, -1);
 }
 
 VH_API void preloadTextures(const int* ids, int n)
@@ -2281,6 +2341,8 @@ VH_API uint32_t getGameVersion(void)
     {
         auto& rt = runtime();
         std::scoped_lock lock(rt.mutex);
+        if (rt.hinted_image)
+            return rt.hinted_timestamp;
         host = rt.host;
     }
     if (!host || !host->target_image)
@@ -2313,6 +2375,8 @@ VH_API void* getGameBase(void)
     {
         auto& rt = runtime();
         std::scoped_lock lock(rt.mutex);
+        if (rt.hinted_image)
+            return rt.hinted_image;
         host = rt.host;
     }
     if (!host || !host->target_image)
@@ -2327,8 +2391,11 @@ VH_API void* getGameBase(void)
 VH_API void blockGameKey(int vk)
 {
     auto& rt = runtime();
-    if (vk > 0 && static_cast<size_t>(vk) < rt.blocked_keys.size())
-        rt.blocked_keys[vk].store(true, std::memory_order_relaxed);
+    if (vk <= 0 || static_cast<size_t>(vk) >= rt.blocked_keys.size())
+        return;
+    ensure_keyboard_hooks();
+    rt.blocked_keys[static_cast<size_t>(vk)].store(true, std::memory_order_relaxed);
+    rt.keyboard_block_armed_ms.store(GetTickCount64(), std::memory_order_release);
 }
 
 namespace {
@@ -2517,7 +2584,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.10.1 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.17.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)
@@ -3419,7 +3486,121 @@ VH_API float getTextWidth(const char* utf8, float size)
     }
     if (vw < 1.0f || vh < 1.0f)
         return 0.0f;
-    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh);
+    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh, 0);
+}
+
+namespace {
+
+bool vh_font_file_name(const char* utf8) noexcept
+{
+    if (std::strchr(utf8, '\\') != nullptr || std::strchr(utf8, '/') != nullptr)
+        return true;
+    const std::size_t n = std::strlen(utf8);
+    if (n < 4)
+        return false;
+    char ext[5]{};
+    for (int i = 0; i < 4; ++i) {
+        char c = utf8[n - 4u + static_cast<std::size_t>(i)];
+        if (c >= 'A' && c <= 'Z')
+            c = static_cast<char>(c - 'A' + 'a');
+        ext[i] = c;
+    }
+    return std::strcmp(ext, ".ttf") == 0 || std::strcmp(ext, ".otf") == 0 || std::strcmp(ext, ".ttc") == 0;
+}
+
+std::filesystem::path vh_utf8_path(std::string_view text)
+{
+    const auto* begin = reinterpret_cast<const char8_t*>(text.data());
+    return std::filesystem::path(std::u8string_view(begin, text.size()));
+}
+
+} // namespace
+
+VH_API int createFont(const char* utf8PathOrFamily, int weight, BOOL italic)
+{
+    if (!utf8PathOrFamily || utf8PathOrFamily[0] == '\0' || weight < 0 || weight > 999)
+        return -1;
+    try {
+        const bool italic_face = italic != FALSE;
+        if (vh_font_file_name(utf8PathOrFamily)) {
+            std::filesystem::path path = vh_utf8_path(utf8PathOrFamily);
+            if (path.is_relative()) {
+                const auto& base = runtime().self_dir;
+                if (base.empty())
+                    return -1;
+                path = base / path;
+            }
+            std::error_code ec;
+            const std::filesystem::path canon = std::filesystem::weakly_canonical(path, ec);
+            const std::filesystem::path resolved = ec ? path : canon;
+            ec.clear();
+            if (!std::filesystem::is_regular_file(resolved, ec) || ec)
+                return -1;
+            return vise::compat::vicehook_create_font(resolved.c_str(), nullptr, weight, italic_face);
+        }
+        const int family_weight = weight == 0 ? 400 : weight;
+        return vise::compat::vicehook_create_font(nullptr, utf8PathOrFamily, family_weight, italic_face);
+    } catch (...) {
+        return -1;
+    }
+}
+
+VH_API float getTextWidthFont(const char* utf8, float size, int font)
+{
+    if (!utf8 || utf8[0] == '\0' || !std::isfinite(size) || size <= 0.0f || size > 1.0e6f)
+        return 0.0f;
+
+    auto& rt = runtime();
+    float vw = rt.viewport_w.load(std::memory_order_acquire);
+    float vh = rt.viewport_h.load(std::memory_order_acquire);
+    if ((vw < 1.0f || vh < 1.0f) && is_live_game_session()) {
+        if (query_live_window_client_size(vw, vh)) {
+            rt.viewport_w.store(vw, std::memory_order_release);
+            rt.viewport_h.store(vh, std::memory_order_release);
+        }
+    }
+    if (vw < 1.0f || vh < 1.0f)
+        return 0.0f;
+    return vise::compat::ViceHookRaster::measure_text_width(utf8, size, vw, vh, font);
+}
+
+VH_API BOOL getImageInfo(int texture, int* width, int* height, int* frames, int* durationMs)
+{
+    if (texture <= 0)
+        return FALSE;
+    try {
+        auto& overlay = runtime().overlay;
+        const auto id = static_cast<uint32_t>(texture);
+        if (!overlay.has_texture(id))
+            return FALSE;
+        int w = 0;
+        int h = 0;
+        int frame_count = 1;
+        int duration = 0;
+        if (overlay.texture_is_memory(id)) {
+            uint32_t mw = 0;
+            uint32_t mh = 0;
+            if (!overlay.memory_texture_size(id, mw, mh))
+                return FALSE;
+            w = static_cast<int>(mw);
+            h = static_cast<int>(mh);
+        } else {
+            const std::string path = overlay.texture_path(id);
+            if (path.empty() || !vise::compat::vicehook_image_info(path, w, h, frame_count, duration))
+                return FALSE;
+        }
+        if (width)
+            *width = w;
+        if (height)
+            *height = h;
+        if (frames)
+            *frames = frame_count;
+        if (durationMs)
+            *durationMs = duration;
+        return TRUE;
+    } catch (...) {
+        return FALSE;
+    }
 }
 
 VH_API void unloadHandlerRegister(HMODULE module, void (*handler)(void))
@@ -3764,6 +3945,7 @@ VH_API int mapMarkerAdd(Vector3 pos, uint32_t style)
     if (blip_id == 0)
         return 0;
 
+    forget_marker_colour(blip_id);
     bool stored = false;
     {
         std::scoped_lock lock(rt.mutex);
@@ -3831,6 +4013,7 @@ VH_API int mapMarkerAddForEntity(Entity entity, uint32_t style)
     if (blip_id == 0)
         return 0;
 
+    forget_marker_colour(blip_id);
     bool stored = false;
     {
         std::scoped_lock lock(rt.mutex);
@@ -3920,14 +4103,17 @@ VH_API BOOL mapMarkerRemove(int id)
     if (st != VISE_OK && !defer)
         return FALSE;
 
-    std::scoped_lock lock(rt.mutex);
-    std::erase_if(rt.map_markers, [id](const MapMarkerRecord& marker) { return marker.id == id; });
-    if (defer) {
-        try {
-            rt.pending_blip_removals.push_back(id);
-        } catch (...) {
+    {
+        std::scoped_lock lock(rt.mutex);
+        std::erase_if(rt.map_markers, [id](const MapMarkerRecord& marker) { return marker.id == id; });
+        if (defer) {
+            try {
+                rt.pending_blip_removals.push_back(id);
+            } catch (...) {
+            }
         }
     }
+    forget_marker_colour(id);
     return TRUE;
 }
 
@@ -4101,3 +4287,5 @@ VH_API int getFlowActiveNodes(uint32_t* out, int cap)
     }
     return static_cast<int>(total);
 }
+
+#include "vh_0170.inc"

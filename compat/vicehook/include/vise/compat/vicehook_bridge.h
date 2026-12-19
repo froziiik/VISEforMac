@@ -91,6 +91,8 @@ typedef struct vise_vh_compat_services_v1 {
      * actually be delivered. A null function is a refusal, same as a short struct. */
     int (VISE_CALL *native_watch_tap)(void* ctx, uint64_t id, int add,
                                       vise_vh_native_post_fn post, void* post_ctx);
+    /* Optional mapped title handoff; added after the original v1 fields. */
+    void (VISE_CALL *set_game_image)(void* ctx, const void* base, uint64_t size);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

@@ -49,6 +49,9 @@ public:
         vise_status_t (*remove_row)(void* user, uint32_t row_id) noexcept = nullptr;
         vise_status_t (*set_page_active)(void* user, uint32_t row_id, bool active,
                                          bool restore_focus) noexcept = nullptr;
+        vise_status_t (*add_row_ex)(void* user, std::string_view label,
+                                    uint32_t icon_kind, uint32_t icon_index,
+                                    uint64_t icon_key, uint32_t* out_row_id) noexcept = nullptr;
     };
 
     enum class StartFailure {
@@ -144,8 +147,15 @@ public:
     vise_status_t dispatch_ui(UiTabObserver observer = nullptr,
                               void* observer_context = nullptr) noexcept;
     // Thread-safe per-frame HUD 2D draw dispatch (ABI 1.4). Safe to call from
-    // the overlay render thread concurrently with dispatch().
-    vise_status_t dispatch_hud(const vise_draw_api_v1* draw) noexcept;
+    // the overlay render thread concurrently with dispatch(). Optional scope
+    // callbacks let the overlay save/restore per-callback clip state.
+    struct HudCallbackScope {
+        void* context = nullptr;
+        uint64_t (*save)(void* context) noexcept = nullptr;
+        void (*restore)(void* context, uint64_t saved) noexcept = nullptr;
+    };
+    vise_status_t dispatch_hud(const vise_draw_api_v1* draw,
+                               const HudCallbackScope* scope = nullptr) noexcept;
     // Thread-safe game-window keyboard event dispatch (ABI 1.4). Safe to call
     // from the window thread concurrently with dispatch().
     vise_status_t dispatch_key(uint32_t vk_code, bool down, uint32_t modifiers = 0u) noexcept;
@@ -329,6 +339,8 @@ private:
         void* user = nullptr;
         uint32_t generation = 0;
         uint32_t backend_row_id = 0;
+        uint32_t icon_kind = VISE_PAUSE_ICON_DEFAULT;
+        uint32_t icon_index = 5u;
         bool page_active = false;
         std::array<char, max_pause_label> label{};
         std::size_t label_len = 0;

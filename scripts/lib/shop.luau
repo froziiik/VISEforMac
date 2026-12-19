@@ -14,7 +14,21 @@ export type ShopItemOptions = {
 
 local unload_hook_installed = false
 
+-- Offline tests cannot assign vise.shop or vise.native (the host freezes vise).
+-- nil uses the live globals. false forces that side off.
+Shop.hooks = {
+    bridge = nil :: any,
+    native = nil :: any,
+}
+
 local function get_core_bridge(): any
+    local hooked = Shop.hooks.bridge
+    if hooked == false then
+        return nil
+    end
+    if type(hooked) == "table" then
+        return hooked
+    end
     local bridge = (vise :: any)["shop"]
     if type(bridge) == "table" then
         return bridge
@@ -72,6 +86,28 @@ function Shop.catalog_available(): boolean
         return bridge.available() == true
     end
     return type(bridge.add_item) == "function"
+end
+
+local function natives_ready(): boolean
+    local hooked = Shop.hooks.native
+    if hooked == false then
+        return false
+    end
+    if type(hooked) == "table" then
+        if type(hooked.available) == "function" then
+            return hooked.available() == true
+        end
+        return type(hooked.call) == "function"
+    end
+    return vise.native.available()
+end
+
+local function native_call(name: string, sig: string, ...: any): ...any
+    local hooked = Shop.hooks.native
+    if type(hooked) == "table" and type(hooked.call) == "function" then
+        return hooked.call(name, sig, ...)
+    end
+    return vise.native.call(name, sig, ...)
 end
 
 -- Registers a weapon or item hash for injection into live ITEMDATABASE gun-shop
@@ -147,6 +183,15 @@ function Shop.clear(): number
     return 0
 end
 
+export type ShopObservedCollection = {
+    collection_id: number,
+    sequence: number,
+    filter_hash: number,
+    item_count: number,
+    filter_bytes: { number },
+    sample_hashes: { number },
+}
+
 -- Returns how many live shop collections have been captured in VISE's 16-entry ring buffer.
 function Shop.observed_count(): number
     local bridge = get_core_bridge()
@@ -164,19 +209,33 @@ function Shop.observed_count(): number
     return 0
 end
 
+-- Newest retained shop collections, oldest of that window first, at most 16.
+-- Each row carries the slot, packed filter mask, 48 filter bytes, and sample hashes.
+function Shop.observed_collections(): { ShopObservedCollection }
+    local bridge = get_core_bridge()
+    if bridge == nil or type(bridge.observed_collections) ~= "function" then
+        return {}
+    end
+    local ok, rows = pcall(bridge.observed_collections)
+    if ok and type(rows) == "table" then
+        return rows
+    end
+    return {}
+end
+
 -- ---------------------------------------------------------------------------
 -- Verified GTA VI 1.0.2.1 ITEMDATABASE / MISC scalar native wrappers
 -- ---------------------------------------------------------------------------
 
 function Shop.is_item_blocked(item: string | number): boolean?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
     if h == nil then
         return nil
     end
-    local ok, blocked = pcall(vise.native.call, "ITEMDATABASE::_ITEMDATABASE_IS_ITEM_BLOCKED", "u32->b", h)
+    local ok, blocked = pcall(native_call, "ITEMDATABASE::_ITEMDATABASE_IS_ITEM_BLOCKED", "u32->b", h)
     if not ok then
         return nil
     end
@@ -184,7 +243,7 @@ function Shop.is_item_blocked(item: string | number): boolean?
 end
 
 function Shop.is_key_valid(item: string | number, cost_type: number?): boolean?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
@@ -192,7 +251,7 @@ function Shop.is_key_valid(item: string | number, cost_type: number?): boolean?
         return nil
     end
     local ok, valid = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_IS_KEY_VALID",
         "u32,u32->b",
         h,
@@ -205,7 +264,7 @@ function Shop.is_key_valid(item: string | number, cost_type: number?): boolean?
 end
 
 function Shop.is_award_disabled(award: string | number, cost_type: number?): boolean?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(award)
@@ -213,7 +272,7 @@ function Shop.is_award_disabled(award: string | number, cost_type: number?): boo
         return nil
     end
     local ok, disabled = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_IS_AWARD_DISABLED",
         "u32,u32->b",
         h,
@@ -226,7 +285,7 @@ function Shop.is_award_disabled(award: string | number, cost_type: number?): boo
 end
 
 function Shop.is_intrinsic_item(item: string | number, cost_type: number?): boolean?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
@@ -234,7 +293,7 @@ function Shop.is_intrinsic_item(item: string | number, cost_type: number?): bool
         return nil
     end
     local ok, intrinsic = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_IS_INTRINSIC_ITEM",
         "u32,u32->b",
         h,
@@ -247,7 +306,7 @@ function Shop.is_intrinsic_item(item: string | number, cost_type: number?): bool
 end
 
 function Shop.shop_overrides_count(item: string | number, cost_type: number?): number?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
@@ -255,7 +314,7 @@ function Shop.shop_overrides_count(item: string | number, cost_type: number?): n
         return nil
     end
     local ok, count = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_GET_ITEM_SHOP_OVERRIDES_COUNT",
         "u32,u32->i32",
         h,
@@ -268,7 +327,7 @@ function Shop.shop_overrides_count(item: string | number, cost_type: number?): n
 end
 
 function Shop.acquire_costs_count(item: string | number, cost_type: number?): number?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
@@ -276,7 +335,7 @@ function Shop.acquire_costs_count(item: string | number, cost_type: number?): nu
         return nil
     end
     local ok, count = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_GET_ACQUIRE_COSTS_COUNT",
         "u32,u32->i32",
         h,
@@ -289,7 +348,7 @@ function Shop.acquire_costs_count(item: string | number, cost_type: number?): nu
 end
 
 function Shop.has_tag(item: string | number, tag: string | number, cost_type: number?): boolean?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local item_h = Shop.resolve_hash(item)
@@ -298,7 +357,7 @@ function Shop.has_tag(item: string | number, tag: string | number, cost_type: nu
         return nil
     end
     local ok, has = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_DOES_ITEM_HAVE_TAG",
         "u32,u32,u32->b",
         item_h,
@@ -312,7 +371,7 @@ function Shop.has_tag(item: string | number, tag: string | number, cost_type: nu
 end
 
 function Shop.item_pathset(item: string | number, slot_hash: (string | number)?, cost_type: number?): number?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local item_h = Shop.resolve_hash(item)
@@ -328,7 +387,7 @@ function Shop.item_pathset(item: string | number, slot_hash: (string | number)?,
         slot_h = resolved
     end
     local ok, pathset = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_GET_ITEM_PATHSET",
         "u32,u32,u32->i32",
         item_h,
@@ -342,14 +401,14 @@ function Shop.item_pathset(item: string | number, slot_hash: (string | number)?,
 end
 
 function Shop.item_category(item: string | number): number?
-    if not vise.native.available() then
+    if not natives_ready() then
         return nil
     end
     local h = Shop.resolve_hash(item)
     if h == nil then
         return nil
     end
-    local ok, cat = pcall(vise.native.call, "ITEMDATABASE::_GET_ITEM_CATEGORY", "u32->i32", h)
+    local ok, cat = pcall(native_call, "ITEMDATABASE::_GET_ITEM_CATEGORY", "u32->i32", h)
     if not ok then
         return nil
     end
@@ -357,11 +416,11 @@ function Shop.item_category(item: string | number): number?
 end
 
 function Shop.release_collection(collection_id: number): boolean
-    if not vise.native.available() then
+    if not natives_ready() then
         return false
     end
     local ok, released = pcall(
-        vise.native.call,
+        native_call,
         "ITEMDATABASE::_ITEMDATABASE_RELEASE_ITEM_COLLECTION",
         "i32->b",
         collection_id
@@ -370,21 +429,21 @@ function Shop.release_collection(collection_id: number): boolean
 end
 
 function Shop.set_sell_shop_hashes(h0: string | number, h1: string | number, h2: string | number): boolean
-    if not vise.native.available() then
+    if not natives_ready() then
         return false
     end
     local a = Shop.resolve_hash(h0) or 0
     local b = Shop.resolve_hash(h1) or 0
     local c = Shop.resolve_hash(h2) or 0
-    local ok = pcall(vise.native.call, "MISC::_SET_ALL_SELL_SHOP_HASHES", "u32,u32,u32->", a, b, c)
+    local ok = pcall(native_call, "MISC::_SET_ALL_SELL_SHOP_HASHES", "u32,u32,u32->", a, b, c)
     return ok
 end
 
 function Shop.notify_menu_toggled(is_open: boolean): boolean
-    if not vise.native.available() then
+    if not natives_ready() then
         return false
     end
-    local ok = pcall(vise.native.call, "MISC::_ON_SHOP_MENU_TOGGLED", "b->", is_open)
+    local ok = pcall(native_call, "MISC::_ON_SHOP_MENU_TOGGLED", "b->", is_open)
     return ok
 end
 

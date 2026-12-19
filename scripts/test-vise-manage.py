@@ -3870,7 +3870,7 @@ local api = require( --[[ shared API ]] "api")
                 "compat/Release/ViceHook.dll",
                 "plugins/hello-asi/Release/hello.asi", "plugins/luau/Release/vise-luau.asi",
                 "plugins/vise-menu/Release/vise-menu.asi", "plugins/vise-mnk/Release/vise-mnk.asi",
-                "plugins/vise-vfs/Release/vise-vfs.asi",
+                "plugins/vise-vfs/Release/vise-vfs.asi", "plugins/vise-textures/Release/vise-textures.asi",
             ):
                 binary = root / name
                 binary.parent.mkdir(parents=True, exist_ok=True)
@@ -3900,6 +3900,9 @@ local api = require( --[[ shared API ]] "api")
             release = cli.parent.parent
             self.assertTrue((release / "ViceHook.dll").is_file())
             self.assertTrue((target / "ViceHook.dll").is_file())
+            self.assertTrue((release / "plugins/vise-textures.asi").is_file())
+            self.assertTrue((target / "plugins/vise-textures.asi").is_file())
+            self.assertTrue((release / "mods/textures/README.txt").is_file())
             self.assertTrue((release / "docs/compat-layer.md").is_file())
             self.assertTrue((release / "docs/modder-dx.md").is_file())
             self.assertTrue((target / "scripts/lib/entity_meta.luau").is_file())
@@ -5137,6 +5140,567 @@ local api = require( --[[ shared API ]] "api")
                 self.assertEqual((linked / "mods" / "ViceHook.dll").read_bytes(), ext)
                 self.assertEqual((linked / "mods" / "BogdyMenu.asi").read_bytes(), b"bogdy asi")
                 self.assertFalse((linked / "ViceHook.dll").exists())
+
+    def test_kerosene_update_check_normalization(self) -> None:
+        mod = self._load_manager()
+        for raw, expected in (
+            (b"", b"update_check=0\n"),
+            (b"clean_key=auto\rupdate_check=1\r", b"clean_key=auto\rupdate_check=0\r"),
+            (b"menu_key=auto\r\n", b"update_check=0\r\nmenu_key=auto\r\n"),
+            (b"\xef\xbb\xbfUPDATE_CHECK = 1 ; nag\r\nupdate_check=1", b"\xef\xbb\xbfUPDATE_CHECK = 0 ; nag\r\nupdate_check=0"),
+            (b";update_check=1\n[menu]\nupdate_check=1\n", b";update_check=1\n[menu]\nupdate_check=0\n"),
+        ):
+            self.assertEqual(mod.disable_kerosene_update_check(raw), expected)
+            self.assertIsNone(mod.disable_kerosene_update_check(expected))
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = Path(tmp)
+            settings = runner / "plugins/Kerosene/settings.ini"
+            settings.parent.mkdir(parents=True)
+            settings.write_bytes(b"update_check=1\nclean_key=auto\n")
+            for keep in (False, True):
+                plan = mod.plan_kerosene_hotkey_defaults(runner, keep=keep)
+                self.assertEqual(plan.action, "update")
+                self.assertIn(b"update_check=0", plan.payload)
+                self.assertIn(b"clean_key=" + (b"auto" if keep else b"none"), plan.payload)
+        self.assertIn(b"update_check=0", mod.default_kerosene_settings_bytes())
+
+    def test_neutralize_kerosene_settings_rewrites_only_auto_extra_hotkeys(self) -> None:
+        mod = self._load_manager()
+        self.assertEqual(
+            mod.KEROSENE_EXTRA_HOTKEYS,
+            (
+                "clean_key",
+                "ghost_key",
+                "noclip_key",
+                "first_person_key",
+                "waypoint_key",
+                "undo_teleport_key",
+                "auto_drive_key",
+                "vehicle_jump_key",
+                "restore_character_key",
+                "spooner_key",
+            ),
+        )
+        original = (
+            "; header\r\n"
+            "; clean_key=auto stays a comment\r\n"
+            "menu_key=auto\r\n"
+            "menu_pad=auto\r\n"
+            "clean_key=auto\r\n"
+            "ghost_key = F7\r\n"
+            "noclip_key=auto ; recording\r\n"
+            "first_person_key=J\r\n"
+            "waypoint_key=AUTO\r\n"
+            "undo_teleport_key=none\r\n"
+            "auto_drive_key=auto\r\n"
+            "vehicle_jump_key = f8\r\n"
+            "restore_character_key=auto\r\n"
+            "spooner_key=None\r\n"
+            "some_other=auto\r\n"
+            "\r\n"
+            "[visuals]\r\n"
+            "clean_mode=1\r\n"
+        )
+        expected = (
+            "; header\r\n"
+            "; clean_key=auto stays a comment\r\n"
+            "menu_key=auto\r\n"
+            "menu_pad=auto\r\n"
+            "clean_key=none\r\n"
+            "ghost_key = F7\r\n"
+            "noclip_key=none ; recording\r\n"
+            "first_person_key=J\r\n"
+            "waypoint_key=none\r\n"
+            "undo_teleport_key=none\r\n"
+            "auto_drive_key=none\r\n"
+            "vehicle_jump_key = f8\r\n"
+            "restore_character_key=none\r\n"
+            "spooner_key=None\r\n"
+            "some_other=auto\r\n"
+            "\r\n"
+            "[visuals]\r\n"
+            "clean_mode=1\r\n"
+        )
+        raw = b"\xef\xbb\xbf" + original.encode("utf-8") + b"; note \xff\r\n"
+        want = b"\xef\xbb\xbf" + expected.encode("utf-8") + b"; note \xff\r\n"
+        updated = mod.neutralize_kerosene_settings(raw)
+        self.assertEqual(updated, want)
+        self.assertIsNone(mod.neutralize_kerosene_settings(want))
+        self.assertEqual(
+            mod.kerosene_auto_extra_hotkeys(raw),
+            ["clean_key", "noclip_key", "waypoint_key", "auto_drive_key", "restore_character_key"],
+        )
+        self.assertEqual(mod.kerosene_auto_extra_hotkeys(want), [])
+        self.assertIsNone(mod.neutralize_kerosene_settings(b"menu_key=auto\nclean_key=F7\n"))
+        self.assertEqual(
+            mod.neutralize_kerosene_settings(b"clean_key=auto\nghost_key=F7\n"),
+            b"clean_key=none\nghost_key=F7\n",
+        )
+        self.assertEqual(mod.neutralize_kerosene_settings(b"clean_key=auto"), b"clean_key=none")
+        fresh = mod.default_kerosene_settings_bytes()
+        text = fresh.decode("utf-8")
+        self.assertIn("menu_key=auto", text)
+        for key in mod.KEROSENE_EXTRA_HOTKEYS:
+            self.assertIn(f"{key}=none", text)
+        self.assertIsNone(mod.neutralize_kerosene_settings(fresh))
+        self.assertEqual(mod.kerosene_auto_extra_hotkeys(fresh), [])
+
+    def _kerosene_actions(self, payload: dict) -> List[dict]:
+        return [item for item in payload["actions"] if str(item["path"]).replace("\\", "/").lower().endswith("plugins/kerosene/settings.ini")]
+
+    def test_install_neutralizes_existing_kerosene_hotkeys_and_doctor_warns(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            runner = root / "runner"
+            settings = runner / "plugins" / "Kerosene" / "settings.ini"
+            settings.parent.mkdir(parents=True)
+            (runner / "plugins" / "Kerosene.asi").write_bytes(
+                build_minimal_pe64(["vise_plugin_init"])
+            )
+            original = (
+                "; keep me\n"
+                "update_check=0\n"
+                "menu_key=auto\n"
+                "clean_key=auto\n"
+                "ghost_key=F7\n"
+                "noclip_key=auto\n"
+                "first_person_key=J\n"
+                "waypoint_key=auto\n"
+                "undo_teleport_key=auto\n"
+                "auto_drive_key=auto\n"
+                "vehicle_jump_key=auto\n"
+                "restore_character_key=auto\n"
+                "spooner_key=auto\n"
+                "menu_pad=auto\n"
+            )
+            settings.write_bytes(original.encode("utf-8"))
+
+            warned = run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json")
+            self.assertIn(warned.returncode, (0, 1), warned.stdout + warned.stderr)
+            warned_report = json.loads(warned.stdout)
+            check = next(item for item in warned_report["checks"] if item["id"] == "plugins.kerosene_hotkeys")
+            self.assertEqual(check["status"], "warn")
+            self.assertIn("clean_key", check["message"])
+            self.assertIn("spooner_key", check["message"])
+            self.assertNotIn("ghost_key", check["message"])
+            self.assertNotIn("first_person_key", check["message"])
+            self.assertNotIn("menu_key", check["message"])
+            self.assertIn("F5", check["message"])
+            self.assertIn("F8", check["message"])
+            self.assertIn("Bogdy", check["message"])
+            self.assertIn("VODKA", check["message"])
+            self.assertIn("--keep-kerosene-hotkeys", check["fix"])
+            self.assertIn("menu_key", check["fix"])
+            plain = run_cli("doctor", "--target", str(runner), "--platform", "windows")
+            self.assertIn("Kerosene extra hotkeys are still auto", plain.stdout)
+            self.assertIn("F9", plain.stdout)
+            self.assertIn("--keep-kerosene-hotkeys", plain.stdout)
+
+            dry = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_payload = json.loads(dry.stdout)
+            self.assertTrue(dry_payload["dry_run"])
+            dry_act = self._kerosene_actions(dry_payload)
+            self.assertEqual(len(dry_act), 1)
+            self.assertEqual(dry_act[0]["action"], "update")
+            self.assertIn("clean_key", dry_act[0]["detail"])
+            self.assertNotIn("ghost_key", dry_act[0]["detail"])
+            self.assertNotIn("first_person_key", dry_act[0]["detail"])
+            self.assertEqual(settings.read_bytes(), original.encode("utf-8"))
+
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            act = self._kerosene_actions(json.loads(installed.stdout))
+            self.assertEqual(act[0]["action"], "update")
+            rewritten = settings.read_text(encoding="utf-8")
+            self.assertTrue(rewritten.startswith("; keep me\n"))
+            self.assertIn("menu_key=auto\n", rewritten)
+            self.assertIn("ghost_key=F7\n", rewritten)
+            self.assertIn("first_person_key=J\n", rewritten)
+            self.assertIn("menu_pad=auto\n", rewritten)
+            for key in (
+                "clean_key", "noclip_key", "waypoint_key", "undo_teleport_key",
+                "auto_drive_key", "vehicle_jump_key", "restore_character_key", "spooner_key",
+            ):
+                self.assertIn(f"{key}=none\n", rewritten)
+                self.assertNotIn(f"{key}=auto", rewritten)
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            tracked = {str(item["path"]).replace("\\", "/").lower() for item in manifest["files"]}
+            self.assertNotIn("plugins/kerosene/settings.ini", tracked)
+
+            again = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(again.stdout))[0]["action"], "unchanged")
+            self.assertEqual(settings.read_text(encoding="utf-8"), rewritten)
+
+            healthy = json.loads(
+                run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout
+            )
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in healthy["checks"]})
+            self.assertEqual(healthy["status"], "healthy", healthy["checks"])
+
+            removed = run_cli("uninstall", "--target", str(runner), "--json")
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertEqual(settings.read_text(encoding="utf-8"), rewritten)
+
+    def test_install_creates_kerosene_settings_unless_kept_or_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._create_windows_bundle_zip(bundle)
+            asi = build_minimal_pe64(["vise_plugin_init"])
+
+            fresh = root / "fresh"
+            (fresh / "plugins").mkdir(parents=True)
+            (fresh / "plugins" / "Kerosene.asi").write_bytes(asi)
+            dry = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_act = self._kerosene_actions(json.loads(dry.stdout))
+            self.assertEqual(dry_act[0]["action"], "create")
+            self.assertFalse((fresh / "plugins" / "Kerosene" / "settings.ini").exists())
+            self.assertFalse((fresh / "vise_core.dll").exists())
+
+            created = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(created.returncode, 0, created.stdout + created.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(created.stdout))[0]["action"], "create")
+            ini_path = fresh / "plugins" / "Kerosene" / "settings.ini"
+            self.assertIn(b"update_check=0", ini_path.read_bytes())
+            blob = ini_path.read_bytes()
+            self.assertIn(b"\r\n", blob)
+            self.assertNotIn(b"\n\n", blob.replace(b"\r\n", b"\n"))
+            text = blob.decode("utf-8")
+            lines = [line.strip() for line in text.splitlines() if line.strip() and not line.strip().startswith(";")]
+            self.assertEqual(lines[0], "menu_key=auto")
+            self.assertEqual(lines[1], "update_check=0")
+            self.assertEqual(
+                lines[2:],
+                [f"{key}=none" for key in (
+                    "clean_key", "ghost_key", "noclip_key", "first_person_key", "waypoint_key",
+                    "undo_teleport_key", "auto_drive_key", "vehicle_jump_key",
+                    "restore_character_key", "spooner_key",
+                )],
+            )
+            repeat = run_cli(
+                "install", "--target", str(fresh), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(self._kerosene_actions(json.loads(repeat.stdout))[0]["action"], "unchanged")
+            self.assertEqual(ini_path.read_bytes(), blob)
+            doc = json.loads(run_cli("doctor", "--target", str(fresh), "--platform", "windows", "--json").stdout)
+            self.assertEqual(doc["status"], "healthy", doc["checks"])
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in doc["checks"]})
+
+            kept = root / "kept"
+            kept_ini = kept / "plugins" / "Kerosene" / "settings.ini"
+            kept_ini.parent.mkdir(parents=True)
+            (kept / "plugins" / "Kerosene.asi").write_bytes(asi)
+            kept_bytes = b"update_check=0\r\nmenu_key=auto\r\nclean_key=auto\r\nghost_key=F7\r\n"
+            kept_ini.write_bytes(kept_bytes)
+            keep_dry = run_cli(
+                "install", "--target", str(kept), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--dry-run", "--json",
+            )
+            self.assertEqual(keep_dry.returncode, 0, keep_dry.stdout + keep_dry.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_dry.stdout))[0]["action"], "keep")
+            self.assertEqual(kept_ini.read_bytes(), kept_bytes)
+            self.assertFalse((kept / "vise_core.dll").exists())
+            keep_real = run_cli(
+                "install", "--target", str(kept), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--json",
+            )
+            self.assertEqual(keep_real.returncode, 0, keep_real.stdout + keep_real.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_real.stdout))[0]["action"], "keep")
+            self.assertEqual(kept_ini.read_bytes(), kept_bytes)
+            kept_doc = json.loads(
+                run_cli("doctor", "--target", str(kept), "--platform", "windows", "--json").stdout
+            )
+            kept_check = next(item for item in kept_doc["checks"] if item["id"] == "plugins.kerosene_hotkeys")
+            self.assertEqual(kept_check["status"], "warn")
+            self.assertIn("clean_key", kept_check["message"])
+            self.assertNotIn("ghost_key", kept_check["message"])
+
+            asi_only = root / "asi-only"
+            (asi_only / "plugins").mkdir(parents=True)
+            (asi_only / "plugins" / "Kerosene.asi").write_bytes(asi)
+            keep_missing = run_cli(
+                "install", "--target", str(asi_only), "--bundle", str(bundle),
+                "--platform", "windows", "--keep-kerosene-hotkeys", "--json",
+            )
+            self.assertEqual(keep_missing.returncode, 0, keep_missing.stdout + keep_missing.stderr)
+            self.assertEqual(self._kerosene_actions(json.loads(keep_missing.stdout))[0]["action"], "create")
+            self.assertEqual((asi_only / "plugins" / "Kerosene" / "settings.ini").read_bytes(), b"update_check=0\r\n")
+
+    def test_linux_install_does_not_rewrite_kerosene_hotkeys(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "linux_bundle"
+            (bundle / "profiles").mkdir(parents=True)
+            (bundle / "libvise_core.so").write_bytes(build_minimal_elf64(["vise_core_bootstrap_utf8"]))
+            (bundle / "profiles" / "1.0.2.1.json").write_bytes(sample_profile_bytes())
+            (bundle / "profiles" / "natives.1.0.2.1.json").write_bytes(sample_natives_bytes())
+            target = root / "pengvin"
+            settings = target / "plugins" / "Kerosene" / "settings.ini"
+            settings.parent.mkdir(parents=True)
+            original = b"menu_key=auto\nclean_key=auto\nghost_key=F7\n"
+            settings.write_bytes(original)
+            result = run_cli(
+                "install", "--target", str(target), "--bundle", str(bundle),
+                "--platform", "linux", "--json",
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertEqual(settings.read_bytes(), original)
+            self.assertEqual(self._kerosene_actions(json.loads(result.stdout)), [])
+            doc = json.loads(run_cli("doctor", "--target", str(target), "--platform", "linux", "--json").stdout)
+            self.assertNotIn("plugins.kerosene_hotkeys", {item["id"] for item in doc["checks"]})
+
+    def _windows_bundle(self, path: Path, xinput: bytes) -> None:
+        prefix = "VISE-Runner-Bundle-0.1.0-windows-x64/"
+        with zipfile.ZipFile(path, "w") as zf:
+            zf.writestr(prefix + "xinput1_4.dll", xinput)
+            zf.writestr(prefix + "vise_core.dll", build_minimal_pe64(["vise_core_bootstrap"]))
+            zf.writestr(
+                prefix + "plugins/vise-menu.asi",
+                build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown"]),
+            )
+            zf.writestr(
+                prefix + "plugins/vise-luau.asi",
+                build_minimal_pe64(["vise_plugin_init", "vise_plugin_shutdown", "vise_luau_watch_directory"]),
+            )
+            zf.writestr(prefix + "profiles/1.0.2.1.json", sample_profile_bytes())
+            zf.writestr(prefix + "profiles/natives.1.0.2.1.json", sample_natives_bytes())
+            zf.writestr(prefix + "scripts/vise_trainer.luau", b"vise.log('trainer')\n")
+
+    def test_is_vise_xinput_bytes_matches_proxy_markers(self) -> None:
+        mod = self._load_manager()
+        self.assertFalse(mod.is_vise_xinput_bytes(b""))
+        self.assertFalse(mod.is_vise_xinput_bytes(b"kelvaroq vise_proxy_ chain"))
+        self.assertFalse(mod.is_vise_xinput_bytes(b"vise_xinput"))
+        self.assertFalse(mod.is_vise_xinput_bytes(build_minimal_pe64(["XInputGetState"])))
+        self.assertFalse(mod.is_vise_xinput_bytes(build_minimal_pe64(["vise_proxy_marker"])))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"VISE_XINPUT"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"prefix VISE_XINPUT_NO_BOOTSTRAP suffix"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"ViSe_XiNpUt_proxy"))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"loaded VISE_CORE.DLL"))
+        self.assertTrue(mod.is_vise_xinput_bytes("VISE_XINPUT".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"\x00" + "vise_core.dll".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(b"\xff" + "VISE_XINPUT_".encode("utf-16le")))
+        self.assertTrue(mod.is_vise_xinput_bytes(build_minimal_pe64(["vise_xinput_proxy_marker"])))
+        self.assertTrue(mod.is_vise_xinput_bytes(build_minimal_pe64(["XInputGetState", "VISE_XINPUT_GET_CHAIN_STATE"])))
+
+    def test_non_vise_xinput_is_preserved_upgraded_and_restored(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = build_minimal_pe64(["XInputGetState"])
+            second = build_minimal_pe64(["XInputGetState", "XInputGetCapabilities"])
+            bundle_a = root / "a.zip"
+            bundle_b = root / "b.zip"
+            self._windows_bundle(bundle_a, first)
+            self._windows_bundle(bundle_b, second)
+            runner = root / "runner"
+            custom_a = b"kelvaroq vise_proxy_ chain"
+            custom_b = b"truekeys vise_proxy_ chain"
+            xinput = runner / "xinput1_4.dll"
+            orig = runner / "xinput1_4_orig.dll"
+            xinput.parent.mkdir(parents=True)
+            xinput.write_bytes(custom_a)
+
+            dry = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--dry-run", "--json",
+            )
+            self.assertEqual(dry.returncode, 0, dry.stdout + dry.stderr)
+            dry_actions = json.loads(dry.stdout)["actions"]
+            preserved = next(item for item in dry_actions if item["path"] == "xinput1_4_orig.dll")
+            self.assertEqual(preserved["action"], "preserve")
+            self.assertIn("preserved for chaining", preserved["detail"])
+            self.assertFalse(orig.exists())
+            self.assertEqual(xinput.read_bytes(), custom_a)
+
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), first)
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            record = manifest["preserved_xinput_orig"]
+            self.assertEqual(record["path"], "xinput1_4_orig.dll")
+            self.assertEqual(record["action"], "preserved")
+            self.assertEqual(record["sha256"], hashlib.sha256(custom_a).hexdigest())
+            self.assertIn("xinput1_4_orig.dll", installed.stdout)
+
+            doc = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            check = next(item for item in doc["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(check["status"], "ok")
+            self.assertIn("chained", check["message"])
+            self.assertIn("Kelvaroq", check["message"])
+            chained = doc["runtime_binaries"]["xinput1_4_orig.dll"]
+            self.assertEqual(chained, {"exists": True, "chained": True, "vise": False})
+            self.assertEqual(doc["status"], "healthy", doc["checks"])
+
+            upgraded = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), second)
+            carried = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(carried["preserved_xinput_orig"]["sha256"], record["sha256"])
+
+            xinput.write_bytes(custom_b)
+            again = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(again.returncode, 0, again.stdout + again.stderr)
+            kept = next(item for item in json.loads(again.stdout)["actions"] if item["path"] == "xinput1_4_orig.dll")
+            self.assertEqual(kept["action"], "keep")
+            self.assertIn("left unchanged", kept["detail"])
+            self.assertEqual(orig.read_bytes(), custom_a)
+            self.assertEqual(xinput.read_bytes(), second)
+
+            for bak in runner.glob("xinput1_4.dll.pre-vise.bak*"):
+                bak.unlink()
+            removed = run_cli("uninstall", "--target", str(runner), "--json")
+            self.assertEqual(removed.returncode, 0, removed.stdout + removed.stderr)
+            self.assertEqual(xinput.read_bytes(), custom_a)
+            self.assertFalse(orig.exists())
+
+    def test_previous_vise_xinput_is_not_copied_to_orig(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            first = build_minimal_pe64(["XInputGetState"])
+            second = build_minimal_pe64(["XInputGetState", "XInputGetCapabilities"])
+            bundle_a = root / "a.zip"
+            bundle_b = root / "b.zip"
+            self._windows_bundle(bundle_a, first)
+            self._windows_bundle(bundle_b, second)
+            runner = root / "fresh"
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            self.assertFalse((runner / "xinput1_4_orig.dll").exists())
+            upgraded = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle_b),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(upgraded.returncode, 0, upgraded.stdout + upgraded.stderr)
+            self.assertEqual((runner / "xinput1_4.dll").read_bytes(), second)
+            self.assertFalse((runner / "xinput1_4_orig.dll").exists())
+            manifest = json.loads((runner / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertNotIn("preserved_xinput_orig", manifest)
+            actions = json.loads(upgraded.stdout)["actions"]
+            self.assertFalse(any(item["path"] == "xinput1_4_orig.dll" for item in actions))
+
+            marked = root / "marked"
+            marked_xinput = marked / "xinput1_4.dll"
+            marked_xinput.parent.mkdir()
+            marked_payload = b"\x00" + "vise_core.dll".encode("utf-16le")
+            marked_xinput.write_bytes(marked_payload)
+            marked_install = run_cli(
+                "install", "--target", str(marked), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(marked_install.returncode, 0, marked_install.stdout + marked_install.stderr)
+            self.assertFalse((marked / "xinput1_4_orig.dll").exists())
+            self.assertEqual((marked / "xinput1_4.dll").read_bytes(), first)
+            self.assertEqual((marked / "xinput1_4.dll.pre-vise.bak").read_bytes(), marked_payload)
+            self.assertNotIn("preserved_xinput_orig", json.loads((marked / ".vise-manage-manifest.json").read_text(encoding="utf-8")))
+
+            exported = root / "exported"
+            export_pe = build_minimal_pe64(["vise_xinput_proxy_marker"])
+            (exported / "xinput1_4.dll").parent.mkdir()
+            (exported / "xinput1_4.dll").write_bytes(export_pe)
+            export_install = run_cli(
+                "install", "--target", str(exported), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(export_install.returncode, 0, export_install.stdout + export_install.stderr)
+            self.assertFalse((exported / "xinput1_4_orig.dll").exists())
+            self.assertEqual((exported / "xinput1_4.dll.pre-vise.bak").read_bytes(), export_pe)
+
+            replaced = root / "replaced"
+            custom = b"kelvaroq vise_proxy_ chain"
+            (replaced / "xinput1_4.dll").parent.mkdir()
+            (replaced / "xinput1_4.dll").write_bytes(custom)
+            (replaced / "xinput1_4_orig.dll").write_bytes(b"VISE_XINPUT stale")
+            replace_install = run_cli(
+                "install", "--target", str(replaced), "--bundle", str(bundle_a),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(replace_install.returncode, 0, replace_install.stdout + replace_install.stderr)
+            self.assertEqual((replaced / "xinput1_4_orig.dll").read_bytes(), custom)
+            replace_action = next(
+                item for item in json.loads(replace_install.stdout)["actions"] if item["path"] == "xinput1_4_orig.dll"
+            )
+            self.assertEqual(replace_action["action"], "replace")
+            record = json.loads((replaced / ".vise-manage-manifest.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["preserved_xinput_orig"]["action"], "replaced_vise_orig")
+            self.assertEqual(record["preserved_xinput_orig"]["sha256"], hashlib.sha256(custom).hexdigest())
+
+    def test_doctor_warns_when_xinput_orig_is_vise_empty_or_unreadable(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bundle = root / "win.zip"
+            self._windows_bundle(bundle, build_minimal_pe64(["XInputGetState"]))
+            runner = root / "runner"
+            installed = run_cli(
+                "install", "--target", str(runner), "--bundle", str(bundle),
+                "--platform", "windows", "--json",
+            )
+            self.assertEqual(installed.returncode, 0, installed.stdout + installed.stderr)
+            plain = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            self.assertNotIn("core.xinput_orig_chain", {item["id"] for item in plain["checks"]})
+            self.assertEqual(plain["status"], "healthy", plain["checks"])
+
+            orig = runner / "xinput1_4_orig.dll"
+            orig.write_bytes(b"VISE_XINPUT")
+            warned = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            check = next(item for item in warned["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(check["status"], "warn")
+            self.assertIn("VISE binary", check["message"])
+            self.assertIn("System32", check["message"])
+            self.assertIn("xinput1_4_orig.dll", check["fix"])
+            self.assertEqual(
+                warned["runtime_binaries"]["xinput1_4_orig.dll"],
+                {"exists": True, "chained": False, "vise": True},
+            )
+            self.assertEqual(warned["status"], "warnings")
+            plain_out = run_cli("doctor", "--target", str(runner), "--platform", "windows")
+            self.assertIn("VISE binary", plain_out.stdout)
+            self.assertEqual(plain_out.returncode, 0, plain_out.stdout + plain_out.stderr)
+
+            orig.write_bytes(b"")
+            empty = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            empty_check = next(item for item in empty["checks"] if item["id"] == "core.xinput_orig_chain")
+            self.assertEqual(empty_check["status"], "warn")
+            self.assertIn("empty", empty_check["message"])
+
+            orig.unlink()
+            gone = json.loads(run_cli("doctor", "--target", str(runner), "--platform", "windows", "--json").stdout)
+            self.assertNotIn("core.xinput_orig_chain", {item["id"] for item in gone["checks"]})
+            self.assertEqual(gone["status"], "healthy", gone["checks"])
 
 
 class VmodPackageTests(unittest.TestCase):

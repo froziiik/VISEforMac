@@ -8,6 +8,11 @@
 // firing, the key-capture state machine, and the sanitiser for the persisted
 // list. Key states come in through a `bool(int vk)` callable, so the tests can
 // drive every path with a fake keyboard.
+//
+// Addon and Luau hotkeys reserve a virtual key, not a chord. The menu refuses
+// that key with the owner's name, and an addon refuses a key the menu, a
+// quick hotkey, or another addon already holds. Trainer::bind_row_key is the
+// call site that should copy live reserves into RowBindingConflictContext.
 
 #include <algorithm>
 #include <array>
@@ -578,10 +583,50 @@ using RowAvailabilityCache = std::unordered_map<std::string, RowAvailabilityEntr
 // Conflict checks
 // ---------------------------------------------------------------------------
 
+// One virtual key held by an addon, a Luau script, or another plugin.
+// Modifiers are ignored: the key is never shared.
+struct ReservedChord {
+    KeyChord chord{};
+    std::string owner;
+};
+
 struct RowBindingConflictContext {
     std::array<int, 2> menu_toggle_vks{0x2D, 0x2D}; // Insert by default
     std::vector<int> quick_hotkey_vks;               // Non-zero Quick Hotkeys
+    std::vector<ReservedChord> reserved;             // Addon / script keys
 };
+
+// Toast-safe owner: control characters dropped, 48 bytes, empty becomes nothing.
+[[nodiscard]] inline std::string addon_owner_label(std::string_view owner) {
+    std::string out;
+    out.reserve(owner.size() < 48u ? owner.size() : 48u);
+    for (const char ch : owner) {
+        const auto uc = static_cast<unsigned char>(ch);
+        if (uc < 0x20u || uc == 0x7Fu) {
+            continue;
+        }
+        out.push_back(ch);
+        if (out.size() == 48u) {
+            break;
+        }
+    }
+    std::size_t begin = 0u;
+    while (begin < out.size() && out[begin] == ' ') {
+        ++begin;
+    }
+    std::size_t end = out.size();
+    while (end > begin && out[end - 1u] == ' ') {
+        --end;
+    }
+    return out.substr(begin, end - begin);
+}
+
+[[nodiscard]] inline std::string key_label_for_vk(int vk) {
+    if (const char* name = key_name_for_vk(vk)) {
+        return name;
+    }
+    return "that key";
+}
 
 enum class RowBindVerdict : std::uint8_t {
     Ok,     // Store it.
@@ -632,6 +677,13 @@ struct RowBindCheck {
             return refuse(std::string(key_name_for_vk(vk)) + " is already a Quick Hotkey");
         }
     }
+    // Addon and script hotkeys own the virtual key, modifiers included.
+    for (const ReservedChord& held : ctx.reserved) {
+        if (held.chord.vk != 0 && held.chord.vk == chord.vk) {
+            const std::string who = addon_owner_label(held.owner);
+            return refuse(key_label_for_vk(chord.vk) + " is used by " + (who.empty() ? "an addon" : who));
+        }
+    }
     for (std::size_t i = 0u; i < existing.size(); ++i) {
         if (existing[i].chord == chord && existing[i].row_id != row_id) {
             out.conflict_index = i;
@@ -659,6 +711,50 @@ struct RowBindCheck {
     if (plain_game_key) {
         out.verdict = RowBindVerdict::Warn;
         out.reason = "the game still gets this key too";
+    }
+    return out;
+}
+
+// An addon claiming VK. The same owner may claim that key again.
+// A key the menu opens on, a Quick Hotkey, a row binding, or another addon
+// is refused, and the reason names who has it.
+[[nodiscard]] inline RowBindCheck check_addon_hotkey(int vk,
+                                                     std::string_view owner,
+                                                     const std::vector<RowKeyBinding>& menu_bindings,
+                                                     const RowBindingConflictContext& ctx) {
+    RowBindCheck out{};
+    auto refuse = [&](std::string why) {
+        out.verdict = RowBindVerdict::Refuse;
+        out.reason = std::move(why);
+        return out;
+    };
+    const std::string who = addon_owner_label(owner);
+    if (who.empty()) {
+        return refuse("An addon needs a name");
+    }
+    if (!is_bindable_vk(vk)) {
+        return refuse("This key cannot be bound");
+    }
+    for (const int toggle : ctx.menu_toggle_vks) {
+        if (toggle != 0 && toggle == vk) {
+            return refuse(key_label_for_vk(vk) + " opens the menu");
+        }
+    }
+    for (const int quick : ctx.quick_hotkey_vks) {
+        if (quick != 0 && quick == vk) {
+            return refuse(key_label_for_vk(vk) + " is already a Quick Hotkey");
+        }
+    }
+    for (const RowKeyBinding& binding : menu_bindings) {
+        if (binding.chord.vk == vk) {
+            const std::string row = binding.label.empty() ? binding.row_id : binding.label;
+            return refuse(key_label_for_vk(vk) + " is already bound to " + row);
+        }
+    }
+    for (const ReservedChord& held : ctx.reserved) {
+        if (held.chord.vk == vk && addon_owner_label(held.owner) != who) {
+            return refuse(key_label_for_vk(vk) + " is used by " + addon_owner_label(held.owner));
+        }
     }
     return out;
 }

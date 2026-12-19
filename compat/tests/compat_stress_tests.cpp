@@ -27,7 +27,10 @@
 int test_vicehook_091();
 int test_vicehook_010();
 int test_vicehook_p0();
+int test_vicehook_0142_parity();
+int test_vicehook_0150();
 int test_vicehook_overlay_layer();
+int test_vicehook_keyboard_search();
 #endif
 
 namespace {
@@ -802,18 +805,38 @@ int test_vicehook_keyboard_reentrant()
     if (!vh_host.query_stats(stats) || stats.keyboard_handlers != 2u)
         return fail("expected 2 handlers (h3, h4) remaining after reentrant mutation");
 
+    // Event 1b: duplicate non-repeat key down must be dropped (prevents flicker / double-fire).
+    if (core.dispatch_key(VK_F5, true, VISE_KEY_MOD_ALT) != VISE_OK)
+        return fail("dispatch_key duplicate down failed");
+    if (g_vh_keys.h3_calls != 1 || g_vh_keys.h4_calls != 0)
+        return fail("duplicate non-repeat key down was not suppressed");
+
+    // Event 1c: explicit repeat while held must still deliver with was_down_before=TRUE.
+    if (core.dispatch_key(VK_F5, true, VISE_KEY_MOD_ALT | VISE_KEY_MOD_REPEAT) != VISE_OK)
+        return fail("dispatch_key repeat down failed");
+    if (g_vh_keys.h3_calls != 2 || g_vh_keys.h4_calls != 1 ||
+        g_vh_keys.h3_last_was_down != TRUE || g_vh_keys.h3_last_is_up != FALSE) {
+        return fail("explicit repeat key down did not deliver expected flags");
+    }
+
     // Event 2: key up (VK_F5 + Alt). Only h3 and h4 should fire.
     const int h2_after_event1 = g_vh_keys.h2_calls;
     if (core.dispatch_key(VK_F5, false, VISE_KEY_MOD_ALT) != VISE_OK)
         return fail("dispatch_key event 2 failed");
     if (g_vh_keys.h1_calls != 1 || g_vh_keys.h2_calls != h2_after_event1)
         return fail("unregistered keyboard handlers fired on subsequent event");
-    if (g_vh_keys.h3_calls != 2 || g_vh_keys.h4_calls != 1)
+    if (g_vh_keys.h3_calls != 3 || g_vh_keys.h4_calls != 2)
         return fail("surviving/newly registered keyboard handlers did not fire on event 2");
     if (g_vh_keys.h3_last_was_down != TRUE || g_vh_keys.h3_last_is_up != TRUE ||
         g_vh_keys.h4_last_with_alt != TRUE) {
         return fail("keyboard transition flags mismatch on event 2");
     }
+
+    // Event 2b: redundant key up while already up must be dropped.
+    if (core.dispatch_key(VK_F5, false, VISE_KEY_MOD_ALT) != VISE_OK)
+        return fail("dispatch_key duplicate up failed");
+    if (g_vh_keys.h3_calls != 3 || g_vh_keys.h4_calls != 2)
+        return fail("redundant key up was not suppressed");
 
     // Clean up remaining handlers and verify 0 invocations afterward.
     keyboardHandlerUnregister(&vh_key_h3);
@@ -822,7 +845,7 @@ int test_vicehook_keyboard_reentrant()
         return fail("keyboard handlers remained registered after unregister");
     if (core.dispatch_key(VK_F5, true, 0u) != VISE_OK)
         return fail("dispatch_key event 3 failed");
-    if (g_vh_keys.h3_calls != 2 || g_vh_keys.h4_calls != 1)
+    if (g_vh_keys.h3_calls != 3 || g_vh_keys.h4_calls != 2)
         return fail("keyboard handlers fired after full unregistration");
 
     vh_host.detach();
@@ -893,7 +916,7 @@ void vh_natives_overlay_fiber()
     auto& c = g_vh_native_ctx;
 
     // 1. Metadata & nativeExists checks.
-    if (getGameVersion() != 1794606036u || getHookVersion() != 0x000E00u ||
+    if (getGameVersion() != 1794606036u || getHookVersion() != 0x001100u ||
         getGameBase() != c.expected_base) {
         c.failure = "ViceHook metadata getters mismatch";
         WAIT(0);
@@ -1115,6 +1138,10 @@ int main(int argc, char** argv)
             return rc;
     }
 #ifdef _WIN32
+    if (scenario == "all" || scenario == "vicehook_keyboard_search") {
+        if (int rc = test_vicehook_keyboard_search(); rc != 0)
+            return rc;
+    }
     if (scenario == "all" || scenario == "vicehook_fibers") {
         if (int rc = test_vicehook_fibers_stress(); rc != 0)
             return rc;
@@ -1137,6 +1164,14 @@ int main(int argc, char** argv)
     }
     if (scenario == "all" || scenario == "vicehook_p0") {
         if (int rc = test_vicehook_p0(); rc != 0)
+            return rc;
+    }
+    if (scenario == "all" || scenario == "vicehook_0142") {
+        if (int rc = test_vicehook_0142_parity(); rc != 0)
+            return rc;
+    }
+    if (scenario == "all" || scenario == "vicehook_0150") {
+        if (int rc = test_vicehook_0150(); rc != 0)
             return rc;
     }
     if (scenario == "all" || scenario == "vicehook_overlay_layer") {

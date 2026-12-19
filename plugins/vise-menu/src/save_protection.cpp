@@ -7,22 +7,6 @@
 
 namespace vise_menu {
 
-void SaveProtection::observe(bool disguised, std::optional<uint64_t> writes) noexcept {
-    if (!disguised) {
-        save_submitted_ = false;
-    } else if (writes && last_writes_ && *writes != *last_writes_) {
-        save_submitted_ = true;
-    }
-    disguised_ = disguised;
-    last_writes_ = writes;
-}
-
-SaveWarning SaveProtection::warning() const noexcept {
-    if (!disguised_)
-        return SaveWarning::none;
-    return save_submitted_ ? SaveWarning::save_submitted : SaveWarning::disguised;
-}
-
 bool Trainer::model_change_blocked_by_save() const {
     {
         std::lock_guard lock(state_mutex_);
@@ -32,7 +16,7 @@ bool Trainer::model_change_blocked_by_save() const {
     return inv_.call<bool>(vise::natives::MISC::_IS_SAVE_IN_PROGRESS);
 }
 
-void Trainer::advance_save_protection(vise::NativeHandle ped) {
+void Trainer::advance_save_protection(vise::NativeHandle ped, double dt_sec) {
     if (!ped.valid())
         return;
     const auto is_current = [ped](vise::NativeHandle candidate) {
@@ -50,7 +34,9 @@ void Trainer::advance_save_protection(vise::NativeHandle ped) {
     }
     save_protection_.observe(temporary, writes);
     std::lock_guard lock(state_mutex_);
+    // Banner timing is presentation only. observe() above is unchanged.
     save_warning_ = save_protection_enabled_ ? save_protection_.warning() : SaveWarning::none;
+    save_warning_banner_.advance(save_warning_, dt_sec);
 }
 
 void Trainer::add_save_protection_rows(MenuPage& page) {
@@ -61,7 +47,7 @@ void Trainer::add_save_protection_rows(MenuPage& page) {
     }
     page.rows.push_back(make_toggle(
         "Save Protection",
-        "Warns while you play as an NPC and pauses model changes during a detected save. Restore before saving.",
+        "Pauses model changes during a detected story save and tracks NPC disguises. Banner timing is Settings > Save Warning. Restore before saving.",
         enabled,
         [this](bool on) {
             {

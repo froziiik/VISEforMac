@@ -61,3 +61,19 @@ if(BUILD_TESTING)
     )
     set_tests_properties(vise.adapter.kelvaroq PROPERTIES TIMEOUT 20)
 endif()
+
+if(BUILD_TESTING)
+    add_library(vise_kelvaroq_legacy_core SHARED tests/fake_core.cpp)
+    target_compile_definitions(vise_kelvaroq_legacy_core PRIVATE VISE_FAKE_LEGACY_CORE=1)
+    target_compile_features(vise_kelvaroq_legacy_core PRIVATE cxx_std_20)
+    set_target_properties(vise_kelvaroq_legacy_core PROPERTIES
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-legacy-core"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/test-legacy-core"
+        OUTPUT_NAME "vise_core" PREFIX "" SUFFIX ".dll")
+    if(MSVC)
+        target_compile_options(vise_kelvaroq_legacy_core PRIVATE /W4 /permissive- /utf-8)
+    endif()
+    add_dependencies(vise_kelvaroq_hook_tests vise_kelvaroq_legacy_core)
+    add_test(NAME vise.adapter.kelvaroq.legacy COMMAND vise_kelvaroq_hook_tests
+        "$<TARGET_FILE:vise_adapter_kelvaroq>" "$<TARGET_FILE:vise_kelvaroq_legacy_core>")
+endif()

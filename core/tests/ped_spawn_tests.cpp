@@ -341,6 +341,69 @@ void test_rejects_null_user_and_missing_handlers_without_side_effects()
     CHECK(g_request_calls == 0);
 }
 
+void fill_thunk_disp(uint8_t* code, uint32_t disp) noexcept
+{
+    code[12] = static_cast<uint8_t>(disp & 0xFFu);
+    code[13] = static_cast<uint8_t>((disp >> 8) & 0xFFu);
+    code[14] = static_cast<uint8_t>((disp >> 16) & 0xFFu);
+    code[15] = static_cast<uint8_t>((disp >> 24) & 0xFFu);
+}
+
+// VictoryBogdy 2.6.0 parks the TLS thunk at image_base - 0x10000. The rel32 is
+// negative. A one-shot read that misses those bytes must stay "unread": caching
+// that as "not a redirect" keeps the zeroed PE index and VISE::_CREATE_PED
+// returns 0 for every later call.
+void test_classifies_a_redirect_behind_the_image()
+{
+    using vise::core::classify_title_tls_load;
+    using vise::core::decode_title_tls_load;
+    using vise::core::kTitleTlsNotRedirect;
+    using vise::core::kTitleTlsUnread;
+    using vise::core::title_tls_load_size;
+    using vise::core::title_tls_thunk_size;
+
+    uintptr_t thunk = 1u;
+    constexpr uintptr_t base = 0x20000u;
+    const uint8_t behind[title_tls_load_size]{0xE8, 0xFB, 0xFF, 0xFE, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(behind, base, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    constexpr uintptr_t pin_load = base + 0x0381A110u + 0xDCu;
+    const auto pin_rel = static_cast<int32_t>(
+        static_cast<intptr_t>(base - 0x10000u) - static_cast<intptr_t>(pin_load) - 5);
+    uint8_t pin_call[title_tls_load_size]{0xE8, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    pin_call[1] = static_cast<uint8_t>(static_cast<uint32_t>(pin_rel) & 0xFFu);
+    pin_call[2] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 8) & 0xFFu);
+    pin_call[3] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 16) & 0xFFu);
+    pin_call[4] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 24) & 0xFFu);
+    CHECK(decode_title_tls_load(pin_call, pin_load, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    CHECK(classify_title_tls_load(nullptr, pin_load, nullptr) == kTitleTlsUnread);
+
+    const uint8_t original[title_tls_load_size]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    uint8_t slot14[title_tls_thunk_size]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+                                         0x00, 0x00, 0x00, 0x00, 0xC3};
+    fill_thunk_disp(slot14, 14u * 8u);
+    CHECK(classify_title_tls_load(original, pin_load, slot14) == kTitleTlsNotRedirect);
+
+    CHECK(classify_title_tls_load(behind, base, nullptr) == kTitleTlsUnread);
+    CHECK(classify_title_tls_load(pin_call, pin_load, nullptr) == kTitleTlsUnread);
+    CHECK(classify_title_tls_load(behind, base, slot14) == 14);
+
+    uint8_t slot16[title_tls_thunk_size]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+                                         0x00, 0x00, 0x00, 0x00, 0xC3};
+    fill_thunk_disp(slot16, 16u * 8u);
+    CHECK(classify_title_tls_load(behind, base, slot16) == 16);
+
+    uint8_t slot0[title_tls_thunk_size]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+                                        0x00, 0x00, 0x00, 0x00, 0xC3};
+    CHECK(classify_title_tls_load(behind, base, slot0) == 0);
+
+    slot14[16] = 0x90;
+    CHECK(classify_title_tls_load(behind, base, slot14) == kTitleTlsNotRedirect);
+}
+
 } // namespace
 
 int main()
@@ -355,6 +418,7 @@ int main()
     test_dispatches_variant_with_token_and_pins();
     test_refuses_without_a_task_token();
     test_rejects_null_user_and_missing_handlers_without_side_effects();
+    test_classifies_a_redirect_behind_the_image();
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);
         return 1;

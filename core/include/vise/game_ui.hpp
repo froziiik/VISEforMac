@@ -266,6 +266,34 @@ typedef struct vise_gameui_phone_message_v1 {
     uint32_t state; /* raw saved state */
 } vise_gameui_phone_message_v1;
 
+/* Callable Contacts rows. choice text is 1..63 bytes. NULL opts arms a call
+ * with no subtitle, icon, or choices. */
+#define VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES 8u
+
+typedef enum vise_gameui_phone_contact_event_kind {
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_NONE = 0,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT = 1,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL = 2,
+    VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE = 3
+} vise_gameui_phone_contact_event_kind_t;
+
+typedef struct vise_gameui_phone_contact_opts_v1 {
+    uint32_t size;             /* sizeof(vise_gameui_phone_contact_opts_v1) */
+    const char* subtitle;      /* NULL or empty is fine */
+    uint64_t icon_key;         /* 0 keeps the stock portrait */
+    const char* const* choices;
+    uint32_t choice_count;     /* 0..VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES */
+    int32_t arm_call;          /* 0 skips UiCallScreen; any other value arms ringing */
+} vise_gameui_phone_contact_opts_v1;
+
+typedef struct vise_gameui_phone_contact_event_v1 {
+    uint32_t size;             /* caller may pass 0 or sizeof */
+    uint32_t kind;             /* vise_gameui_phone_contact_event_kind_t */
+    uint32_t contact_id;
+    int32_t choice;            /* -1, or a 0-based choice index */
+    uint32_t call_id;          /* armed UiCallScreen id, or 0 */
+} vise_gameui_phone_contact_event_v1;
+
 typedef struct vise_gameui_api_v1 {
     /* sizeof(vise_gameui_api_v1) and VISE_GAMEUI_API_VERSION. */
     uint32_t size;
@@ -605,7 +633,8 @@ typedef struct vise_gameui_api_v1 {
      * back too. NOT_FOUND for a label not watched, NOT_SUPPORTED when the
      * bytes are no bools (a repeat request keeps the rows already forced),
      * INTERNAL when a write or notify failed, UNAVAILABLE off the game's
-     * script thread. */
+     * script thread. on = 2: the first row only, the section's field reads 0
+     * (its header hidden); a repeat request may switch between 1 and 2. */
     vise_status_t (VISE_CALL* phone_label_rows)(void* ctx, uint32_t hash, int32_t on);
     /* Replace the buttons while retaining the caller's page handle. */
     vise_status_t (VISE_CALL* page_update_buttons)(
@@ -776,6 +805,59 @@ typedef struct vise_gameui_api_v1 {
         void* ctx, vise_gameui_phone_state_v1* out_state);
     vise_status_t (VISE_CALL* phone_overlay_set)(
         void* ctx, uint32_t token, int32_t active, const char* label);
+
+    /* Callable rows in the phone Contacts app (main list and All Contacts).
+     * Check size before use. id 0 registers; a nonzero id updates that row.
+     * Selection and Call on one of these rows are consumed before the stock
+     * Contacts controller reads its own id array. contact_poll writes one
+     * event (kind NONE when the queue is empty). contact_choose queues a
+     * 0-based choice and does not touch the controller. contact_clear drops
+     * every callable row in the process (host/tests). A script's own clear
+     * removes only the ids it registered. */
+    vise_status_t (VISE_CALL* phone_contact_callable_add)(
+        void* ctx,
+        uint32_t id,
+        const char* name,
+        const vise_gameui_phone_contact_opts_v1* opts,
+        uint32_t* out_id);
+    vise_status_t (VISE_CALL* phone_contact_callable_remove)(void* ctx, uint32_t id);
+    vise_status_t (VISE_CALL* phone_contact_callable_clear)(void* ctx);
+    vise_status_t (VISE_CALL* phone_contact_callable_poll)(
+        void* ctx,
+        uint32_t id,
+        vise_gameui_phone_contact_event_v1* out_event);
+    vise_status_t (VISE_CALL* phone_contact_callable_choose)(
+        void* ctx, uint32_t id, int32_t index);
+    /* Prompt on a caller-selected action. Appended for binary compatibility. */
+    vise_status_t (VISE_CALL* prompt_show_for)(
+        void* ctx, const char* text, uint32_t control_action, uint32_t* out_id);
+    vise_status_t (VISE_CALL* prompt_shown)(void* ctx, uint32_t id, int32_t* out_shown);
+    uint64_t (VISE_CALL* picture_key)(void* ctx, const char* name);
+    /* Resolve a picture backed by a decoded source file in this pipeline.
+     * NOT_SUPPORTED for pictures without an accessible CPU source. */
+    vise_status_t (VISE_CALL* picture_source)(void* ctx, uint64_t key, char* out, uint32_t cap);
+
+    /* Check size before use. text_override() is text_set() for a hash the
+     * title has a text under as well: the caller's words are served in place
+     * of the title's until text_clear(), which puts the title's back. A
+     * screen reads its words when it builds, so set them before it opens.
+     * Same limits and slots as text_set(); INVALID_ARG for hash 0 or one of
+     * VISE's own. */
+    vise_status_t (VISE_CALL* text_override)(void* ctx, uint32_t hash, const char* text);
+
+    /* Check size before use. phone_select_watch(hash, on) takes the phone's
+     * Select (accept) events whose parameter is hash, on the phone channel
+     * 0xC44A10D7, from the phone's script: a stock screen's row that sends
+     * that parameter (Settings sends joaat of its row name, for example
+     * "WALLPAPER") then does nothing in the game, and each press is counted.
+     * Watches are held: each on needs one off (NOT_FOUND when not held). At
+     * most 16 hashes (OUT_OF_MEMORY). phone_select_poll(hash, out_count) gives
+     * the presses since the last poll and resets them (NOT_FOUND when the
+     * hash is not watched). NOT_SUPPORTED when the phone's event reader was
+     * not found in this build. Take a row only while a screen of yours is up:
+     * a watch is game-wide. */
+    vise_status_t (VISE_CALL* phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
+    vise_status_t (VISE_CALL* phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
 } vise_gameui_api_v1;
 
 #ifdef __cplusplus

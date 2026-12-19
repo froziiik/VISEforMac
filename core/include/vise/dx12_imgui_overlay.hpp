@@ -101,6 +101,44 @@ constexpr Dx12ClientSize classify_overlay_client_size(double width, double heigh
     return classify_overlay_client_size(static_cast<int64_t>(width), static_cast<int64_t>(height));
 }
 
+struct Dx12OverlayScaleTransform {
+    float scale_x = 1.0f;
+    float scale_y = 1.0f;
+    float font_scale = 1.0f;
+    bool scale_draw_data = false;
+};
+
+// Maps client-space ImGui layout and input onto the DX12 backbuffer. When the
+// window client area and swap-chain backbuffer have different aspect ratios
+// (stretched ultrawide or resized windowed mode), vertices and clip rects scale
+// independently per axis while text rasterization density stays scalar and
+// clamped to [0.25, 4.0].
+constexpr Dx12OverlayScaleTransform compute_overlay_scale_transform(
+    uint32_t target_w, uint32_t target_h,
+    float display_w, float display_h) noexcept
+{
+    Dx12OverlayScaleTransform out{};
+    const bool display_valid =
+        display_w > 1.0f && display_h > 1.0f &&
+        display_w <= 1.0e12f && display_h <= 1.0e12f;
+    if (target_w == 0u || target_h == 0u || !display_valid)
+        return out;
+
+    out.scale_x = static_cast<float>(target_w) / display_w;
+    out.scale_y = static_cast<float>(target_h) / display_h;
+    float font_scale = (out.scale_x < out.scale_y) ? out.scale_x : out.scale_y;
+    if (!(font_scale > 0.25f)) {
+        font_scale = 0.25f;
+    } else if (font_scale > 4.0f) {
+        font_scale = 4.0f;
+    }
+    out.font_scale = font_scale;
+    const float dx = (out.scale_x >= 1.0f) ? (out.scale_x - 1.0f) : (1.0f - out.scale_x);
+    const float dy = (out.scale_y >= 1.0f) ? (out.scale_y - 1.0f) : (1.0f - out.scale_y);
+    out.scale_draw_data = (dx > 0.001f) || (dy > 0.001f);
+    return out;
+}
+
 // DXGI documents 0 as "keep the current buffer count" (Frame Generation / Streamline
 // passes 0 or flips between 2 and 3+). 0 means the count cannot be used.
 constexpr uint32_t resolve_swapchain_buffer_count(uint32_t requested,
@@ -275,6 +313,11 @@ public:
         bool enable_insert_toggle = true;
         bool enable_f2_toggle = true;
         bool use_default_window = true;
+        // Used when vise.ini is absent. A vise.ini next to the host wins.
+        FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
+        // True when an in-process DX12 overlay consumer (e.g. ViceHook/Kerosene
+        // or a native HUD callback) is active so `auto` mode keeps it visible.
+        bool in_process_overlay_required = false;
     };
 
     Dx12ImGuiOverlay() noexcept;
@@ -294,6 +337,8 @@ public:
 
     // Discovers DX12 COM vtables via probe_dx12_vtables and installs Present,
     // ResizeBuffers, and ExecuteCommandLists hooks process-wide.
+    // Returns frame_gen_safe_skip_hr without creating a device when frame
+    // generation safe mode refuses the shared dxgi.dll / d3d12.dll vtables.
     HRESULT install(bool prefer_warp = false) noexcept;
 
     // Applies Config and installs DX12 hooks via automatic vtable discovery.
@@ -302,6 +347,9 @@ public:
 
     // Installs hooks on the vtables of a specific swap chain (and optional
     // command queue). ImGui still initializes lazily on the first Present.
+    // When frame-generation safe mode applies, slots whose vtable lives in
+    // dxgi.dll or d3d12.dll are left untouched. A null command queue in that
+    // mode does not create a dummy device.
     HRESULT install_for(IDXGISwapChain3* swap_chain,
                         ID3D12CommandQueue* command_queue = nullptr) noexcept;
 
@@ -396,6 +444,12 @@ public:
     void get_viewport_size(float* out_w, float* out_h) const noexcept;
     void push_clip_rect(float x, float y, float w, float h) noexcept;
     void pop_clip_rect() noexcept;
+    struct ClipDepth {
+        std::size_t stack_depth = 0u;
+        int pushed = 0;
+    };
+    ClipDepth clip_depth() const noexcept { return {clip_push_stack_.size(), clip_push_depth_}; }
+    void restore_clip_depth(ClipDepth saved) noexcept;
     void draw_rect_outline(float x, float y, float w, float h,
                            float r, float g, float b, float a,
                            float rounding, float thickness) noexcept;
@@ -535,6 +589,9 @@ private:
     HRESULT install_slots(IDXGISwapChain3* swap_chain, ID3D12CommandQueue* queue_to_hook,
                           ID3D12CommandQueue* command_queue, const Dx12VtableDiscovery* probe) noexcept;
     void release_pinned_modules() noexcept;
+    FrameGenCompatMode effective_frame_gen_mode() const noexcept;
+    FrameGenSignals effective_frame_gen_signals() const noexcept;
+    HRESULT frame_gen_skip_hr() noexcept;
     bool matches_swap_chain(IDXGISwapChain* swap_chain) const noexcept;
     bool draw_image_resolved(const std::filesystem::path& target, float x, float y,
                              float w, float h, float r, float g, float b, float a);
@@ -558,6 +615,12 @@ private:
         bool compat_layer = false;
     };
     struct RetiredCanvas {
+        uint32_t width = 0u;
+        uint32_t height = 0u;
+        std::vector<uint8_t> staging;
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint{};
+        bool needs_flush = false;
+        bool resource_is_psr = false;
         Microsoft::WRL::ComPtr<ID3D12Resource> texture;
         std::array<Microsoft::WRL::ComPtr<ID3D12Resource>, max_buffers> upload_buffers{};
         std::array<uint8_t*, max_buffers> upload_mapped{};
@@ -633,6 +696,9 @@ private:
     std::atomic<bool> has_key_fn_{false};
     std::atomic<bool> use_default_window_{true};
     std::atomic<bool> prefer_warp_cfg_{false};
+    std::atomic<std::uint8_t> frame_gen_mode_cfg_{
+        static_cast<std::uint8_t>(FrameGenCompatMode::automatic)};
+    std::atomic<bool> in_process_overlay_required_{false};
     vise::offline::Core* core_ = nullptr;
     vise::offline::Core::UiTabObserver core_observer_ = nullptr;
     void* core_observer_ctx_ = nullptr;
@@ -659,6 +725,7 @@ private:
     float font_ui_scale_ = 1.0f;
     int font_push_depth_ = 0;
     int clip_push_depth_ = 0;
+    std::vector<uint8_t> clip_push_stack_{};
 
     mutable std::mutex canvas_mutex_{};
     uint32_t next_canvas_id_ = 1u;

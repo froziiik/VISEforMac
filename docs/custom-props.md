@@ -12,6 +12,11 @@ Two parts that work together or alone:
   it moves with the body, at a place given in the ped's own frame, kept there
   however the ped stands or moves.
 
+For your own images on the model instead of the donor's palette, see
+[Custom textures](custom-textures.md): `scripts/stream-texture` builds `.dgtex`
+texture files for `vise-textures.asi` and points the cloned model's shader 0
+slots at them.
+
 ## 1. Get a donor from your own game
 
 The tool builds on a stock prop (the *donor*): its shaders and textures stay,

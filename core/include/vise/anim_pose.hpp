@@ -65,14 +65,63 @@ struct ChannelRecord {
 
 static_assert(sizeof(ChannelRecord) == 12u, "channel record is 12 bytes");
 
+// A packed bone owns three float4 channels. 16 floats leaves room for one
+// unused channel without letting a corrupt index define the write window.
+inline constexpr std::size_t kPoseFloatsPerBone = 16u;
+inline constexpr std::size_t kPoseMaxFrameFloats = 65536u;
+
+inline constexpr std::uint32_t pose_channel_float_index(std::uint16_t packed) noexcept
+{
+    return static_cast<std::uint32_t>(packed & 0x7FFFu);
+}
+
+inline constexpr bool pose_channel_is_shared(std::uint16_t packed) noexcept
+{
+    return (packed & 0x8000u) != 0u;
+}
+
+// Floats an FK apply may write. `readable_floats` is the caller's independent
+// bound (how much of `frame` is actually mapped). A channel index does not
+// grow that bound: indices past the structural budget or past the readable
+// run are ignored, so a cutscene or non-human record cannot aim a write at
+// 65536 floats of neighbouring memory.
+inline std::size_t pose_fk_frame_span(const ChannelRecord* records,
+                                     std::size_t bone_count,
+                                     std::size_t readable_floats) noexcept
+{
+    if (records == nullptr || bone_count == 0u || readable_floats < 4u)
+        return 0u;
+    if (bone_count > kPoseMaxFrameFloats / kPoseFloatsPerBone)
+        bone_count = kPoseMaxFrameFloats / kPoseFloatsPerBone;
+    const std::size_t budget = bone_count * kPoseFloatsPerBone;
+    std::size_t limit = readable_floats < budget ? readable_floats : budget;
+    if (limit > kPoseMaxFrameFloats)
+        limit = kPoseMaxFrameFloats;
+    std::size_t span = 0u;
+    for (std::size_t i = 0u; i < bone_count; ++i) {
+        const ChannelRecord& rec = records[i];
+        const std::uint16_t packed[3] = {rec.translation, rec.rotation, rec.scale};
+        for (const std::uint16_t channel : packed) {
+            if (pose_channel_is_shared(channel))
+                continue;
+            const std::size_t end = static_cast<std::size_t>(pose_channel_float_index(channel)) + 4u;
+            if (end <= limit && end > span)
+                span = end;
+        }
+    }
+    return span;
+}
+
 enum class PoseStatus : std::uint8_t { ok = 0, invalid_argument = 1 };
 
 struct BoneOverride {
     std::uint32_t bone = 0;
     bool write_rotation = false;
     bool write_translation = false;
+    bool write_scale = false;
     PoseQuat rotation{};
     PoseVec3 translation{};
+    PoseVec3 scale{1.0f, 1.0f, 1.0f};
 };
 
 // ttl_ms == 0 keeps the override until clear_ped / clear_owner. A positive
@@ -132,7 +181,8 @@ public:
     [[nodiscard]] PoseSnapshot acquire() const;
     [[nodiscard]] std::uint64_t generation() const noexcept;
 
-    // Writes rotation (xyzw) and translation (xyz, w left alone) into `frame`.
+    // Writes rotation (xyzw), translation (xyz, w left alone), and scale
+    // (xyz, w left alone) into `frame`.
     // `frame_floats` is the length of `frame`. Channel indices are masked with
     // 0x7FFF and rejected when the float4 would run past the buffer. A null
     // frame or record pointer with a non-zero count fails and writes nothing.

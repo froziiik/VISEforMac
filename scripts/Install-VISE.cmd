@@ -1954,6 +1954,595 @@ function Get-UpdatedViceHookIniText {
 }
 
 # ---------------------------------------------------------------------------
+# xinput1_4_orig.dll chaining and Kerosene extra-hotkey neutralization.
+# The marker scan must agree with adapters/xinput1_4/orig_chain.hpp and
+# scripts/vise-manage.py: a file is VISE only when it positively carries
+# VISE_XINPUT, vise_xinput_, vise_core.dll, or a vise_xinput_ export.
+# "vise_proxy_" alone is not a marker. An unreadable image is not preserved.
+# ---------------------------------------------------------------------------
+$script:ViseXInputScanReady = $false
+$script:ViseXInputScanSource = @'
+using System;
+
+public static class ViseXInputIdentify
+{
+    public static bool IsVise(byte[] data)
+    {
+        if (data == null || data.Length == 0) return false;
+        return HasMarker(data) || HasViseExport(data);
+    }
+
+    static bool ContainsBytes(byte[] data, byte[] needle)
+    {
+        if (needle == null || needle.Length == 0 || data.Length < needle.Length) return false;
+        int last = data.Length - needle.Length;
+        for (int i = 0; i <= last; i++)
+        {
+            int j = 0;
+            for (; j < needle.Length; j++)
+            {
+                if (data[i + j] != needle[j]) break;
+            }
+            if (j == needle.Length) return true;
+        }
+        return false;
+    }
+
+    static bool ContainsAsciiCi(byte[] data, string literal)
+    {
+        if (literal == null || literal.Length == 0 || data.Length < literal.Length) return false;
+        int last = data.Length - literal.Length;
+        for (int i = 0; i <= last; i++)
+        {
+            int j = 0;
+            for (; j < literal.Length; j++)
+            {
+                int ch = data[i + j];
+                if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+                char expect = literal[j];
+                if (expect >= 'A' && expect <= 'Z') expect = (char)(expect - 'A' + 'a');
+                if (ch != expect) break;
+            }
+            if (j == literal.Length) return true;
+        }
+        return false;
+    }
+
+    static bool ContainsUtf16Ascii(byte[] data, string literal, bool ignoreCase)
+    {
+        if (literal == null || literal.Length == 0) return false;
+        int bytes = literal.Length * 2;
+        if (data.Length < bytes) return false;
+        int last = data.Length - bytes;
+        for (int i = 0; i <= last; i++)
+        {
+            int j = 0;
+            for (; j < literal.Length; j++)
+            {
+                int ch = data[i + (j * 2)];
+                if (data[i + (j * 2) + 1] != 0) break;
+                if (ignoreCase && ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+                char expect = literal[j];
+                if (ignoreCase && expect >= 'A' && expect <= 'Z') expect = (char)(expect - 'A' + 'a');
+                if (ch != expect) break;
+            }
+            if (j == literal.Length) return true;
+        }
+        return false;
+    }
+
+    static bool HasMarker(byte[] data)
+    {
+        byte[] exact = { (byte)'V', (byte)'I', (byte)'S', (byte)'E', (byte)'_', (byte)'X', (byte)'I', (byte)'N', (byte)'P', (byte)'U', (byte)'T' };
+        if (ContainsBytes(data, exact)) return true;
+        if (ContainsUtf16Ascii(data, "VISE_XINPUT", false)) return true;
+        if (ContainsAsciiCi(data, "vise_xinput_") || ContainsAsciiCi(data, "vise_core.dll")) return true;
+        if (ContainsUtf16Ascii(data, "vise_xinput_", true) || ContainsUtf16Ascii(data, "vise_core.dll", true)) return true;
+        return false;
+    }
+
+    static bool TryU16(byte[] data, int offset, out ushort value)
+    {
+        value = 0;
+        if (offset < 0 || offset > data.Length || data.Length - offset < 2) return false;
+        value = (ushort)(data[offset] | (data[offset + 1] << 8));
+        return true;
+    }
+
+    static bool TryU32(byte[] data, int offset, out uint value)
+    {
+        value = 0;
+        if (offset < 0 || offset > data.Length || data.Length - offset < 4) return false;
+        value = (uint)data[offset]
+            | ((uint)data[offset + 1] << 8)
+            | ((uint)data[offset + 2] << 16)
+            | ((uint)data[offset + 3] << 24);
+        return true;
+    }
+
+    static bool RvaToOffset(uint rva, uint[] va, uint[] vs, uint[] rp, uint[] rs, int count, out uint fileOff)
+    {
+        fileOff = 0;
+        for (int i = 0; i < count; i++)
+        {
+            uint span = vs[i] > rs[i] ? vs[i] : rs[i];
+            if (span == 0 || rva < va[i]) continue;
+            uint delta = rva - va[i];
+            if (delta >= span || delta >= rs[i]) continue;
+            uint off = rp[i] + delta;
+            if (off < rp[i]) continue;
+            fileOff = off;
+            return true;
+        }
+        return false;
+    }
+
+    static bool ExportNameIsVise(byte[] data, int offset, int length)
+    {
+        string prefix = "vise_xinput_";
+        if (length < prefix.Length || offset < 0 || offset > data.Length || data.Length - offset < length) return false;
+        for (int i = 0; i < prefix.Length; i++)
+        {
+            int ch = data[offset + i];
+            if (ch >= 'A' && ch <= 'Z') ch = ch - 'A' + 'a';
+            if (ch != prefix[i]) return false;
+        }
+        return true;
+    }
+
+    static bool HasViseExport(byte[] data)
+    {
+        if (data.Length < 64 || data[0] != (byte)'M' || data[1] != (byte)'Z') return false;
+        uint eLfanew;
+        if (!TryU32(data, 60, out eLfanew)) return false;
+        if (eLfanew < 64 || eLfanew > (uint)data.Length || ((uint)data.Length - eLfanew) < 24) return false;
+        int pe = (int)eLfanew;
+        if (data[pe] != 0x50 || data[pe + 1] != 0x45 || data[pe + 2] != 0 || data[pe + 3] != 0) return false;
+        int coff = pe + 4;
+        ushort machine, sections, optSize;
+        if (!TryU16(data, coff, out machine) || !TryU16(data, coff + 2, out sections) || !TryU16(data, coff + 16, out optSize)) return false;
+        if (machine != 0x8664 || optSize < 112) return false;
+        int optional = coff + 20;
+        if (optional > data.Length || data.Length - optional < optSize) return false;
+        ushort magic;
+        uint dirCount;
+        if (!TryU16(data, optional, out magic) || !TryU32(data, optional + 108, out dirCount)) return false;
+        if (magic != 0x20B || dirCount < 1 || optSize < 120) return false;
+        uint exportRva, exportSize;
+        if (!TryU32(data, optional + 112, out exportRva) || !TryU32(data, optional + 116, out exportSize)) return false;
+        if (exportRva == 0 || exportSize == 0) return false;
+
+        const int maxSections = 96;
+        uint[] virtAddr = new uint[maxSections];
+        uint[] virtSize = new uint[maxSections];
+        uint[] rawPtr = new uint[maxSections];
+        uint[] rawSize = new uint[maxSections];
+        int sectionTable = optional + optSize;
+        int stored = 0;
+        int wanted = sections < maxSections ? sections : maxSections;
+        for (int i = 0; i < wanted; i++)
+        {
+            int entry = sectionTable + (i * 40);
+            uint vs, va, rs, rp;
+            if (!TryU32(data, entry + 8, out vs) || !TryU32(data, entry + 12, out va) ||
+                !TryU32(data, entry + 16, out rs) || !TryU32(data, entry + 20, out rp)) break;
+            virtSize[stored] = vs;
+            virtAddr[stored] = va;
+            rawSize[stored] = rs;
+            rawPtr[stored] = rp;
+            stored++;
+        }
+
+        uint exportOff;
+        if (!RvaToOffset(exportRva, virtAddr, virtSize, rawPtr, rawSize, stored, out exportOff)) return false;
+        uint nameCount, namesRva;
+        if (!TryU32(data, (int)exportOff + 24, out nameCount) || !TryU32(data, (int)exportOff + 32, out namesRva)) return false;
+        uint namesOff;
+        if (!RvaToOffset(namesRva, virtAddr, virtSize, rawPtr, rawSize, stored, out namesOff)) return false;
+        if (nameCount > 65536u) nameCount = 65536u;
+        for (uint index = 0; index < nameCount; index++)
+        {
+            long slotLong = (long)namesOff + ((long)index * 4L);
+            if (slotLong > int.MaxValue) break;
+            uint nameRva;
+            if (!TryU32(data, (int)slotLong, out nameRva)) break;
+            uint nameOff;
+            if (!RvaToOffset(nameRva, virtAddr, virtSize, rawPtr, rawSize, stored, out nameOff)) continue;
+            if (nameOff > int.MaxValue) continue;
+            int cursor = (int)nameOff;
+            int start = cursor;
+            while (cursor < data.Length && (cursor - start) < 512 && data[cursor] != 0) cursor++;
+            if (cursor >= data.Length || data[cursor] != 0) continue;
+            if (ExportNameIsVise(data, start, cursor - start)) return true;
+        }
+        return false;
+    }
+}
+'@
+
+$script:KeroseneExtraHotkeys = @(
+    'clean_key',
+    'ghost_key',
+    'noclip_key',
+    'first_person_key',
+    'waypoint_key',
+    'undo_teleport_key',
+    'auto_drive_key',
+    'vehicle_jump_key',
+    'restore_character_key',
+    'spooner_key'
+)
+
+function Initialize-ViseXInputScan {
+    if ($script:ViseXInputScanReady) { return }
+    if (-not ('ViseXInputIdentify' -as [type])) {
+        Add-Type -TypeDefinition $script:ViseXInputScanSource -Language CSharp
+    }
+    $script:ViseXInputScanReady = $true
+}
+
+function Test-IsViseXInputBytes {
+    param([byte[]]$Data)
+    if ($null -eq $Data -or $Data.Length -eq 0) { return $false }
+    Initialize-ViseXInputScan
+    return [ViseXInputIdentify]::IsVise($Data)
+}
+
+function Read-XInputImageBytes {
+    param([Parameter(Mandatory = $true)][string]$LiteralPath)
+    try {
+        $length = (Get-Item -LiteralPath $LiteralPath -ErrorAction Stop).Length
+    } catch {
+        throw "Cannot inspect '$LiteralPath': $($_.Exception.Message)"
+    }
+    if ($length -gt 256MB) {
+        throw "'$LiteralPath' exceeds maximum inspection size (256MB)."
+    }
+    try {
+        return [System.IO.File]::ReadAllBytes($LiteralPath)
+    } catch {
+        throw "Cannot read '$LiteralPath': $($_.Exception.Message)"
+    }
+}
+
+function Read-PreservedXInputOrig {
+    param([Parameter(Mandatory = $true)][string]$Dir)
+    $orig = Join-Path $Dir 'xinput1_4_orig.dll'
+    if (-not [System.IO.File]::Exists($orig) -or (Test-IsReparsePointPath $orig)) { return $null }
+    $digest = Get-FileSha256Lower -LiteralPath $orig
+    $best = $null
+    $bestTime = [DateTime]::MinValue
+    foreach ($name in @($MANIFEST_NAME, $CLI_MANIFEST_NAME)) {
+        $path = Join-Path $Dir $name
+        if (-not [System.IO.File]::Exists($path)) { continue }
+        try {
+            $data = [System.IO.File]::ReadAllText($path) | ConvertFrom-Json
+            if ($null -eq $data -or -not $data.PSObject.Properties['preserved_xinput_orig']) { continue }
+            $rec = $data.preserved_xinput_orig
+            if ($null -eq $rec) { continue }
+            $rel = [string]$rec.path
+            $sha = [string]$rec.sha256
+            $action = [string]$rec.action
+            if ($rel -ne 'xinput1_4_orig.dll' -or $sha -notmatch '^[0-9a-fA-F]{64}$') { continue }
+            if ($sha.ToLowerInvariant() -cne $digest) { continue }
+            if ($action -notin @('preserved', 'replaced_vise_orig')) { $action = 'preserved' }
+            $mtime = [System.IO.File]::GetLastWriteTimeUtc($path)
+            if ($null -eq $best -or $mtime -ge $bestTime) {
+                $bestTime = $mtime
+                $best = @{ path = 'xinput1_4_orig.dll'; sha256 = $sha.ToLowerInvariant(); action = $action }
+            }
+        } catch {
+            continue
+        }
+    }
+    return $best
+}
+
+# Copy a proven non-VISE xinput1_4.dll to xinput1_4_orig.dll before VISE replaces it.
+# Returns the journal record, or $null when nothing new was written.
+function Save-CustomXInputOrig {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$LivePath,
+        [Parameter(Mandatory = $true)][hashtable]$InstallRecord,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal
+    )
+    $bundlePath = Join-Path $BundleDir 'xinput1_4.dll'
+    $current = Get-FileSha256Lower -LiteralPath $LivePath
+    $bundleHash = Get-FileSha256Lower -LiteralPath $bundlePath
+    $recorded = [string]$InstallRecord.Hashes['xinput1_4.dll']
+    if ($current -ceq $bundleHash -or ($recorded -and $current -ceq $recorded)) {
+        return $null
+    }
+    $liveBytes = Read-XInputImageBytes -LiteralPath $LivePath
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $digest = ([System.BitConverter]::ToString($sha.ComputeHash($liveBytes))).Replace('-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+    if ($digest -cne $current) {
+        throw "File changed while preserving '$LivePath'. Retry the install."
+    }
+    if (Test-IsViseXInputBytes -Data $liveBytes) {
+        Write-Info 'Existing xinput1_4.dll is a VISE binary, so it was not copied to xinput1_4_orig.dll.'
+        return $null
+    }
+
+    $orig = Join-Path $TargetDir 'xinput1_4_orig.dll'
+    if (Test-IsReparsePointPath $orig) {
+        throw "Refusing to follow symlink inside managed directory: $orig"
+    }
+    if ([System.IO.Directory]::Exists($orig)) {
+        throw "Expected a regular file at $orig"
+    }
+    $replaceViseOrig = $false
+    if ([System.IO.File]::Exists($orig)) {
+        $origBytes = Read-XInputImageBytes -LiteralPath $orig
+        $replaceViseOrig = Test-IsViseXInputBytes -Data $origBytes
+        if (-not $replaceViseOrig) {
+            Write-Ok 'Existing non-VISE xinput1_4_orig.dll left unchanged'
+            return $null
+        }
+    }
+
+    $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('.vise-xorig-' + [System.IO.Path]::GetRandomFileName())
+    try {
+        [System.IO.File]::WriteAllBytes($temp, $liveBytes)
+        Write-InstallFile -Source $temp -Destination $orig -Journal $Journal
+    } finally {
+        if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+    }
+    if ((Get-FileSha256Lower -LiteralPath $orig) -cne $current) {
+        throw "File changed while preserving '$LivePath'. Retry the install."
+    }
+    $action = if ($replaceViseOrig) { 'replaced_vise_orig' } else { 'preserved' }
+    if ($replaceViseOrig) {
+        Write-Ok 'Replaced a VISE xinput1_4_orig.dll with the custom proxy'
+    } else {
+        Write-Ok 'Preserved custom xinput1_4.dll as xinput1_4_orig.dll'
+    }
+    return @{ path = 'xinput1_4_orig.dll'; sha256 = $current; action = $action }
+}
+
+function Restore-PreservedXInputOrig {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        $Record,
+        [Parameter(Mandatory = $true)][bool]$KeepProxy
+    )
+    if ($KeepProxy -or $null -eq $Record) { return }
+    $orig = Join-Path $TargetDir 'xinput1_4_orig.dll'
+    if (-not [System.IO.File]::Exists($orig) -or (Test-IsReparsePointPath $orig)) { return }
+    $digest = Get-FileSha256Lower -LiteralPath $orig
+    if ($digest -cne [string]$Record.sha256) { return }
+    $xinput = Join-Path $TargetDir 'xinput1_4.dll'
+    if (Test-IsReparsePointPath $xinput) { return }
+    if (-not [System.IO.File]::Exists($xinput) -and -not [System.IO.Directory]::Exists($xinput)) {
+        [System.IO.File]::Move($orig, $xinput)
+        Write-Ok 'Restored pre-existing xinput1_4.dll from xinput1_4_orig.dll'
+        return
+    }
+    if ([System.IO.File]::Exists($xinput) -and (Get-FileSha256Lower -LiteralPath $xinput) -ceq $digest) {
+        [System.IO.File]::Delete($orig)
+    }
+}
+
+function Get-ChildPathInsensitive {
+    param(
+        [Parameter(Mandatory = $true)][string]$Parent,
+        [Parameter(Mandatory = $true)][string]$Name
+    )
+    if ([string]::IsNullOrWhiteSpace($Parent) -or -not (Test-Path -LiteralPath $Parent)) { return '' }
+    if (Test-IsReparsePointPath $Parent) {
+        throw "Refusing to follow symlink inside managed directory: $Parent"
+    }
+    $direct = Join-Path $Parent $Name
+    if (Test-Path -LiteralPath $direct) { return $direct }
+    if (-not [System.IO.Directory]::Exists($Parent)) { return '' }
+    foreach ($entry in [System.IO.Directory]::EnumerateFileSystemEntries($Parent)) {
+        if ([System.IO.Path]::GetFileName($entry) -ieq $Name) { return $entry }
+    }
+    return ''
+}
+
+function Get-KeroseneSettingsDestination {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $plugins = Get-ChildPathInsensitive -Parent $TargetDir -Name 'plugins'
+    if ([string]::IsNullOrWhiteSpace($plugins)) { return '' }
+    $asi = Get-ChildPathInsensitive -Parent $plugins -Name 'Kerosene.asi'
+    $asiPresent = $false
+    if (-not [string]::IsNullOrWhiteSpace($asi)) {
+        $asiPresent = [System.IO.File]::Exists($asi) -and -not (Test-IsReparsePointPath $asi)
+    }
+    $kdir = Get-ChildPathInsensitive -Parent $plugins -Name 'Kerosene'
+    $settings = ''
+    if (-not [string]::IsNullOrWhiteSpace($kdir)) {
+        if ([System.IO.Directory]::Exists($kdir) -or (Test-IsReparsePointPath $kdir)) {
+            $settings = Get-ChildPathInsensitive -Parent $kdir -Name 'settings.ini'
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($settings)) { return $settings }
+    if (-not $asiPresent) { return '' }
+    $parent = if (-not [string]::IsNullOrWhiteSpace($kdir)) { $kdir } else { Join-Path $plugins 'Kerosene' }
+    return (Join-Path $parent 'settings.ini')
+}
+
+function Get-NeutralizedKeroseneSettingsBytes {
+    param([byte[]]$Raw)
+    if ($null -eq $Raw -or $Raw.Length -eq 0) { return $null }
+    $enc = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $enc.GetString($Raw)
+    $bom = ''
+    if ($text.Length -ge 3 -and [int][char]$text[0] -eq 0xEF -and [int][char]$text[1] -eq 0xBB -and [int][char]$text[2] -eq 0xBF) {
+        $bom = $text.Substring(0, 3)
+        $text = $text.Substring(3)
+    }
+    $known = @{}
+    foreach ($key in $script:KeroseneExtraHotkeys) { $known[$key] = $true }
+    $changed = $false
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append($bom)
+    $assignRe = [regex]'^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$'
+    $lines = New-Object System.Collections.Generic.List[string]
+    $i = 0
+    $n = $text.Length
+    while ($i -lt $n) {
+        $start = $i
+        while ($i -lt $n) {
+            $ch = $text[$i]
+            if ($ch -eq "`n" -or $ch -eq "`r") { break }
+            $i++
+        }
+        if ($i -lt $n) {
+            if ($text[$i] -eq "`r" -and ($i + 1) -lt $n -and $text[$i + 1] -eq "`n") { $i += 2 }
+            else { $i++ }
+        }
+        $lines.Add($text.Substring($start, $i - $start))
+    }
+    foreach ($line in $lines) {
+        $ending = ''
+        $body = [string]$line
+        if ($body.EndsWith("`r`n")) {
+            $ending = "`r`n"
+            $body = $body.Substring(0, $body.Length - 2)
+        } elseif ($body.EndsWith("`n")) {
+            $ending = "`n"
+            $body = $body.Substring(0, $body.Length - 1)
+        } elseif ($body.EndsWith("`r")) {
+            $ending = "`r"
+            $body = $body.Substring(0, $body.Length - 1)
+        }
+        $stripped = $body.TrimStart()
+        $skip = [string]::IsNullOrEmpty($stripped) -or $stripped.StartsWith(';') -or $stripped.StartsWith('#') -or $stripped.StartsWith('[')
+        if (-not $skip) {
+            $matched = $assignRe.Match($body)
+            if ($matched.Success) {
+                $key = $matched.Groups[2].Value.ToLowerInvariant()
+                if ($known.ContainsKey($key)) {
+                    $rest = $matched.Groups[4].Value
+                    $valueMatch = [regex]::Match($rest, '^(\S*)(.*)$')
+                    $value = if ($valueMatch.Success) { $valueMatch.Groups[1].Value } else { '' }
+                    $tail = if ($valueMatch.Success) { $valueMatch.Groups[2].Value } else { '' }
+                    if ($value.ToLowerInvariant() -eq 'auto') {
+                        $changed = $true
+                        [void]$sb.Append($matched.Groups[1].Value)
+                        [void]$sb.Append($matched.Groups[2].Value)
+                        [void]$sb.Append($matched.Groups[3].Value)
+                        [void]$sb.Append('none')
+                        [void]$sb.Append($tail)
+                        [void]$sb.Append($ending)
+                        continue
+                    }
+                }
+            }
+        }
+        [void]$sb.Append($line)
+    }
+    if (-not $changed) { return $null }
+    return ,$enc.GetBytes($sb.ToString())
+}
+
+function Get-QuietKeroseneSettingsBytes {
+    param([byte[]]$Raw)
+    $enc = [System.Text.Encoding]::GetEncoding(28591)
+    $text = $enc.GetString($Raw)
+    $bom = ''
+    if ($text.StartsWith([string][char]0xEF + [char]0xBB + [char]0xBF)) {
+        $bom = $text.Substring(0, 3)
+        $text = $text.Substring(3)
+    }
+    $pattern = [regex]'(?im)(?:\A|(?<=[\r\n]))([ \t]*update_check[ \t]*=[ \t]*)([^;#\s]*)([^\r\n]*)'
+    if ($pattern.IsMatch($text)) {
+        $updated = $pattern.Replace($text, '${1}0${3}')
+    } else {
+        $newline = if ($text.Contains("`r`n")) { "`r`n" } elseif ($text.Contains("`r")) { "`r" } else { "`n" }
+        $updated = 'update_check=0' + $newline + $text
+    }
+    if ($updated -ceq $text) { return $null }
+    return ,$enc.GetBytes($bom + $updated)
+}
+
+function Get-DefaultKeroseneSettingsText {
+    $lines = @(
+        '; Written by VISE. Extra hotkeys are none so they do not collide with runner keys.'
+        '; menu_key=auto keeps Kerosene''s own menu binding.'
+        'menu_key=auto'
+        'update_check=0'
+    )
+    foreach ($key in $script:KeroseneExtraHotkeys) {
+        $lines += "$key=none"
+    }
+    return (($lines -join "`r`n") + "`r`n")
+}
+
+function Remove-TrackedKeroseneSettings {
+    param(
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes
+    )
+    $drop = @($NewHashes.Keys | Where-Object { [string]$_ -ieq 'plugins/Kerosene/settings.ini' })
+    foreach ($key in $drop) { [void]$NewHashes.Remove($key) }
+    for ($i = $TrackedFiles.Count - 1; $i -ge 0; $i--) {
+        if ($TrackedFiles[$i] -ieq 'plugins/Kerosene/settings.ini') {
+            $TrackedFiles.RemoveAt($i)
+        }
+    }
+}
+
+function Update-KeroseneAutoHotkeys {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Stack]$Journal,
+        [Parameter(Mandatory = $true)][AllowEmptyCollection()][System.Collections.Generic.List[string]]$TrackedFiles,
+        [Parameter(Mandatory = $true)][System.Collections.IDictionary]$NewHashes,
+        [bool]$Keep = $false
+    )
+    $dest = Get-KeroseneSettingsDestination -TargetDir $TargetDir
+    if ([string]::IsNullOrWhiteSpace($dest)) { return }
+    if (Test-IsReparsePointPath $dest) {
+        throw "Refusing to follow symlink inside managed directory: $dest"
+    }
+    if ([System.IO.Directory]::Exists($dest)) {
+        throw "Expected a regular file at $dest"
+    }
+    if ($Keep) {
+        Write-Ok 'Kerosene auto hotkeys left in place (--keep-kerosene-hotkeys)'
+    }
+    if ([System.IO.File]::Exists($dest)) {
+        $raw = [System.IO.File]::ReadAllBytes($dest)
+        $updated = if ($Keep) { $null } else { Get-NeutralizedKeroseneSettingsBytes -Raw $raw }
+        $base = if ($null -eq $updated) { $raw } else { $updated }
+        $quiet = Get-QuietKeroseneSettingsBytes -Raw $base
+        if ($null -ne $quiet) { $updated = $quiet }
+        if ($null -eq $updated) {
+            Write-Ok 'Kerosene extra hotkeys already none or customized'
+            return
+        }
+        $temp = Join-Path ([System.IO.Path]::GetTempPath()) ('.vise-khot-' + [System.IO.Path]::GetRandomFileName())
+        try {
+            [System.IO.File]::WriteAllBytes($temp, [byte[]]$updated)
+            Write-InstallFile -Source $temp -Destination $dest -Journal $Journal
+        } finally {
+            if ([System.IO.File]::Exists($temp)) { [System.IO.File]::Delete($temp) }
+        }
+        Remove-TrackedKeroseneSettings -TrackedFiles $TrackedFiles -NewHashes $NewHashes
+        if ($Keep) { Write-Ok 'Set Kerosene update_check=0 (hotkeys kept)' }
+        else { Write-Ok 'Set Kerosene auto extra hotkeys to none and update_check=0 (menu_key and custom keys kept)' }
+        return
+    }
+    $parent = Split-Path -Parent $dest
+    if (Test-IsReparsePointPath $parent) {
+        throw "Refusing to follow symlink inside managed directory: $parent"
+    }
+    $defaults = if ($Keep) { "update_check=0`r`n" } else { Get-DefaultKeroseneSettingsText }
+    Write-InstallFile -Destination $dest -Text $defaults -Journal $Journal
+    Remove-TrackedKeroseneSettings -TrackedFiles $TrackedFiles -NewHashes $NewHashes
+    if ($Keep) { Write-Ok 'Wrote plugins/Kerosene/settings.ini with update_check=0 (hotkey defaults kept)' }
+    else { Write-Ok 'Wrote plugins/Kerosene/settings.ini with menu_key=auto, update_check=0 and extra hotkeys set to none' }
+}
+
+# ---------------------------------------------------------------------------
 # Trainer Menu Selection & Bundled Kerosene Archive Helpers
 # ---------------------------------------------------------------------------
 function Resolve-MenuChoiceValue {
@@ -1981,6 +2570,7 @@ function Parse-InstallOptions {
         MenuChoice              = ''
         KeroseneSource          = ''
         DisableBundledViceHook  = $false
+        KeepKeroseneHotkeys     = $false
         Error                   = ''
     }
     $i = 0
@@ -1998,6 +2588,13 @@ function Parse-InstallOptions {
                 '-replacebundledvicehook', '--replace-bundled-vicehook', '/replacebundledvicehook',
                 '-disablebundledvicehook', '--disable-bundled-vicehook', '/disablebundledvicehook')) {
             $result.DisableBundledViceHook = $true
+            $i++
+            continue
+        }
+        if ($lower -in @(
+                '--keep-kerosene-hotkeys', '-keep-kerosene-hotkeys', '/keep-kerosene-hotkeys',
+                '--keepkerosenehotkeys', '-keepkerosenehotkeys', '/keepkerosenehotkeys')) {
+            $result.KeepKeroseneHotkeys = $true
             $i++
             continue
         }
@@ -2367,7 +2964,8 @@ function Invoke-InstallCore {
         [bool]$Interactive = $true,
         [ValidateSet('vise', 'kerosene', 'kerosene-only', 'none')][string]$MenuChoice = 'vise',
         [string]$KeroseneSource = '',
-        [bool]$DisableBundledViceHook = $false
+        [bool]$DisableBundledViceHook = $false,
+        [bool]$KeepKeroseneHotkeys = $false
     )
 
     if (-not (Test-BundleReady)) {
@@ -2457,6 +3055,8 @@ function Invoke-InstallCore {
             }
         }
         $newHashes = [ordered]@{}
+        $preservedXinputOrig = $null
+        $preservedXInputFresh = $false
 
         if ($installKerosene) {
             # Never mistake a standalone loader already in the runner for the bundled bridge.
@@ -2500,6 +3100,13 @@ function Invoke-InstallCore {
             $liveDll = Resolve-DisabledRel -Dir $TargetDir -Rel $dll
             $dst = Join-Path $TargetDir $liveDll
             if ($sameFolder -or -not [System.IO.File]::Exists($dst)) { continue }
+            if ($dll -eq 'xinput1_4.dll' -and $liveDll -ieq 'xinput1_4.dll') {
+                $freshOrig = Save-CustomXInputOrig -TargetDir $TargetDir -LivePath $dst -InstallRecord $record -Journal $journal
+                if ($null -ne $freshOrig) {
+                    $preservedXinputOrig = $freshOrig
+                    $preservedXInputFresh = $true
+                }
+            }
             $current = Get-FileSha256Lower -LiteralPath $dst
             if ($current -cne $record.Hashes[$dll] -and
                 $current -cne (Get-FileSha256Lower -LiteralPath (Join-Path $BundleDir $dll))) {
@@ -2701,6 +3308,8 @@ function Invoke-InstallCore {
             }
         }
 
+        Update-KeroseneAutoHotkeys -TargetDir $TargetDir -Journal $journal -TrackedFiles $trackedFiles -NewHashes $newHashes -Keep $KeepKeroseneHotkeys
+
         $scriptsCount = Copy-DirectoryRecursiveTracked -SourceDir (Join-Path $BundleDir 'scripts') -DestRoot $TargetDir -RelRoot 'scripts' -TrackedFiles $trackedFiles -SameFolder $sameFolder -OldHashes $record.Hashes -NewHashes $newHashes -Journal $journal
         Write-Ok "Installed scripts/ ($scriptsCount file(s))"
 
@@ -2772,6 +3381,9 @@ function Invoke-InstallCore {
         Write-Ok 'Prepared mods/ and mods/stream/ (existing user mods preserved)'
 
         # 6. Save clean install manifest for reliable future uninstall.
+        if ($null -eq $preservedXinputOrig) {
+            $preservedXinputOrig = Read-PreservedXInputOrig -Dir $TargetDir
+        }
         $uniqueTracked = @($trackedFiles | Select-Object -Unique | Sort-Object)
         $manifestObj = [ordered]@{
             schema                      = 'vise.installer_manifest.v1'
@@ -2783,6 +3395,13 @@ function Invoke-InstallCore {
             backed_up_existing_vicehook = $hasViceHookBackup
             installed_files             = $uniqueTracked
             file_hashes                 = $newHashes
+        }
+        if ($null -ne $preservedXinputOrig) {
+            $manifestObj['preserved_xinput_orig'] = [ordered]@{
+                path   = 'xinput1_4_orig.dll'
+                sha256 = [string]$preservedXinputOrig.sha256
+                action = [string]$preservedXinputOrig.action
+            }
         }
         $manifestPath = Join-Path $TargetDir $MANIFEST_NAME
         $manifestJson = ($manifestObj | ConvertTo-Json -Depth 4) + "`n"
@@ -2838,6 +3457,9 @@ function Invoke-InstallCore {
         Write-Host "    Drop .asi mods into $(Join-Path $TargetDir 'plugins')\" -ForegroundColor Gray
         Write-Host "    Drop .luau scripts into $(Join-Path $TargetDir 'scripts')\" -ForegroundColor Gray
         Write-Warn "Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it."
+        if ($preservedXInputFresh) {
+            Write-Host '    Preserved the custom xinput1_4.dll as xinput1_4_orig.dll. VISE will chain it.' -ForegroundColor Gray
+        }
         Write-Host '    Asset overrides and add-ons go into mods/ or mods/stream/.' -ForegroundColor Gray
         Write-Host '    Need help or want mods? Join Fluxer: https://fluxer.gg/qVj9nZUv' -ForegroundColor Gray
         Write-Host ''
@@ -2907,10 +3529,12 @@ function Invoke-UninstallCore {
         'plugins/vise-menu.asi',
         'plugins/vise-vfs.asi',
         'plugins/vise-mnk.asi',
+        'plugins/vise-textures.asi',
         'scripts/reminder.luau',
         'scripts/vise_trainer.luau',
         'mods/README.txt',
         'mods/stream/README.txt',
+        'mods/textures/README.txt',
         'tools/vise-manage.py',
         'tools/vise-manage.ps1',
         'tools/vise-manage.sh'
@@ -3051,6 +3675,8 @@ function Invoke-UninstallCore {
         }
     }
 
+    $preservedXinput = Read-PreservedXInputOrig -Dir $TargetDir
+
     $removedCount = 0
     try {
         foreach ($rel in $existingTargets) {
@@ -3077,6 +3703,7 @@ function Invoke-UninstallCore {
             [System.IO.File]::Move($xinputBak, $targetXinput)
             Write-Ok 'Restored pre-existing xinput1_4.dll from xinput1_4.dll.pre-vise.bak'
         }
+        Restore-PreservedXInputOrig -TargetDir $TargetDir -Record $preservedXinput -KeepProxy $keepProxy
 
         # Restore the pre-existing non-VISE ViceHook.dll, unless another one has since taken its place.
         if (-not $keepViceHook -and $hasViceHookBackup -and -not (Test-Path -LiteralPath $targetViceHook)) {
@@ -3199,7 +3826,7 @@ function Invoke-UninstallViseInteractive {
 function Show-CliUsage {
     Write-Host 'VISE 1-Click Installer CLI Usage:' -ForegroundColor Cyan
     Write-Host '  Install-VISE.cmd                           Launch interactive installer menu'
-    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|kerosene-only|none | --no-trainer] [-DisableExternalViceHook]'
+    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|kerosene-only|none | --no-trainer] [-DisableExternalViceHook] [--keep-kerosene-hotkeys]'
     Write-Host '  Install-VISE.cmd /uninstall "<runner_dir>" Non-interactive clean uninstall'
     Write-Host '  Install-VISE.cmd /help                     Show this help text'
     Write-Host ''
@@ -3254,7 +3881,7 @@ if (-not [string]::IsNullOrWhiteSpace($arg1)) {
             if ($null -eq $sel) {
                 exit 1
             }
-            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -MenuChoice $menuChoice -KeroseneSource $opts.KeroseneSource -DisableBundledViceHook $opts.DisableBundledViceHook
+            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -MenuChoice $menuChoice -KeroseneSource $opts.KeroseneSource -DisableBundledViceHook $opts.DisableBundledViceHook -KeepKeroseneHotkeys $opts.KeepKeroseneHotkeys
             exit $code
         }
         '^(/|\-\-?)uninstall$' {

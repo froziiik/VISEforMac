@@ -71,6 +71,7 @@ jobs:
               'plugins/vise-menu.asi'
               'plugins/vise-vfs.asi'
               'plugins/vise-mnk.asi'
+              'plugins/vise-textures.asi'
               'plugins/vise-luau.asi'
               'plugins/.disabled/hello.asi'
               'profiles/1.0.2.1.json'
@@ -103,7 +104,7 @@ jobs:
           Set-Content -LiteralPath (Join-Path $fakeRunner 'xinput1_4.dll') -Value 'orig-xinput' -NoNewline
           & $installerCmd /install (Join-Path $e2eRoot 'CNF-Larp (CI)')
           if ($LASTEXITCODE -ne 0) { throw "Install-VISE.cmd /install failed with exit code $LASTEXITCODE" }
-          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-luau.asi')) {
+          foreach ($chk in @('xinput1_4.dll', 'xinput1_4.dll.pre-vise.bak', 'vise_core.dll', 'vise.ini', 'plugins\vise-menu.asi', 'plugins\vise-vfs.asi', 'plugins\vise-mnk.asi', 'plugins\vise-textures.asi', 'plugins\vise-luau.asi')) {
             if (-not (Test-Path -LiteralPath (Join-Path $fakeRunner $chk) -PathType Leaf)) {
               throw "Install-VISE.cmd CI E2E missing expected file '$chk'"
             }
@@ -141,6 +142,11 @@ jobs:
 
           $assetsDir = 'build/release-assets'
           New-Item -ItemType Directory -Path $assetsDir -Force | Out-Null
+          ./scripts/package-kelvaroq-bundle.ps1 -BuildDir build -Config Release -OutDir build/dist -Version $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $kelvaroqPackages = @(Get-ChildItem -LiteralPath 'build/dist' -Filter 'VISE-Kelvaroq-*-windows-x64.zip' -File)
+          if ($kelvaroqPackages.Count -ne 1) { throw 'Expected one Windows x64 Kelvaroq bundle ZIP' }
+          Copy-Item -LiteralPath $kelvaroqPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Kelvaroq-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $runnerPackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Runner-Bundle-$version-windows-x64.zip") -Force
           Copy-Item -LiteralPath $offlinePackages[0].FullName -Destination (Join-Path $assetsDir "VISE-Developer-SDK-$version-windows-x64.zip") -Force
       - name: Upload Windows release assets
@@ -299,13 +305,16 @@ jobs:
           set -euo pipefail
           version="${TAG#v}"
           win_bundle="dist/VISE-Runner-Bundle-${version}-windows-x64.zip"
+          kelvaroq_bundle="dist/VISE-Kelvaroq-${version}-windows-x64.zip"
           linux_bundle="dist/VISE-Linux-Runner-Bundle-${version}-linux-x64.tar.gz"
           dev_sdk="dist/VISE-Developer-SDK-${version}-windows-x64.zip"
           test -f "$win_bundle"
+          test -f "$kelvaroq_bundle"
           test -f "$linux_bundle"
           test -f "$dev_sdk"
           assets=(
             "${win_bundle}#VISE ${TAG} for Windows"
+            "${kelvaroq_bundle}#VISE ${TAG} for Kelvaroq"
             "${linux_bundle}#VISE ${TAG} for Linux / SteamOS"
             "${dev_sdk}#VISE ${TAG} Developer SDK"
             "dist/SHA256SUMS.txt"

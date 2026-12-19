@@ -9,8 +9,15 @@
 
 namespace vise_menu::saved_entities {
 
-inline constexpr std::size_t kMaxEntries = 64;
-inline constexpr std::size_t kMaxFileBytes = 2 * 1024 * 1024;
+// Saved garage holds 256 vehicles. File and node budgets are 4x the old 64-slot
+// limits (2 MiB, 65536 nodes) so a full garage of richly customized vehicles
+// still round-trips. Individual stores may use a lower entry cap.
+inline constexpr std::size_t kMaxEntries = 256;
+inline constexpr std::size_t kMaxFileBytes = 8 * 1024 * 1024;
+inline constexpr std::size_t kMaxJsonNodes = 262144;
+static_assert(kMaxEntries / 64 == 4);
+static_assert(kMaxFileBytes / (2 * 1024 * 1024) == kMaxEntries / 64);
+static_assert(kMaxJsonNodes / 65536 == kMaxEntries / 64);
 
 // Persistence accepts only complete documents. Keep number tokens intact so model
 // hashes can round-trip without conversion through a floating-point JSON number.
@@ -63,7 +70,7 @@ private:
     }
 
     bool value(Value& out, unsigned depth) {
-        if (depth > 8 || ++nodes_ > 65536) return false;
+        if (depth > 8 || ++nodes_ > kMaxJsonNodes) return false;
         const auto ch = peek();
         const auto start = pos_;
         if (ch == '{' || ch == '[') {
@@ -173,12 +180,13 @@ auto find(std::vector<Entry>& entries, std::string_view name) {
 
 template <typename Entry>
 bool decode(std::string_view raw, std::string_view key, std::vector<Entry>& entries,
-            bool (*read_entry)(const Value&, Entry&)) {
+            bool (*read_entry)(const Value&, Entry&), std::size_t max_entries) {
     Value root;
     unsigned version = 0;
+    if (max_entries == 0 || max_entries > kMaxEntries) return false;
     if (!Reader(raw).parse(root) || !read(root["version"], version) || version != 1) return false;
     const auto& array = root[key];
-    if (!array.is('[') || array.children.size() > kMaxEntries) return false;
+    if (!array.is('[') || array.children.size() > max_entries) return false;
     std::vector<Entry> parsed;
     for (const auto& value : array.children) {
         Entry entry;
@@ -209,8 +217,11 @@ template <typename Entry>
 class Store {
 public:
     Store(std::wstring_view filename, std::string_view key, bool (*reader)(const Value&, Entry&),
-          void (*writer)(std::ostream&, const Entry&))
-        : filename_(filename), key_(key), reader_(reader), writer_(writer) {}
+          void (*writer)(std::ostream&, const Entry&), std::size_t max_entries = kMaxEntries)
+        : filename_(filename), key_(key), reader_(reader), writer_(writer),
+          max_entries_(max_entries == 0 || max_entries > kMaxEntries ? kMaxEntries : max_entries) {}
+
+    [[nodiscard]] std::size_t limit() const { return max_entries_; }
 
     [[nodiscard]] bool load(const std::filesystem::path& directory) {
         path_ = directory / filename_;
@@ -227,7 +238,7 @@ public:
         std::string raw(static_cast<std::size_t>(size), '\0');
         if (!in.read(raw.data(), static_cast<std::streamsize>(raw.size())) ||
             in.peek() != std::char_traits<char>::eof() || in.bad()) return false;
-        writable_ = decode(raw, key_, entries_, reader_);
+        writable_ = decode(raw, key_, entries_, reader_, max_entries_);
         return writable_;
     }
 
@@ -243,7 +254,7 @@ public:
             entry.name = it->name;
             *it = std::move(entry);
         } else {
-            if (it != updated.end() || updated.size() >= kMaxEntries) return false;
+            if (it != updated.end() || updated.size() >= max_entries_) return false;
             updated.push_back(std::move(entry));
         }
         return commit(std::move(updated));
@@ -269,7 +280,7 @@ private:
     bool commit(std::vector<Entry> updated) {
         if (!writable_) return false;
         const auto text = encode(updated, key_, writer_);
-        if (!decode(text, key_, updated, reader_) ||
+        if (!decode(text, key_, updated, reader_, max_entries_) ||
             !menu_settings_detail::atomic_write_text_file(path_, text)) return false;
         entries_ = std::move(updated);
         return true;
@@ -279,6 +290,7 @@ private:
     std::string_view key_;
     bool (*reader_)(const Value&, Entry&);
     void (*writer_)(std::ostream&, const Entry&);
+    std::size_t max_entries_ = kMaxEntries;
     std::filesystem::path path_;
     std::vector<Entry> entries_;
     bool writable_ = false;

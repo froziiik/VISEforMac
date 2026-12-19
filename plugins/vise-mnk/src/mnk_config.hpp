@@ -197,6 +197,7 @@ inline MnkConfig parse_config_text(std::string_view text, bool* out_enabled_expl
 
     MnkConfig cfg{};
     bool in_target_section = true;
+    bool force_enable = false;
     std::size_t pos = 0u;
     while (pos < text.size()) {
         std::size_t eol = text.find('\n', pos);
@@ -248,6 +249,14 @@ inline MnkConfig parse_config_text(std::string_view text, bool* out_enabled_expl
                     *out_enabled_explicit = true;
                 }
             }
+        } else if (key == "force_enable") {
+            // Last valid `force_enable` wins. `1` is applied after the loop so
+            // it opts in even when `enabled = 0` appears in the same file.
+            // `0` does not itself opt in or opt out.
+            bool parsed_force = false;
+            if (detail::try_parse_bool(val, parsed_force)) {
+                force_enable = parsed_force;
+            }
         } else if (key == "mouse_look_on_start") {
             cfg.mouse_look_on_start = detail::parse_bool(val, cfg.mouse_look_on_start);
         } else if (key == "sensitivity") {
@@ -265,6 +274,12 @@ inline MnkConfig parse_config_text(std::string_view text, bool* out_enabled_expl
             cfg.walk_scale = detail::parse_float(val, cfg.walk_scale, kWalkScaleMin, kWalkScaleMax);
         } else if (key == "mouse_wheel_enabled" || key == "wheel_dpad") {
             cfg.mouse_wheel_enabled = detail::parse_bool(val, cfg.mouse_wheel_enabled);
+        }
+    }
+    if (force_enable) {
+        cfg.enabled = true;
+        if (out_enabled_explicit != nullptr) {
+            *out_enabled_explicit = true;
         }
     }
     return cfg;
@@ -375,6 +390,11 @@ inline std::string utf8_filename(const std::filesystem::path& path) {
     return std::string(name.begin(), name.end());
 }
 
+inline std::string utf8_path(const std::filesystem::path& path) {
+    const auto text = path.u8string();
+    return std::string(text.begin(), text.end());
+}
+
 inline std::filesystem::path resolve_base_dir(const std::filesystem::path& plugin_dir) {
     std::filesystem::path normalized = plugin_dir;
     while (normalized.filename().empty() &&
@@ -390,31 +410,89 @@ inline std::filesystem::path resolve_base_dir(const std::filesystem::path& plugi
 }
 
 // Signals that the host runner already provides native 1:1 PC mouse & keyboard
-// (e.g. LarpCity, CNF-Larp, LARPSLOP). On such runners, vise-mnk starts in
-// standby (disabled, zero Raw Input hook) unless the user explicitly enabled it
-// in vise-mnk.ini or toggled it on in vise-menu > Extensions.
+// (LarpCity, CNF-Larp, LARPSLOP, VODKA, VictoryBogdy, Tequila, NERR, PengVIn, …).
+// On such runners, vise-mnk starts in standby (disabled, zero Raw Input hook,
+// no ShowCursor / ClipCursor) unless the user explicitly opts in with
+// `enabled = 1` or `force_enable = 1` in vise-mnk.ini.
+//
+// exe_name may be a basename or a full path. module_names and directory_hints
+// are extra names or paths separated by newline, semicolon, pipe, or slashes.
+// A renamed executable still standbys when a parent folder matches a runner or
+// when bindings.ini / another native-MnK marker is present.
 struct NativeMnkRunnerProbe {
     std::string_view exe_name{};
     bool has_larp_env = false;
     bool has_controls_ini = false;
+    std::string_view module_names{};
+    std::string_view directory_hints{};
+    bool has_bindings_ini = false;
+    bool has_native_mnk_marker = false;
 };
 
-[[nodiscard]] inline const char* detect_native_mnk_runner_reason(const NativeMnkRunnerProbe& probe) {
-    std::string_view exe = detail::trim_ascii(probe.exe_name);
-    const std::size_t last_sep = exe.find_last_of("/\\");
-    if (last_sep != std::string_view::npos) {
-        exe.remove_prefix(last_sep + 1u);
+struct NativeMnkMarkerHits {
+    bool has_bindings_ini = false;
+    bool has_controls_ini = false;
+    bool has_native_mnk_marker = false;
+};
+
+namespace detail {
+
+[[nodiscard]] inline bool is_mnk_name_sep(char ch) noexcept {
+    return ch == '/' || ch == '\\' || ch == '\n' || ch == '\r' || ch == ';' || ch == '|';
+}
+
+[[nodiscard]] inline bool is_ascii_alnum(char ch) noexcept {
+    const auto u = static_cast<unsigned char>(ch);
+    return (u >= '0' && u <= '9') || (u >= 'a' && u <= 'z') || (u >= 'A' && u <= 'Z');
+}
+
+// Token at a boundary: "my-nerr" and "nerr2" match, "nerrick" does not.
+[[nodiscard]] inline bool contains_bounded_token(std::string_view hay, std::string_view token) noexcept {
+    if (token.empty() || hay.size() < token.size()) {
+        return false;
     }
-    const std::string lower = detail::to_lower_ascii(exe);
-    std::string_view stem = lower;
-    if (stem.ends_with(".exe")) {
-        stem.remove_suffix(4u);
+    std::size_t pos = 0u;
+    while (pos + token.size() <= hay.size()) {
+        const std::size_t found = hay.find(token, pos);
+        if (found == std::string_view::npos) {
+            return false;
+        }
+        const bool left_ok = (found == 0u) || !is_ascii_alnum(hay[found - 1u]);
+        const std::size_t end = found + token.size();
+        const bool right_ok = (end == hay.size()) || !is_ascii_alnum(hay[end]) ||
+                              (hay[end] >= '0' && hay[end] <= '9');
+        if (left_ok && right_ok) {
+            return true;
+        }
+        pos = found + 1u;
+    }
+    return false;
+}
+
+[[nodiscard]] inline const char* match_native_mnk_component(std::string_view comp) noexcept {
+    if (comp.empty() || comp == "." || comp == "..") {
+        return nullptr;
+    }
+    std::string_view stem = comp;
+    for (const char* ext : {".exe", ".dll", ".asi", ".so"}) {
+        const std::string_view extension(ext);
+        if (stem.size() > extension.size() && stem.ends_with(extension)) {
+            stem.remove_suffix(extension.size());
+            break;
+        }
     }
     if (stem.starts_with("cnf-") || stem.starts_with("cnf_")) {
         stem.remove_prefix(4u);
     }
-    for (const char* runner : {"vodka", "dilih", "jaxe", "gimzzy", "minixs", "darner",
-                               "victory", "oceandrive", "vice", "scarlett"}) {
+    if (stem.empty()) {
+        return nullptr;
+    }
+
+    // Longer names first so "victorybogdy" is not reported as "victory" or "bogdy".
+    for (const char* runner : {"victorybogdy", "oceandrive", "kittygasm", "kelvaroq", "scarlett",
+                               "victory", "pengvin", "tequila", "gimzzy", "minixs",
+                               "darner", "thanos", "vodka", "dilih", "bogdy", "jaxe",
+                               "nerr", "vice"}) {
         const std::string_view token(runner);
         if (stem == token) {
             return runner;
@@ -436,13 +514,116 @@ struct NativeMnkRunnerProbe {
         stem.find("_larp") != std::string_view::npos) {
         return "larp";
     }
+    // Embedded in a compound module or folder (BogdyMenu.asi, PengVIn, notpengvin).
+    // "victory" is intentionally not a substring: "revictory" must stay active.
+    for (const char* embedded : {"victorybogdy", "bogdy", "tequila", "pengvin"}) {
+        if (stem.find(embedded) != std::string_view::npos) {
+            return embedded;
+        }
+    }
+    if (contains_bounded_token(stem, "nerr")) {
+        return "nerr";
+    }
+    return nullptr;
+}
+
+[[nodiscard]] inline const char* match_native_mnk_text(std::string_view text) {
+    const std::string_view trimmed = trim_ascii(text);
+    if (trimmed.empty()) {
+        return nullptr;
+    }
+    const std::string lower = to_lower_ascii(trimmed);
+    std::size_t i = 0u;
+    while (i < lower.size()) {
+        while (i < lower.size() && is_mnk_name_sep(lower[i])) {
+            ++i;
+        }
+        std::size_t j = i;
+        while (j < lower.size() && !is_mnk_name_sep(lower[j])) {
+            ++j;
+        }
+        if (j > i) {
+            if (const char* hit = match_native_mnk_component(std::string_view(lower).substr(i, j - i))) {
+                return hit;
+            }
+        }
+        i = j;
+    }
+    return nullptr;
+}
+
+} // namespace detail
+
+[[nodiscard]] inline const char* detect_native_mnk_runner_reason(const NativeMnkRunnerProbe& probe) {
+    if (const char* hit = detail::match_native_mnk_text(probe.exe_name)) {
+        return hit;
+    }
+    if (const char* hit = detail::match_native_mnk_text(probe.module_names)) {
+        return hit;
+    }
+    if (const char* hit = detail::match_native_mnk_text(probe.directory_hints)) {
+        return hit;
+    }
     if (probe.has_larp_env) {
         return "LARP_* runner environment";
     }
     if (probe.has_controls_ini) {
         return "runner controls.ini";
     }
+    if (probe.has_bindings_ini) {
+        return "bindings.ini";
+    }
+    if (probe.has_native_mnk_marker) {
+        return "runner-native MnK marker";
+    }
     return nullptr;
+}
+
+// Leaf names from the executable's directory upward (the exe filename itself is
+// not included). Callers pass this as NativeMnkRunnerProbe::directory_hints so
+// a renamed binary inside a Bogdy / Tequila / NERR / PengVIn tree still matches.
+[[nodiscard]] inline std::string native_mnk_directory_hints(const std::filesystem::path& exe_or_dir) {
+    std::filesystem::path dir = exe_or_dir;
+    if (!dir.empty() && dir.has_parent_path()) {
+        const std::string leaf_lower = detail::to_lower_ascii(utf8_filename(dir));
+        if (leaf_lower.ends_with(".exe") || leaf_lower.ends_with(".dll") ||
+            leaf_lower.ends_with(".asi") || leaf_lower.ends_with(".so")) {
+            dir = dir.parent_path();
+        }
+    }
+    std::string out;
+    for (int depth = 0; depth < 6 && !dir.empty(); ++depth) {
+        const std::string leaf = utf8_filename(dir);
+        if (!leaf.empty() && leaf != "." && leaf != ".." ) {
+            if (!out.empty()) {
+                out.push_back('\n');
+            }
+            out += leaf;
+        }
+        if (!dir.has_parent_path() || dir.parent_path() == dir) {
+            break;
+        }
+        dir = dir.parent_path();
+    }
+    return out;
+}
+
+// Marker files that mean the runner (or a native MnK pack beside it) already
+// owns mouse-look. bindings.ini is Victory / VictoryBogdy / CNF. controls.ini
+// is the Larp family. truekeys.ini is the truekeys native MnK install.
+[[nodiscard]] inline NativeMnkMarkerHits scan_native_mnk_markers(const std::filesystem::path& dir) {
+    NativeMnkMarkerHits hits{};
+    if (dir.empty()) {
+        return hits;
+    }
+    const auto present = [&](const char* name) {
+        std::error_code ec;
+        return std::filesystem::is_regular_file(dir / name, ec) && !ec;
+    };
+    hits.has_bindings_ini = present("bindings.ini");
+    hits.has_controls_ini = present("controls.ini") || present("controls.example.ini");
+    hits.has_native_mnk_marker = present("truekeys.ini");
+    return hits;
 }
 
 [[nodiscard]] inline bool should_auto_standby_for_native_runner(

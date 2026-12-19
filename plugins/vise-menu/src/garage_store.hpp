@@ -36,6 +36,7 @@ struct GarageVehicle {
     float tank_health = 1.0f;
 };
 
+// Saved garage uses the shared 256-slot ceiling (saved_entities::kMaxEntries).
 class GarageStore : public saved_entities::Store<GarageVehicle> {
 public:
     GarageStore();

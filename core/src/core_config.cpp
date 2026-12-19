@@ -435,13 +435,35 @@ CoreConfigResult parse_core_config(std::string_view ini_text)
                 note(line_number, "enable_plugin_watch must be true, false, 1, or 0");
                 continue;
             }
-        } else if (key == "enable_overlay") {
+        } else if (key == "enable_overlay" || key == "overlay_enabled") {
             bool enabled = false;
             if (!parse_bool(value, enabled)) {
-                note(line_number, "enable_overlay must be true, false, 1, or 0");
+                note(line_number, key + " must be true, false, 1, or 0");
                 continue;
             }
             parsed.enable_overlay = enabled;
+        } else if (key == "overlay_defer_until_ready") {
+            bool defer = true;
+            if (!parse_bool(value, defer)) {
+                note(line_number, "overlay_defer_until_ready must be true, false, 1, or 0");
+                continue;
+            }
+            parsed.overlay_defer_until_ready = defer;
+        } else if (key == "overlay_init_delay_ms") {
+            uint32_t delay_ms = 0u;
+            if (!parse_u32_in_range(value, overlay_init_delay_min_ms, overlay_init_delay_max_ms,
+                                    delay_ms)) {
+                note(line_number, "overlay_init_delay_ms must be an integer in [0, 120000]");
+                continue;
+            }
+            parsed.overlay_init_delay_ms = delay_ms;
+        } else if (key == "frame_gen_compat") {
+            FrameGenCompatMode mode = FrameGenCompatMode::automatic;
+            if (!frame_gen_compat_from_text(value, mode)) {
+                note(line_number, "frame_gen_compat must be auto, safe, or off");
+                continue;
+            }
+            parsed.frame_gen_compat = mode;
         } else if (key == "enable_save_blob") {
             bool enabled = true;
             if (!parse_bool(value, enabled)) {

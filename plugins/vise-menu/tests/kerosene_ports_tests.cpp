@@ -1,6 +1,7 @@
 #include "sandbox_toys.hpp"
 #include "training_levels.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -566,6 +567,85 @@ void test_sandbox_physics_and_clamps() {
     CHECK(count_active_toggles(clean) == 3);
 }
 
+void test_vehicle_cannon_wake_ring_and_cooldown() {
+    using namespace vise_menu::sandbox;
+
+    CHECK(kVehicleCannonMaxActive >= 6 && kVehicleCannonMaxActive <= 8);
+    CHECK(kVehicleCannonShotCooldownSec == 0.350);
+    CHECK(!kVehicleCannonScansVehiclePool);
+    CHECK(!vehicle_cannon_pool_scan_per_tick());
+
+    CHECK(cannon_slots_to_free(0u) == 0);
+    CHECK(cannon_slots_to_free(static_cast<std::size_t>(kVehicleCannonMaxActive) - 1u) == 0);
+    CHECK(cannon_slots_to_free(static_cast<std::size_t>(kVehicleCannonMaxActive)) == 1);
+    CHECK(cannon_slots_to_free(static_cast<std::size_t>(kVehicleCannonMaxActive) + 1u) == 2);
+
+    CHECK(cannon_shot_allowed(0.0));
+    CHECK(cannon_shot_allowed(-0.01));
+    CHECK(!cannon_shot_allowed(kVehicleCannonShotCooldownSec));
+    CHECK(cannon_cooldown_remaining(kVehicleCannonShotCooldownSec, 0.0) == kVehicleCannonShotCooldownSec);
+    CHECK(cannon_cooldown_remaining(kVehicleCannonShotCooldownSec, -1.0) == kVehicleCannonShotCooldownSec);
+    CHECK(cannon_cooldown_remaining(0.10, 0.10) == 0.0);
+    CHECK(cannon_cooldown_remaining(kVehicleCannonShotCooldownSec, 0.100) ==
+          kVehicleCannonShotCooldownSec - 0.100);
+
+    const vise::Vec3 flat = compute_vehicle_cannon_velocity({0.0f, 1.0f, 0.0f});
+    CHECK(approx(flat.x, 0.0f) && approx(flat.y, kVehicleCannonLaunchSpeedMps));
+    CHECK(approx(flat.z, kVehicleCannonUpArcMps));
+    const vise::Vec3 down = compute_vehicle_cannon_velocity({0.0f, 1.0f, -4.0f});
+    CHECK(approx(down.y, kVehicleCannonLaunchSpeedMps));
+    CHECK(approx(down.z, kVehicleCannonUpArcMps));
+    const float missing = std::numeric_limits<float>::quiet_NaN();
+    const vise::Vec3 bad = compute_vehicle_cannon_velocity({missing, 0.0f, 0.0f});
+    CHECK(approx(bad.y, kVehicleCannonLaunchSpeedMps));
+    CHECK(approx(bad.z, kVehicleCannonUpArcMps));
+
+    struct Ops {
+        std::vector<std::string> calls;
+        void set_mission_entity(bool, bool) { calls.emplace_back("mission"); }
+        void load_collision(bool) { calls.emplace_back("load_collision"); }
+        void clear_freeze_waiting_on_collision(bool on) {
+            calls.emplace_back(on ? "freeze_wait_on" : "freeze_wait_off");
+        }
+        void enable_collision(bool on, bool, bool) { calls.emplace_back(on ? "collision_on" : "collision_off"); }
+        void unfreeze(bool frozen) { calls.emplace_back(frozen ? "frozen" : "unfrozen"); }
+        void set_dynamic(bool on) { calls.emplace_back(on ? "dynamic" : "kinematic"); }
+        void set_entity_gravity(bool) { calls.emplace_back("entity_gravity"); }
+        void set_vehicle_gravity(bool) { calls.emplace_back("vehicle_gravity"); }
+        void activate_physics() { calls.emplace_back("activate_physics"); }
+        void set_engine_on(bool, bool, bool) { calls.emplace_back("engine"); }
+        void set_forward_speed(float, bool) { calls.emplace_back("forward_speed"); }
+        void set_velocity(vise::Vec3 vel) {
+            calls.emplace_back("velocity");
+            CHECK(approx(vel.y, kVehicleCannonLaunchSpeedMps));
+            CHECK(approx(vel.z, kVehicleCannonUpArcMps));
+        }
+        void apply_launch_impulse(vise::Vec3) { calls.emplace_back("impulse"); }
+    };
+
+    const char* kOrder[] = {
+        "mission", "load_collision", "freeze_wait_off", "collision_on", "unfrozen",
+        "dynamic", "entity_gravity", "vehicle_gravity", "activate_physics", "engine",
+        "forward_speed", "velocity", "impulse",
+    };
+    Ops wake;
+    run_vehicle_cannon_wake(wake, flat, true);
+    CHECK(wake.calls.size() == sizeof(kOrder) / sizeof(kOrder[0]));
+    for (std::size_t i = 0; i < wake.calls.size() && i < sizeof(kOrder) / sizeof(kOrder[0]); ++i) {
+        CHECK(wake.calls[i] == kOrder[i]);
+    }
+    CHECK(std::find(wake.calls.begin(), wake.calls.end(), "heading") == wake.calls.end());
+    const auto speed_at = std::find(wake.calls.begin(), wake.calls.end(), "forward_speed");
+    const auto vel_at = std::find(wake.calls.begin(), wake.calls.end(), "velocity");
+    CHECK(speed_at != wake.calls.end() && vel_at != wake.calls.end() && speed_at < vel_at);
+
+    Ops again;
+    run_vehicle_cannon_wake(again, flat, false);
+    CHECK(std::find(again.calls.begin(), again.calls.end(), "impulse") == again.calls.end());
+    CHECK(std::find(again.calls.begin(), again.calls.end(), "velocity") != again.calls.end());
+    CHECK(std::find(again.calls.begin(), again.calls.end(), "heading") == again.calls.end());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -577,6 +657,7 @@ int main(int argc, char** argv) {
     }
     if (suite == "all" || suite == "sandbox") {
         test_sandbox_physics_and_clamps();
+        test_vehicle_cannon_wake_ring_and_cooldown();
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_kerosene_ports_tests FAILED (%d failure(s))\n", g_failures);

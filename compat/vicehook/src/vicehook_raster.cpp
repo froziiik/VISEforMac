@@ -6,14 +6,20 @@
 #include <windows.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <dwrite_3.h>
 #include <wincodec.h>
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
+#include <fstream>
 #include <iterator>
+#include <limits>
 #include <map>
+#include <mutex>
 #include <utility>
 
 namespace vise::compat {
@@ -73,6 +79,25 @@ struct Pixels {
     int y1 = -1;
 };
 
+void fill_bbox(Pixels& p)
+{
+    p.x0 = p.w;
+    p.y0 = p.h;
+    p.x1 = -1;
+    p.y1 = -1;
+    for (int y = 0; y < p.h; ++y) {
+        for (int x = 0; x < p.w; ++x) {
+            if (p.px[static_cast<std::size_t>(y) * static_cast<std::size_t>(p.w) + static_cast<std::size_t>(x)] &
+                0x00FCFCFCu) {
+                p.x0 = std::min(p.x0, x);
+                p.x1 = std::max(p.x1, x);
+                p.y0 = std::min(p.y0, y);
+                p.y1 = std::max(p.y1, y);
+            }
+        }
+    }
+}
+
 std::shared_ptr<Pixels> decode(IWICImagingFactory* wic, const std::string& utf8_path)
 {
     if (!wic || utf8_path.empty())
@@ -101,19 +126,7 @@ std::shared_ptr<Pixels> decode(IWICImagingFactory* wic, const std::string& utf8_
     }
     if (FAILED(converter->CopyPixels(nullptr, w * 4u, w * h * 4u, reinterpret_cast<BYTE*>(p->px.data()))))
         return nullptr;
-    p->x0 = p->w;
-    p->y0 = p->h;
-    for (int y = 0; y < p->h; ++y) {
-        for (int x = 0; x < p->w; ++x) {
-            if (p->px[static_cast<std::size_t>(y) * static_cast<std::size_t>(p->w) + static_cast<std::size_t>(x)] &
-                0x00FCFCFCu) {
-                p->x0 = std::min(p->x0, x);
-                p->x1 = std::max(p->x1, x);
-                p->y0 = std::min(p->y0, y);
-                p->y1 = std::max(p->y1, y);
-            }
-        }
-    }
+    fill_bbox(*p);
     return p;
 }
 
@@ -228,14 +241,791 @@ void add_image(uint8_t* dst_bytes, uint32_t stride, int W, int H, const Pixels& 
         th.join();
 }
 
+constexpr uint64_t kGifFrameBudget = 64ull * 1024ull * 1024ull;
+constexpr uint64_t kGifFileReadCap = 64ull * 1024ull * 1024ull;
+constexpr int kMaxCustomFonts = 64;
+
+struct ComInit {
+    HRESULT hr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    ComInit() = default;
+    ~ComInit()
+    {
+        if (hr == S_OK || hr == S_FALSE)
+            CoUninitialize();
+    }
+    ComInit(const ComInit&) = delete;
+    ComInit& operator=(const ComInit&) = delete;
+};
+
+ComPtr<IDWriteFactory> shared_dwrite()
+{
+    static ComPtr<IDWriteFactory> factory;
+    static std::once_flag once;
+    std::call_once(once, [] {
+        ComPtr<IDWriteFactory> created;
+        if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                          reinterpret_cast<IUnknown**>(created.GetAddressOf())))) {
+            factory = created;
+        }
+    });
+    return factory;
+}
+
+struct CustomFont {
+    int id = 0;
+    std::wstring key;
+    std::wstring family;
+    ComPtr<IDWriteFontCollection> collection;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+};
+
+struct FontRegistry {
+    std::mutex mu;
+    std::vector<CustomFont> fonts;
+    int next_id = 64;
+};
+
+FontRegistry& font_registry()
+{
+    static FontRegistry registry;
+    return registry;
+}
+
+struct ResolvedFont {
+    std::wstring family;
+    ComPtr<IDWriteFontCollection> collection;
+    DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL;
+    DWRITE_FONT_STYLE style = DWRITE_FONT_STYLE_NORMAL;
+    DWRITE_FONT_STRETCH stretch = DWRITE_FONT_STRETCH_NORMAL;
+    int cache_id = 0;
+};
+
+std::wstring family_name(IDWriteFontFace3* face)
+{
+    ComPtr<IDWriteLocalizedStrings> names;
+    if (!face || FAILED(face->GetFamilyNames(&names)) || !names)
+        return {};
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    if (FAILED(names->FindLocaleName(L"en-us", &index, &exists)) || exists == FALSE)
+        index = 0;
+    UINT32 length = 0;
+    if (FAILED(names->GetStringLength(index, &length)) || length == 0 || length > 512u)
+        return {};
+    std::wstring out(length, L'\0');
+    if (FAILED(names->GetString(index, out.data(), length + 1u)))
+        return {};
+    return out;
+}
+
+bool style_matches(DWRITE_FONT_STYLE style, bool italic)
+{
+    if (italic)
+        return style == DWRITE_FONT_STYLE_ITALIC || style == DWRITE_FONT_STYLE_OBLIQUE;
+    return style == DWRITE_FONT_STYLE_NORMAL;
+}
+
+bool load_file_font(IDWriteFactory* dw, const wchar_t* file_path, int weight, bool italic, CustomFont& out)
+{
+    ComPtr<IDWriteFactory3> dw3;
+    if (!dw ||
+        FAILED(dw->QueryInterface(__uuidof(IDWriteFactory3), reinterpret_cast<void**>(dw3.ReleaseAndGetAddressOf()))) ||
+        !dw3 || !file_path) {
+        return false;
+    }
+    ComPtr<IDWriteFontFile> file;
+    BOOL supported = FALSE;
+    DWRITE_FONT_FILE_TYPE file_type = DWRITE_FONT_FILE_TYPE_UNKNOWN;
+    DWRITE_FONT_FACE_TYPE face_type = DWRITE_FONT_FACE_TYPE_UNKNOWN;
+    UINT32 face_count = 0;
+    if (FAILED(dw3->CreateFontFileReference(file_path, nullptr, &file)) || !file ||
+        FAILED(file->Analyze(&supported, &file_type, &face_type, &face_count)) || supported == FALSE ||
+        face_count == 0 || face_count > 32u) {
+        return false;
+    }
+    ComPtr<IDWriteFontSetBuilder> builder;
+    if (FAILED(dw3->CreateFontSetBuilder(&builder)) || !builder)
+        return false;
+
+    struct FaceRec {
+        DWRITE_FONT_WEIGHT weight;
+        DWRITE_FONT_STYLE style;
+        DWRITE_FONT_STRETCH stretch;
+        std::wstring family;
+    };
+    std::vector<FaceRec> faces;
+    for (UINT32 index = 0; index < face_count; ++index) {
+        ComPtr<IDWriteFontFaceReference> ref;
+        ComPtr<IDWriteFontFace3> face;
+        if (FAILED(dw3->CreateFontFaceReference(file.Get(), index, DWRITE_FONT_SIMULATIONS_NONE, &ref)) || !ref ||
+            FAILED(ref->CreateFontFace(&face)) || !face) {
+            continue;
+        }
+        FaceRec rec;
+        rec.weight = face->GetWeight();
+        rec.style = face->GetStyle();
+        rec.stretch = face->GetStretch();
+        rec.family = family_name(face.Get());
+        if (rec.family.empty() || FAILED(builder->AddFontFaceReference(ref.Get())))
+            continue;
+        faces.push_back(std::move(rec));
+    }
+    if (faces.empty())
+        return false;
+    const FaceRec* best = nullptr;
+    int best_dist = 0;
+    bool best_style = false;
+    for (const FaceRec& face : faces) {
+        const bool ok = style_matches(face.style, italic);
+        const int dist = weight == 0 ? 0 : std::abs(static_cast<int>(face.weight) - weight);
+        if (!best || (ok && !best_style) || (ok == best_style && weight != 0 && dist < best_dist)) {
+            best = &face;
+            best_dist = dist;
+            best_style = ok;
+        }
+    }
+    if (!best)
+        return false;
+    ComPtr<IDWriteFontSet> set;
+    ComPtr<IDWriteFontCollection1> collection;
+    if (FAILED(builder->CreateFontSet(&set)) || !set ||
+        FAILED(dw3->CreateFontCollectionFromFontSet(set.Get(), &collection)) || !collection) {
+        return false;
+    }
+    out.family = best->family;
+    out.collection = collection;
+    out.weight = weight == 0 ? best->weight : static_cast<DWRITE_FONT_WEIGHT>(weight);
+    out.style = italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+    out.stretch = best->stretch;
+    return true;
+}
+
+bool load_family_font(IDWriteFactory* dw, const std::wstring& family, int weight, bool italic, CustomFont& out)
+{
+    if (!dw || family.empty())
+        return false;
+    const int use_weight = weight == 0 ? 400 : weight;
+    ComPtr<IDWriteFontCollection> system;
+    UINT32 index = 0;
+    BOOL exists = FALSE;
+    if (FAILED(dw->GetSystemFontCollection(&system, FALSE)) || !system ||
+        FAILED(system->FindFamilyName(family.c_str(), &index, &exists)) || exists == FALSE) {
+        return false;
+    }
+    out.family = family;
+    out.collection.Reset();
+    out.weight = static_cast<DWRITE_FONT_WEIGHT>(use_weight);
+    out.style = italic ? DWRITE_FONT_STYLE_ITALIC : DWRITE_FONT_STYLE_NORMAL;
+    out.stretch = DWRITE_FONT_STRETCH_NORMAL;
+    return true;
+}
+
+ResolvedFont resolve_font(int font)
+{
+    ResolvedFont out;
+    if (font >= 64) {
+        auto& reg = font_registry();
+        std::lock_guard lock(reg.mu);
+        for (const CustomFont& custom : reg.fonts) {
+            if (custom.id != font || custom.family.empty())
+                continue;
+            out.family = custom.family;
+            out.collection = custom.collection;
+            out.weight = custom.weight;
+            out.style = custom.style;
+            out.stretch = custom.stretch;
+            out.cache_id = font;
+            return out;
+        }
+    }
+    const int idx = font >= 0 && font <= CompatOverlayState::max_font ? font : 0;
+    out.family = kFonts[static_cast<std::size_t>(idx)].family;
+    out.weight = kFonts[static_cast<std::size_t>(idx)].weight;
+    out.style = DWRITE_FONT_STYLE_NORMAL;
+    out.stretch = kFonts[static_cast<std::size_t>(idx)].stretch;
+    out.cache_id = idx;
+    return out;
+}
+
+struct GifSrc {
+    int x = 0;
+    int y = 0;
+    int w = 0;
+    int h = 0;
+    int delay_ms = 100;
+    int disposal = 0;
+};
+
+struct GifParsed {
+    bool ok = false;
+    int width = 0;
+    int height = 0;
+    int plays = 1;
+    bool can_animate = false;
+    std::vector<GifSrc> frames;
+};
+
+struct GifAnim {
+    int width = 0;
+    int height = 0;
+    int frames = 1;
+    int duration_ms = 0;
+    int plays = 1;
+    bool animated = false;
+    std::vector<std::shared_ptr<Pixels>> canvases;
+    std::vector<int> delays;
+};
+
+struct GifCache {
+    std::mutex mu;
+    std::map<std::string, std::shared_ptr<const GifAnim>> map;
+};
+
+GifCache& gif_cache()
+{
+    static GifCache cache;
+    return cache;
+}
+
+struct GifHit {
+    std::shared_ptr<const GifAnim> anim;
+    bool found = false;
+};
+
+GifHit gif_find(const std::string& path)
+{
+    GifHit hit;
+    if (path.empty())
+        return hit;
+    auto& cache = gif_cache();
+    std::lock_guard lock(cache.mu);
+    const auto it = cache.map.find(path);
+    if (it == cache.map.end())
+        return hit;
+    hit.found = true;
+    hit.anim = it->second;
+    return hit;
+}
+
+void gif_erase(const std::string& path)
+{
+    if (path.empty())
+        return;
+    auto& cache = gif_cache();
+    std::lock_guard lock(cache.mu);
+    cache.map.erase(path);
+}
+
+bool canvas_fits(int w, int h)
+{
+    if (w <= 0 || h <= 0 || w > static_cast<int>(kMaxTextureDim) || h > static_cast<int>(kMaxTextureDim))
+        return false;
+    const uint64_t bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
+    return bytes > 0 && bytes <= kGifFrameBudget;
+}
+
+bool read_subblocks(const uint8_t* data, std::size_t n, std::size_t& i, std::vector<uint8_t>* out)
+{
+    int guard = 0;
+    while (i < n && guard++ < 8192) {
+        const uint8_t len = data[i++];
+        if (len == 0)
+            return true;
+        if (i + len > n)
+            return false;
+        if (out && out->size() < 1024u * 1024u)
+            out->insert(out->end(), data + i, data + i + len);
+        i += len;
+    }
+    return false;
+}
+
+int read_u16(const uint8_t* p)
+{
+    return static_cast<int>(p[0] | (static_cast<unsigned>(p[1]) << 8u));
+}
+
+GifParsed parse_gif(const std::vector<uint8_t>& file)
+{
+    GifParsed parsed;
+    if (file.size() < 13 ||
+        (std::memcmp(file.data(), "GIF87a", 6) != 0 && std::memcmp(file.data(), "GIF89a", 6) != 0)) {
+        return parsed;
+    }
+    const uint8_t* data = file.data();
+    const std::size_t n = file.size();
+    std::size_t i = 6;
+    parsed.width = read_u16(data + i);
+    parsed.height = read_u16(data + i + 2);
+    const uint8_t packed = data[i + 4];
+    i += 7;
+    if (parsed.width <= 0 || parsed.height <= 0 || parsed.width > 65535 || parsed.height > 65535)
+        return parsed;
+    parsed.ok = true;
+    if ((packed & 0x80u) != 0) {
+        const unsigned gct = 3u * (1u << ((packed & 7u) + 1u));
+        if (i + gct > n)
+            return parsed;
+        i += gct;
+    }
+    int delay_ms = 100;
+    int disposal = 0;
+    int blocks = 0;
+    while (i < n && blocks++ < 8192 && parsed.frames.size() < 4096u) {
+        const uint8_t block = data[i++];
+        if (block == 0x3B)
+            break;
+        if (block == 0x21) {
+            if (i >= n)
+                break;
+            const uint8_t label = data[i++];
+            std::vector<uint8_t> payload;
+            if (!read_subblocks(data, n, i, &payload))
+                break;
+            if (label == 0xF9 && payload.size() >= 4u) {
+                disposal = (payload[0] >> 2) & 7;
+                const int centiseconds = payload[1] | (payload[2] << 8);
+                const int ms = centiseconds * 10;
+                delay_ms = ms < 20 ? 100 : ms;
+            } else if (label == 0xFF && payload.size() >= 14u &&
+                       std::memcmp(payload.data(), "NETSCAPE2.0", 11) == 0 && payload[11] == 1) {
+                const int loop = payload[12] | (payload[13] << 8);
+                parsed.plays = loop == 0 ? -1 : loop + 1;
+            }
+            continue;
+        }
+        if (block != 0x2C)
+            break;
+        if (i + 9 > n)
+            break;
+        GifSrc frame;
+        frame.x = read_u16(data + i);
+        frame.y = read_u16(data + i + 2);
+        frame.w = read_u16(data + i + 4);
+        frame.h = read_u16(data + i + 6);
+        const uint8_t image_packed = data[i + 8];
+        i += 9;
+        if ((image_packed & 0x80u) != 0) {
+            const unsigned lct = 3u * (1u << ((image_packed & 7u) + 1u));
+            if (i + lct > n)
+                break;
+            i += lct;
+        }
+        if (i >= n)
+            break;
+        ++i;
+        if (!read_subblocks(data, n, i, nullptr))
+            break;
+        frame.delay_ms = delay_ms;
+        frame.disposal = disposal;
+        if (frame.w > 0 && frame.h > 0)
+            parsed.frames.push_back(frame);
+        delay_ms = 100;
+        disposal = 0;
+    }
+    parsed.can_animate = parsed.frames.size() >= 2 && canvas_fits(parsed.width, parsed.height);
+    return parsed;
+}
+
+bool wic_frame_bgra(IWICImagingFactory* wic, IWICBitmapDecoder* decoder, UINT index, std::vector<uint32_t>& px,
+                    UINT& w, UINT& h)
+{
+    px.clear();
+    w = 0;
+    h = 0;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> converter;
+    if (!wic || !decoder || FAILED(decoder->GetFrame(index, &frame)) || FAILED(wic->CreateFormatConverter(&converter)) ||
+        FAILED(converter->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                     WICBitmapPaletteTypeMedianCut)) ||
+        FAILED(converter->GetSize(&w, &h)) || w == 0 || h == 0 || w > kMaxTextureDim || h > kMaxTextureDim) {
+        return false;
+    }
+    const uint64_t bytes = static_cast<uint64_t>(w) * static_cast<uint64_t>(h) * 4ull;
+    if (bytes == 0 || bytes > kGifFrameBudget)
+        return false;
+    try {
+        px.resize(static_cast<std::size_t>(w) * static_cast<std::size_t>(h));
+    } catch (...) {
+        return false;
+    }
+    const UINT stride = w * 4u;
+    const UINT size = stride * h;
+    return SUCCEEDED(converter->CopyPixels(nullptr, stride, size, reinterpret_cast<BYTE*>(px.data())));
+}
+
+bool wic_still_size(IWICImagingFactory* wic, const std::wstring& path, int& w, int& h)
+{
+    w = 0;
+    h = 0;
+    ComPtr<IWICBitmapDecoder> decoder;
+    ComPtr<IWICBitmapFrameDecode> frame;
+    UINT uw = 0;
+    UINT uh = 0;
+    if (!wic ||
+        FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                              &decoder)) ||
+        FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&uw, &uh)) || uw == 0 || uh == 0 || uw > 65535u ||
+        uh > 65535u) {
+        return false;
+    }
+    w = static_cast<int>(uw);
+    h = static_cast<int>(uh);
+    return true;
+}
+
+void clear_rect(std::vector<uint32_t>& canvas, int sw, int sh, int x, int y, int w, int h)
+{
+    if (w <= 0 || h <= 0 || sw <= 0 || sh <= 0)
+        return;
+    const int x0 = std::max(0, x);
+    const int y0 = std::max(0, y);
+    const int x1 = std::min(sw, x + w);
+    const int y1 = std::min(sh, y + h);
+    for (int row = y0; row < y1; ++row) {
+        uint32_t* dst = canvas.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(sw);
+        for (int col = x0; col < x1; ++col)
+            dst[col] = 0u;
+    }
+}
+
+void blit_opaque(std::vector<uint32_t>& canvas, int sw, int sh, int dx, int dy, const std::vector<uint32_t>& src,
+                 int fw, int fh)
+{
+    if (fw <= 0 || fh <= 0 || sw <= 0 || sh <= 0)
+        return;
+    const std::size_t need = static_cast<std::size_t>(fw) * static_cast<std::size_t>(fh);
+    if (src.size() < need)
+        return;
+    for (int row = 0; row < fh; ++row) {
+        const int cy = dy + row;
+        if (cy < 0 || cy >= sh)
+            continue;
+        const uint32_t* srow = src.data() + static_cast<std::size_t>(row) * static_cast<std::size_t>(fw);
+        uint32_t* drow = canvas.data() + static_cast<std::size_t>(cy) * static_cast<std::size_t>(sw);
+        for (int col = 0; col < fw; ++col) {
+            const int cx = dx + col;
+            if (cx < 0 || cx >= sw)
+                continue;
+            const uint32_t pixel = srow[col];
+            if ((pixel >> 24u) == 0u)
+                continue;
+            drow[cx] = pixel;
+        }
+    }
+}
+
+std::shared_ptr<GifAnim> make_still(int w, int h)
+{
+    if (w <= 0 || h <= 0 || w > 65535 || h > 65535)
+        return nullptr;
+    auto anim = std::make_shared<GifAnim>();
+    anim->width = w;
+    anim->height = h;
+    anim->frames = 1;
+    anim->duration_ms = 0;
+    anim->plays = 1;
+    anim->animated = false;
+    return anim;
+}
+
+std::shared_ptr<GifAnim> compose_gif(IWICImagingFactory* wic, const std::wstring& path, const GifParsed& parsed)
+{
+    if (!wic || !parsed.can_animate)
+        return nullptr;
+    ComPtr<IWICBitmapDecoder> decoder;
+    UINT wic_count = 0;
+    if (FAILED(wic->CreateDecoderFromFilename(path.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand,
+                                              &decoder)) ||
+        !decoder || FAILED(decoder->GetFrameCount(&wic_count)) || wic_count < 2u) {
+        return nullptr;
+    }
+    const int count = std::min(static_cast<int>(parsed.frames.size()), static_cast<int>(wic_count));
+    if (count < 2)
+        return nullptr;
+    const uint64_t canvas_bytes =
+        static_cast<uint64_t>(parsed.width) * static_cast<uint64_t>(parsed.height) * 4ull;
+    std::vector<uint32_t> canvas(static_cast<std::size_t>(parsed.width) * static_cast<std::size_t>(parsed.height), 0u);
+    std::vector<uint32_t> backup;
+    auto anim = std::make_shared<GifAnim>();
+    uint64_t used = 0;
+    int prev_disposal = 0;
+    int prev_x = 0;
+    int prev_y = 0;
+    int prev_w = 0;
+    int prev_h = 0;
+    for (int i = 0; i < count; ++i) {
+        if (used + canvas_bytes > kGifFrameBudget)
+            break;
+        if (prev_disposal == 2)
+            clear_rect(canvas, parsed.width, parsed.height, prev_x, prev_y, prev_w, prev_h);
+        else if (prev_disposal == 3 && !backup.empty())
+            canvas = backup;
+        const GifSrc& src = parsed.frames[static_cast<std::size_t>(i)];
+        if (src.disposal == 3)
+            backup = canvas;
+        std::vector<uint32_t> frame_px;
+        UINT fw = 0;
+        UINT fh = 0;
+        if (!wic_frame_bgra(wic, decoder.Get(), static_cast<UINT>(i), frame_px, fw, fh))
+            break;
+        blit_opaque(canvas, parsed.width, parsed.height, src.x, src.y, frame_px, static_cast<int>(fw),
+                    static_cast<int>(fh));
+        auto pic = std::make_shared<Pixels>();
+        pic->w = parsed.width;
+        pic->h = parsed.height;
+        pic->px = canvas;
+        fill_bbox(*pic);
+        anim->canvases.push_back(std::move(pic));
+        anim->delays.push_back(src.delay_ms);
+        used += canvas_bytes;
+        prev_disposal = src.disposal;
+        prev_x = src.x;
+        prev_y = src.y;
+        prev_w = src.w;
+        prev_h = src.h;
+    }
+    if (anim->canvases.size() < 2)
+        return nullptr;
+    anim->width = parsed.width;
+    anim->height = parsed.height;
+    anim->frames = static_cast<int>(anim->canvases.size());
+    int duration = 0;
+    for (int delay : anim->delays) {
+        if (delay < 0)
+            delay = 0;
+        if (duration > std::numeric_limits<int>::max() - delay) {
+            duration = std::numeric_limits<int>::max();
+            break;
+        }
+        duration += delay;
+    }
+    anim->duration_ms = duration;
+    anim->animated = duration > 0;
+    anim->plays = parsed.plays;
+    if (!anim->animated || anim->frames < 2)
+        return nullptr;
+    return anim;
+}
+
+bool read_capped(const std::wstring& path, std::vector<uint8_t>& file, bool& too_big)
+{
+    file.clear();
+    too_big = false;
+    std::ifstream in(path.c_str(), std::ios::binary);
+    if (!in)
+        return false;
+    in.seekg(0, std::ios::end);
+    const std::streamoff end = in.tellg();
+    if (end < 0)
+        return false;
+    const auto size = static_cast<uint64_t>(end);
+    if (size > kGifFileReadCap) {
+        too_big = true;
+        return true;
+    }
+    if (size == 0)
+        return true;
+    try {
+        file.resize(static_cast<std::size_t>(size));
+    } catch (...) {
+        return false;
+    }
+    in.seekg(0);
+    in.read(reinterpret_cast<char*>(file.data()), static_cast<std::streamsize>(file.size()));
+    if (!in) {
+        file.clear();
+        return false;
+    }
+    return true;
+}
+
+std::shared_ptr<const GifAnim> decode_image_info(const std::string& utf8)
+{
+    const std::wstring path = widen(utf8);
+    if (path.empty())
+        return nullptr;
+    std::vector<uint8_t> file;
+    bool too_big = false;
+    (void)read_capped(path, file, too_big);
+    const bool is_gif = !too_big && file.size() >= 6 &&
+                        (std::memcmp(file.data(), "GIF87a", 6) == 0 || std::memcmp(file.data(), "GIF89a", 6) == 0);
+    GifParsed parsed;
+    if (is_gif)
+        parsed = parse_gif(file);
+
+    ComInit com;
+    ComPtr<IWICImagingFactory> wic;
+    if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic))) || !wic) {
+        if (parsed.ok)
+            return make_still(parsed.width, parsed.height);
+        return nullptr;
+    }
+    if (parsed.can_animate) {
+        if (std::shared_ptr<GifAnim> anim = compose_gif(wic.Get(), path, parsed))
+            return anim;
+    }
+    int w = 0;
+    int h = 0;
+    if (parsed.ok) {
+        w = parsed.width;
+        h = parsed.height;
+    } else if (!wic_still_size(wic.Get(), path, w, h)) {
+        return nullptr;
+    }
+    return make_still(w, h);
+}
+
+std::shared_ptr<const GifAnim> gif_load(const std::string& path)
+{
+    if (path.empty())
+        return nullptr;
+    {
+        const GifHit hit = gif_find(path);
+        if (hit.found)
+            return hit.anim;
+    }
+    std::shared_ptr<const GifAnim> built;
+    try {
+        built = decode_image_info(path);
+    } catch (...) {
+        built.reset();
+    }
+    auto& cache = gif_cache();
+    std::lock_guard lock(cache.mu);
+    const auto [it, inserted] = cache.map.emplace(path, built);
+    if (!inserted)
+        return it->second;
+    return built;
+}
+
+int gif_index_at(const GifAnim& anim, std::chrono::steady_clock::time_point started,
+                 std::chrono::steady_clock::time_point now, int& wait_ms)
+{
+    wait_ms = -1;
+    const int count = static_cast<int>(anim.canvases.size());
+    if (count <= 1 || anim.duration_ms <= 0)
+        return 0;
+    const auto elapsed_count = std::chrono::duration_cast<std::chrono::milliseconds>(now - started).count();
+    const int64_t elapsed = elapsed_count > 0 ? elapsed_count : 0;
+    if (anim.plays >= 0) {
+        const int64_t total = static_cast<int64_t>(anim.duration_ms) * static_cast<int64_t>(anim.plays);
+        if (elapsed >= total)
+            return count - 1;
+    }
+    const int into = static_cast<int>(elapsed % static_cast<int64_t>(anim.duration_ms));
+    int acc = 0;
+    for (int i = 0; i < count; ++i) {
+        int delay = 100;
+        if (i < static_cast<int>(anim.delays.size()))
+            delay = anim.delays[static_cast<std::size_t>(i)];
+        if (delay < 1)
+            delay = 1;
+        if (into < acc + delay) {
+            const int remain = acc + delay - into;
+            wait_ms = std::min(60000, std::max(1, remain));
+            return i;
+        }
+        acc += delay;
+    }
+    return count - 1;
+}
+
 } // namespace
+
+int vicehook_create_font(const wchar_t* file_path, const char* family_utf8, int weight, bool italic) noexcept
+{
+    if (weight < 0 || weight > 999)
+        return -1;
+    try {
+        const bool from_file = file_path != nullptr && file_path[0] != L'\0';
+        std::wstring key;
+        std::wstring family;
+        int stored_weight = weight;
+        if (from_file) {
+            std::wstring path(file_path);
+            if (path.empty() || path.size() > 32768u)
+                return -1;
+            CharLowerBuffW(path.data(), static_cast<DWORD>(path.size()));
+            key = L"f:";
+            key += path;
+        } else if (family_utf8 != nullptr && family_utf8[0] != '\0') {
+            family = widen(std::string(family_utf8));
+            if (family.empty() || family.size() > 512u)
+                return -1;
+            if (stored_weight == 0)
+                stored_weight = 400;
+            std::wstring folded = family;
+            CharLowerBuffW(folded.data(), static_cast<DWORD>(folded.size()));
+            key = L"n:";
+            key += folded;
+        } else {
+            return -1;
+        }
+        key += L"|";
+        key += std::to_wstring(stored_weight);
+        key += italic ? L"|1" : L"|0";
+
+        auto& reg = font_registry();
+        std::lock_guard lock(reg.mu);
+        for (const CustomFont& existing : reg.fonts) {
+            if (existing.key == key)
+                return existing.id;
+        }
+        if (static_cast<int>(reg.fonts.size()) >= kMaxCustomFonts)
+            return -1;
+        ComPtr<IDWriteFactory> dw = shared_dwrite();
+        CustomFont created;
+        const bool loaded = from_file ? load_file_font(dw.Get(), file_path, weight, italic, created)
+                                      : load_family_font(dw.Get(), family, stored_weight, italic, created);
+        if (!loaded || created.family.empty())
+            return -1;
+        created.id = reg.next_id;
+        created.key = std::move(key);
+        reg.fonts.push_back(std::move(created));
+        ++reg.next_id;
+        return reg.fonts.back().id;
+    } catch (...) {
+        return -1;
+    }
+}
+
+bool vicehook_image_info(const std::string& utf8_path, int& width, int& height, int& frames,
+                         int& duration_ms) noexcept
+{
+    width = 0;
+    height = 0;
+    frames = 0;
+    duration_ms = 0;
+    try {
+        const std::shared_ptr<const GifAnim> anim = gif_load(utf8_path);
+        if (!anim || anim->width <= 0 || anim->height <= 0 || anim->frames <= 0)
+            return false;
+        width = anim->width;
+        height = anim->height;
+        frames = anim->frames;
+        duration_ms = anim->animated ? anim->duration_ms : 0;
+        return true;
+    } catch (...) {
+        return false;
+    }
+}
 
 struct ViceHookRaster::Impl {
     struct Texture {
         std::shared_ptr<Pixels> cpu;
         ComPtr<ID2D1Bitmap> bitmap;
+        int bitmap_frame = -2;
         bool failed = false;
         bool additive = false; // drawn by drawImageAdd: keep the pixels
+    };
+
+    struct GifPlay {
+        bool started = false;
+        std::chrono::steady_clock::time_point started_at{};
+        int shown = 0;
     };
 
     ComPtr<ID2D1Factory> d2d;
@@ -247,16 +1037,18 @@ struct ViceHookRaster::Impl {
     uint32_t width = 0u;
     uint32_t height = 0u;
     std::map<std::string, Texture> textures;
+    std::map<std::string, GifPlay> plays;
     std::map<std::pair<int32_t, float>, ComPtr<IDWriteTextFormat>> formats;
     std::vector<uint8_t> rgba;
+    int anim_wait_ = -1;
 
     bool init() noexcept
     {
-        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.ReleaseAndGetAddressOf())) ||
-            FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(dw.ReleaseAndGetAddressOf())))) {
+        if (FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, d2d.ReleaseAndGetAddressOf())))
             return false;
-        }
+        dw = shared_dwrite();
+        if (!dw)
+            return false;
         // Without WIC there are no images and no picture to paint into.
         return SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER,
                                           IID_PPV_ARGS(wic.ReleaseAndGetAddressOf())));
@@ -274,6 +1066,7 @@ struct ViceHookRaster::Impl {
             if (tex.bitmap && !tex.cpu)
                 tex.failed = false;
             tex.bitmap.Reset();
+            tex.bitmap_frame = -2;
         }
         width = height = 0u;
         if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &picture)))
@@ -296,9 +1089,95 @@ struct ViceHookRaster::Impl {
 
     Texture& texture_entry(const std::string& path) { return textures[path]; }
 
-    ID2D1Bitmap* bitmap(const std::string& path)
+    void note_wait(int wait)
+    {
+        if (wait > 0 && (anim_wait_ < 0 || wait < anim_wait_))
+            anim_wait_ = wait;
+    }
+
+    // -1: not an animated GIF (use the still decoder). >= 0: canvas index.
+    int take_frame(const Command& cmd, std::chrono::steady_clock::time_point now)
+    {
+        if (cmd.text.empty())
+            return -1;
+        const std::shared_ptr<const GifAnim> anim = gif_load(cmd.text);
+        if (!anim || !anim->animated || anim->canvases.empty())
+            return -1;
+        const int count = static_cast<int>(anim->canvases.size());
+        if (count <= 0)
+            return -1;
+        if (cmd.image_frame >= 0)
+            return static_cast<int>(static_cast<unsigned>(cmd.image_frame) % static_cast<unsigned>(count));
+        GifPlay& play = plays[cmd.text];
+        if (!play.started) {
+            play.started = true;
+            play.started_at = now;
+        }
+        int wait = -1;
+        const int index = gif_index_at(*anim, play.started_at, now, wait);
+        play.shown = index;
+        note_wait(wait);
+        return index;
+    }
+
+    bool animation_moved(const std::vector<Command>& commands, std::chrono::steady_clock::time_point now,
+                         int& wait_ms) const
+    {
+        wait_ms = -1;
+        bool moved = false;
+        for (const Command& cmd : commands) {
+            if ((cmd.kind != Kind::image && cmd.kind != Kind::image_additive) || cmd.text.empty() ||
+                cmd.image_frame >= 0) {
+                continue;
+            }
+            const GifHit hit = gif_find(cmd.text);
+            if (!hit.found) {
+                moved = true;
+                continue;
+            }
+            if (!hit.anim || !hit.anim->animated || hit.anim->canvases.empty())
+                continue;
+            const auto play = plays.find(cmd.text);
+            if (play == plays.end() || !play->second.started) {
+                moved = true;
+                continue;
+            }
+            int wait = -1;
+            const int index = gif_index_at(*hit.anim, play->second.started_at, now, wait);
+            if (index != play->second.shown)
+                moved = true;
+            if (wait > 0 && (wait_ms < 0 || wait < wait_ms))
+                wait_ms = wait;
+        }
+        return moved;
+    }
+
+    ID2D1Bitmap* bitmap(const std::string& path, int frame_index)
     {
         Texture& t = texture_entry(path);
+        if (frame_index >= 0) {
+            const GifHit hit = gif_find(path);
+            if (hit.anim && hit.anim->animated && !hit.anim->canvases.empty()) {
+                const int count = static_cast<int>(hit.anim->canvases.size());
+                int index = frame_index;
+                if (count > 0 && index >= count)
+                    index %= count;
+                if (t.bitmap && t.bitmap_frame == index)
+                    return t.bitmap.Get();
+                t.bitmap.Reset();
+                const std::shared_ptr<Pixels>& cpu = hit.anim->canvases[static_cast<std::size_t>(index)];
+                if (cpu && !cpu->px.empty()) {
+                    rt->CreateBitmap(D2D1::SizeU(static_cast<UINT32>(cpu->w), static_cast<UINT32>(cpu->h)),
+                                     cpu->px.data(), static_cast<UINT32>(cpu->w) * 4u,
+                                     D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM,
+                                                                              D2D1_ALPHA_MODE_PREMULTIPLIED)),
+                                     &t.bitmap);
+                }
+                t.bitmap_frame = t.bitmap ? index : -2;
+                t.failed = false;
+                return t.bitmap.Get();
+            }
+        }
         if (t.bitmap || t.failed)
             return t.bitmap.Get();
         auto cpu = t.cpu ? t.cpu : decode(wic.Get(), path);
@@ -310,6 +1189,7 @@ struct ViceHookRaster::Impl {
                              &t.bitmap);
         }
         t.failed = !t.bitmap;
+        t.bitmap_frame = t.bitmap ? -1 : -2;
         if (t.additive)
             t.cpu = std::move(cpu);
         else
@@ -317,8 +1197,16 @@ struct ViceHookRaster::Impl {
         return t.bitmap.Get();
     }
 
-    const Pixels* pixels(const std::string& path)
+    const Pixels* pixels(const std::string& path, int frame_index)
     {
+        if (frame_index >= 0) {
+            const GifHit hit = gif_find(path);
+            if (hit.anim && hit.anim->animated && !hit.anim->canvases.empty()) {
+                const int count = static_cast<int>(hit.anim->canvases.size());
+                const int index = count > 0 ? frame_index % count : 0;
+                return hit.anim->canvases[static_cast<std::size_t>(index)].get();
+            }
+        }
         Texture& t = texture_entry(path);
         t.additive = true;
         if (!t.cpu && !t.failed) {
@@ -330,6 +1218,9 @@ struct ViceHookRaster::Impl {
 
     void preload(const std::string& path)
     {
+        const std::shared_ptr<const GifAnim> anim = gif_load(path);
+        if (anim && anim->animated)
+            return;
         Texture& t = texture_entry(path);
         if (!t.cpu && !t.bitmap && !t.failed) {
             t.cpu = decode(wic.Get(), path);
@@ -337,32 +1228,38 @@ struct ViceHookRaster::Impl {
         }
     }
 
-    void release(const std::string& path) { textures.erase(path); }
+    void release(const std::string& path)
+    {
+        textures.erase(path);
+        plays.erase(path);
+        gif_erase(path);
+    }
 
     IDWriteTextFormat* format(int32_t font, float px)
     {
-        auto& slot = formats[{font, px}];
+        const ResolvedFont face = resolve_font(font);
+        auto& slot = formats[{face.cache_id, px}];
         if (slot)
             return slot.Get();
-        const FontStyle& fs = kFonts[font >= 0 && font <= CompatOverlayState::max_font ? font : 0];
-        if (FAILED(dw->CreateTextFormat(fs.family, nullptr, fs.weight, DWRITE_FONT_STYLE_NORMAL, fs.stretch, px,
-                                        L"en-us", &slot))) {
+        if (FAILED(dw->CreateTextFormat(face.family.c_str(), face.collection.Get(), face.weight, face.style,
+                                        face.stretch, px, L"en-us", &slot))) {
             return nullptr;
         }
         slot->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
         if (formats.size() > 512u) {
             // Plenty for any menu; animated sizes would otherwise grow the cache without end.
+            // A missing custom id is cached as font 0, so a later registration of that id is not poisoned.
             ComPtr<IDWriteTextFormat> keep = slot;
             formats.clear();
-            formats[{font, px}] = keep;
+            formats[{face.cache_id, px}] = keep;
             return keep.Get();
         }
         return slot.Get();
     }
 
-    bool add_light(const Command& cmd)
+    bool add_light(const Command& cmd, std::chrono::steady_clock::time_point now)
     {
-        const Pixels* p = pixels(cmd.text);
+        const Pixels* p = pixels(cmd.text, take_frame(cmd, now));
         if (!p)
             return true;
         // What is drawn so far lands in the picture, the light goes on top, then drawing goes on.
@@ -384,8 +1281,9 @@ struct ViceHookRaster::Impl {
         return true;
     }
 
-    void paint(const std::vector<Command>& commands)
+    void paint(const std::vector<Command>& commands, std::chrono::steady_clock::time_point now)
     {
+        anim_wait_ = -1;
         const float w = static_cast<float>(width);
         const float h = static_cast<float>(height);
         rt->BeginDraw();
@@ -430,13 +1328,14 @@ struct ViceHookRaster::Impl {
                 }
                 break;
             case Kind::image_additive:
-                if (layers == 0 && !add_light(cmd)) {
+                if (layers == 0 && !add_light(cmd, now)) {
                     rt.Reset();
                     return;
                 }
                 break;
             case Kind::image: {
-                ID2D1Bitmap* bmp = cmd.text.empty() ? nullptr : bitmap(cmd.text);
+                const int index = take_frame(cmd, now);
+                ID2D1Bitmap* bmp = cmd.text.empty() ? nullptr : bitmap(cmd.text, index);
                 if (!bmp)
                     break;
                 const D2D1_SIZE_F sz = bmp->GetSize();
@@ -698,6 +1597,7 @@ void ViceHookRaster::thread_main() noexcept
     Impl& impl = *impl_;
     std::vector<Command> painted;
     bool painted_valid = false;
+    int wait_ms = -1;
     for (;;) {
         std::vector<Command> frame;
         std::vector<std::string> requests;
@@ -708,13 +1608,22 @@ void ViceHookRaster::thread_main() noexcept
         void* sink_ctx = nullptr;
         try {
             std::unique_lock lock(mutex_);
-            wake_.wait(lock, [&] { return quit_ || frame_ready_ || !releases_.empty(); });
+            const auto ready = [&] { return quit_ || frame_ready_ || !releases_.empty(); };
+            bool timed_out = false;
+            if (wait_ms < 0) {
+                wake_.wait(lock, ready);
+            } else {
+                timed_out = !wake_.wait_for(lock, std::chrono::milliseconds(wait_ms), ready);
+            }
             if (quit_)
                 return;
             requests.swap(releases_);
             if (frame_ready_) {
                 frame_ready_ = false;
                 frame = next_; // keep next_: a resize repaints it
+                have_frame = true;
+            } else if (timed_out && requests.empty()) {
+                frame = next_;
                 have_frame = true;
             }
             w = width_;
@@ -736,33 +1645,47 @@ void ViceHookRaster::thread_main() noexcept
                 continue;
             if (frame.empty()) {
                 painted_valid = false; // nothing to show; the next frame is painted afresh
+                wait_ms = -1;
                 continue;
             }
-            if (w == 0u || h == 0u)
+            if (w == 0u || h == 0u) {
+                wait_ms = -1;
                 continue;
+            }
+            const auto now = std::chrono::steady_clock::now();
             const bool resized = w != impl.width || h != impl.height || !impl.rt;
-            if (!resized && painted_valid && showing() && !refused() && frame == painted)
+            int peek_wait = -1;
+            const bool moved = impl.animation_moved(frame, now, peek_wait);
+            if (!resized && painted_valid && showing() && !refused() && frame == painted && !moved) {
+                wait_ms = peek_wait;
                 continue;
+            }
             if (impl.resize(w, h))
-                impl.paint(frame);
+                impl.paint(frame, now);
             if (!impl.rt || !impl.read_back()) {
                 refused_.store(true, std::memory_order_release);
+                wait_ms = -1;
                 continue;
             }
-            if (!has_content_.load(std::memory_order_acquire))
+            if (!has_content_.load(std::memory_order_acquire)) {
+                wait_ms = -1;
                 continue; // closed while painting
+            }
             if (sink(sink_ctx, impl.rgba.data(), impl.width, impl.height) != 0) {
                 refused_.store(false, std::memory_order_release);
                 delivered_.store(true, std::memory_order_release);
-                painted = std::move(frame);
+                painted = frame;
                 painted_valid = true;
+                wait_ms = impl.anim_wait_;
             } else {
                 refused_.store(true, std::memory_order_release);
+                wait_ms = -1;
             }
         } catch (...) {
             impl.rt.Reset();
             refused_.store(true, std::memory_order_release);
             painted_valid = false;
+            wait_ms = -1;
         }
     }
 }
@@ -777,7 +1700,7 @@ bool ViceHookRaster::paint_once(const std::vector<Command>& commands, uint32_t w
     {
         Impl impl;
         if (impl.init() && impl.resize(width, height)) {
-            impl.paint(commands);
+            impl.paint(commands, std::chrono::steady_clock::now());
             if (impl.rt && impl.read_back()) {
                 out_rgba = std::move(impl.rgba);
                 ok = true;
@@ -790,7 +1713,7 @@ bool ViceHookRaster::paint_once(const std::vector<Command>& commands, uint32_t w
 }
 
 float ViceHookRaster::measure_text_width(std::string_view utf8, float size,
-                                         float viewport_w, float viewport_h) noexcept
+                                         float viewport_w, float viewport_h, int font) noexcept
 {
     if (utf8.empty() || !std::isfinite(size) || size <= 0.0f || size > 1.0e6f ||
         !std::isfinite(viewport_w) || !std::isfinite(viewport_h) ||
@@ -806,16 +1729,14 @@ float ViceHookRaster::measure_text_width(std::string_view utf8, float size,
         MultiByteToWideChar(
             CP_UTF8, 0, utf8.data(), static_cast<int>(utf8.size()), wide.data(), n);
 
-        ComPtr<IDWriteFactory> dw;
-        if (FAILED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                       reinterpret_cast<IUnknown**>(dw.ReleaseAndGetAddressOf())))) {
+        const ComPtr<IDWriteFactory> dw = shared_dwrite();
+        if (!dw)
             return 0.0f;
-        }
         const float px = std::max(6.0f, size * viewport_h);
-        const FontStyle& fs = kFonts[0];
+        const ResolvedFont face = resolve_font(font);
         ComPtr<IDWriteTextFormat> fmt;
-        if (FAILED(dw->CreateTextFormat(fs.family, nullptr, fs.weight, DWRITE_FONT_STYLE_NORMAL,
-                                        fs.stretch, px, L"en-us", &fmt))) {
+        if (FAILED(dw->CreateTextFormat(face.family.c_str(), face.collection.Get(), face.weight, face.style,
+                                        face.stretch, px, L"en-us", &fmt))) {
             return 0.0f;
         }
         (void)fmt->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);

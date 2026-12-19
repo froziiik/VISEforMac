@@ -219,6 +219,14 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
 
 } // namespace
 
+uintptr_t verified_title_base() noexcept {
+#if VISE_VFS_WIN64
+    return find_scarlett_game_base();
+#else
+    return 0u;
+#endif
+}
+
 FiDeviceHook::~FiDeviceHook() noexcept {
     (void)uninstall();
 }

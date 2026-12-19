@@ -15,6 +15,7 @@
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  include <TlHelp32.h>
 #endif
 
 #include <algorithm>
@@ -98,6 +99,36 @@ std::filesystem::path current_module_dir() {
         return std::filesystem::current_path();
     }
     return std::filesystem::path(path_buf).parent_path();
+}
+
+// Basenames of modules loaded in this process. A renamed runner exe still
+// standbys when bogdy / tequila / nerr / pengvin (or another native-MnK
+// runner) shows up as a loaded module.
+std::string collect_process_module_names() {
+    std::string names;
+    const HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+    if (snap == INVALID_HANDLE_VALUE) {
+        return names;
+    }
+    MODULEENTRY32W entry{};
+    entry.dwSize = static_cast<DWORD>(sizeof(entry));
+    if (Module32FirstW(snap, &entry) != FALSE) {
+        do {
+            try {
+                const std::string leaf = vise_mnk::utf8_filename(std::filesystem::path(entry.szModule));
+                if (!leaf.empty()) {
+                    if (!names.empty()) {
+                        names.push_back('\n');
+                    }
+                    names += leaf;
+                }
+            } catch (...) {
+            }
+            entry.dwSize = static_cast<DWORD>(sizeof(entry));
+        } while (Module32NextW(snap, &entry) != FALSE);
+    }
+    CloseHandle(snap);
+    return names;
 }
 
 bool get_window_client_screen_rect(HWND hwnd, RECT& out_rect) noexcept {
@@ -501,6 +532,16 @@ void poll_thread_main(MnkRuntime* rt) {
         }
 
         const bool mouse_look_active = focus_gate.mouse_look_active;
+        // Standby and disabled install nothing. ClipCursor(nullptr) runs only to
+        // undo a confinement this plugin created (cursor_clipped). Never ShowCursor,
+        // and never touch the runner's F6 cursor lock.
+        const bool native_standby = !cfg.enabled && rt->native_mnk_runner_detected;
+        const vise_mnk::MouseHookPolicy hooks = vise_mnk::decide_mouse_hook_policy(
+            cfg.enabled,
+            native_standby,
+            focus_gate.raw_mouse_capture,
+            focus_gate.clip_cursor,
+            cursor_clipped);
 
         RECT client_rect{};
         const bool has_client_rect = focused && get_window_client_screen_rect(fg, client_rect);
@@ -508,7 +549,8 @@ void poll_thread_main(MnkRuntime* rt) {
         // Manage ClipCursor cleanly: lock ONLY when actively mouse-looking in focused gameplay;
         // release IMMEDIATELY on Alt-Tab, vise-menu open, F2 unlock, disable, or physical pad.
         bool skip_mouse_delta_this_tick = false;
-        if (mouse_look_active && has_client_rect) {
+        const bool apply_clip = hooks.clip_cursor && has_client_rect;
+        if (apply_clip) {
             const std::int64_t cx64 = static_cast<std::int64_t>(client_rect.left) +
                                       (static_cast<std::int64_t>(client_rect.right) -
                                        static_cast<std::int64_t>(client_rect.left)) / 2;
@@ -534,12 +576,13 @@ void poll_thread_main(MnkRuntime* rt) {
                 }
             }
         } else if (cursor_clipped) {
+            // Our clip only. A runner F6 lock stays in place when cursor_clipped is false.
             ClipCursor(nullptr);
             cursor_clipped = false;
         }
 
         if (!cfg.enabled || physical_pad) {
-            set_raw_mouse_capture(false);
+            set_raw_mouse_capture(hooks.register_raw_mouse);
             mapper.reset();
             if (physical_pad || rt->native_mnk_runner_detected) {
                 if (virtual_pad_active) {
@@ -562,7 +605,7 @@ void poll_thread_main(MnkRuntime* rt) {
             }
             continue;
         }
-        set_raw_mouse_capture(focus_gate.raw_mouse_capture);
+        set_raw_mouse_capture(hooks.register_raw_mouse);
 
         vise_mnk::MnkInputSnapshot snap{};
         snap.focused = focused;
@@ -1193,8 +1236,9 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             }
             detach_vise_menu(*prev);
 #ifdef _WIN32
+            // The poll thread releases a clip it owns before it exits.
+            // ClipCursor(nullptr) here would unlock the runner's own F6 capture.
             stop_poll_thread(*prev);
-            ClipCursor(nullptr);
 #endif
             prev->sdl_bridge.detach();
             prev->bridge.detach();
@@ -1221,32 +1265,49 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             }
         }
 
-        // Detect runners that already provide native 1:1 PC mouse & keyboard (LarpCity,
-        // CNF-Larp, LARPSLOP) and start in standby with zero Raw Input registration unless
-        // the user explicitly set `enabled = 1` in vise-mnk.ini.
+        // Detect runners that already provide native 1:1 PC mouse & keyboard
+        // (LarpCity, CNF-Larp, LARPSLOP, VODKA, VictoryBogdy, Tequila, NERR, PengVIn)
+        // and start in standby with zero Raw Input registration unless the user
+        // explicitly set `enabled = 1` or `force_enable = 1` in vise-mnk.ini.
         std::string host_exe_name;
+        std::string host_exe_full;
+        std::string module_names;
+        std::string directory_hints;
         bool has_larp_env = false;
         bool has_controls_ini = false;
+        bool has_bindings_ini = false;
+        bool has_native_mnk_marker = false;
 #ifdef _WIN32
         {
-            wchar_t exe_buf[MAX_PATH * 2]{};
+            wchar_t exe_buf[MAX_PATH * 4]{};
             const DWORD exe_len = GetModuleFileNameW(nullptr, exe_buf, static_cast<DWORD>(std::size(exe_buf)));
             if (exe_len > 0u && exe_len < std::size(exe_buf)) {
                 const std::filesystem::path exe_path(exe_buf);
                 host_exe_name = vise_mnk::utf8_filename(exe_path);
+                host_exe_full = vise_mnk::utf8_path(exe_path);
+                directory_hints = vise_mnk::native_mnk_directory_hints(exe_path);
                 const auto exe_dir = exe_path.parent_path();
-                auto has_controls_in = [](const std::filesystem::path& dir) {
-                    if (dir.empty()) {
-                        return false;
-                    }
-                    std::error_code ec1;
-                    if (std::filesystem::is_regular_file(dir / "controls.ini", ec1) && !ec1) {
-                        return true;
-                    }
-                    std::error_code ec2;
-                    return std::filesystem::is_regular_file(dir / "controls.example.ini", ec2) && !ec2;
+                auto absorb_markers = [&](const std::filesystem::path& dir) {
+                    const vise_mnk::NativeMnkMarkerHits hits = vise_mnk::scan_native_mnk_markers(dir);
+                    has_bindings_ini = has_bindings_ini || hits.has_bindings_ini;
+                    has_controls_ini = has_controls_ini || hits.has_controls_ini;
+                    has_native_mnk_marker = has_native_mnk_marker || hits.has_native_mnk_marker;
                 };
-                has_controls_ini = has_controls_in(exe_dir) || has_controls_in(exe_dir.parent_path());
+                absorb_markers(exe_dir);
+                absorb_markers(exe_dir.parent_path());
+                absorb_markers(rt->base_dir);
+                const std::string base_hints = vise_mnk::native_mnk_directory_hints(rt->base_dir);
+                if (!base_hints.empty()) {
+                    if (!directory_hints.empty()) {
+                        directory_hints.push_back('\n');
+                    }
+                    directory_hints += base_hints;
+                }
+            }
+            try {
+                module_names = collect_process_module_names();
+            } catch (...) {
+                module_names.clear();
             }
             static constexpr const wchar_t* kLarpEnvVars[] = {
                 L"LARP_MOUSE_CAMERA",
@@ -1263,10 +1324,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             }
         }
 #endif
+        const std::string& exe_for_probe = host_exe_full.empty() ? host_exe_name : host_exe_full;
         const vise_mnk::NativeMnkRunnerProbe runner_probe{
-            host_exe_name,
+            exe_for_probe,
             has_larp_env,
             has_controls_ini,
+            module_names,
+            directory_hints,
+            has_bindings_ini,
+            has_native_mnk_marker,
         };
         const char* native_reason = nullptr;
         if (vise_mnk::should_auto_standby_for_native_runner(
@@ -1289,7 +1355,8 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             const std::string runner = host_exe_name.empty() ? "unknown executable" : host_exe_name;
             log_msg(rt->host, VISE_LOG_INFO,
                     "[vise-mnk] standby: " + runner + " provides native mouse and keyboard (" +
-                    rt->native_mnk_runner_reason + "). Set enabled=1 in vise-mnk.ini to opt in.");
+                    rt->native_mnk_runner_reason +
+                    "). Set enabled=1 or force_enable=1 in vise-mnk.ini to opt in.");
         }
 
         const bool bridge_ok = rt->bridge.attach();
@@ -1356,8 +1423,10 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         detach_vise_menu(*rt);
 
 #ifdef _WIN32
+        // Do not call ClipCursor(nullptr) on the way out. Standby never confined
+        // the cursor, and a blanket release drops the runner's F6 mouse lock.
+        // The poll thread releases only a clip it installed.
         stop_poll_thread(*rt);
-        ClipCursor(nullptr);
 #endif
         rt->sdl_bridge.detach();
         rt->bridge.detach();

@@ -29,6 +29,26 @@
 --
 -- `AnimGraph.hooks.play` / `stop` / `is_playing`, when any of them is set, replace
 -- `vise.anim` for that call so offline tests stay deterministic.
+--
+-- `:attach(ped)` starts/resets the graph; `:step(dt)` advances it. `:set_param`,
+-- `:get_param`, `:force_state`, `:cancel`, `:restore`, `:current_state`, and
+-- `:state_time` also work alongside the original typed setters and start/tick API.
+-- `:cancel()` replays the state this layer just left, once, and does not rewind
+-- parameters. `:restore()` copies the parameter snapshot taken at the last
+-- successful start and returns every layer to its default without stopping the ped.
+-- Predicates receive a parameter snapshot and elapsed seconds (legacy graph
+-- getters remain available on that snapshot). `exit_time` alone enables the
+-- normalized exit gate. Triggers latch until a winning transition consumes them.
+-- `clip = { dict = "custom_dict", name = "clip" }` accepts streamed .zcd clips.
+-- Pose overrides are composed in layer order (last layer wins on shared bones).
+-- `scale` is a uniform number or `{x, y, z}` (or a 3-array) and is enough on
+-- its own. A partial scale is skipped. `ease` is `linear` (default), `ease_in`,
+-- `ease_out`, or `smoothstep` (`ease_in_out` is the same curve). Non-linear
+-- eases multiply pose weight by the curve over `blend_in` and are forwarded on
+-- play; linear omits `ease` and leaves the authored weight untouched.
+-- One graph must own pose overrides on its ped: the host can clear only a whole
+-- ped. Stop, ped replacement/loss, destroy, and unload release that ownership.
+-- Blend durations are seconds in [0, 1], matching the host's duration interface.
 
 local AnimGraph = {}
 
@@ -36,6 +56,7 @@ local ZERO_HANDLE = string.rep("\0", 16)
 local MAX_DT = 1
 local MAX_WRAPS = 8
 local MAX_RATE = 8
+local QUEUE_TIMEOUT = 5
 
 export type ParamKind = "number" | "boolean" | "trigger"
 
@@ -59,17 +80,27 @@ export type ClipEventDef = {
 
 export type StateDef = {
     dict: (string | number)?,
-    clip: (string | number)?,
+    clip: (string | number | { dict: string | number, name: string | number })?,
     loop: boolean?,
     rate: number?,
     duration: number?,
     blend_in: number?,
     blend_out: number?,
+    ease: string?,
     upper_body: boolean?,
     secondary: boolean?,
+    pose_overrides: { [string | number]: PoseOverride }?,
     on_enter: ((graph: any, state: string) -> ())?,
     on_exit: ((graph: any, state: string) -> ())?,
     events: { ClipEventDef }?,
+}
+
+export type PoseOverride = {
+    rot: { x: number?, y: number?, z: number?, w: number? }?,
+    pos: { x: number?, y: number?, z: number? }?,
+    scale: ({ x: number?, y: number?, z: number? } | number)?,
+    weight: number?,
+    additive: boolean?,
 }
 
 export type CondDef = {
@@ -81,7 +112,8 @@ export type CondDef = {
 export type TransitionDef = {
     from: string,
     to: string,
-    when: ({ CondDef } | (graph: any) -> boolean)?,
+    when: ({ CondDef } | (params: any, state_time: number) -> boolean)?,
+    trigger: string?,
     priority: number?,
     has_exit_time: boolean?,
     exit_time: number?,
@@ -132,11 +164,14 @@ type StateRec = {
     duration: number,
     blend_in: number,
     blend_out: number,
+    ease: string,
     upper_body: boolean,
     secondary: boolean,
     on_enter: ((any, string) -> ())?,
     on_exit: ((any, string) -> ())?,
     events: { EventRec },
+    pose_overrides: { [string | number]: PoseOverride },
+    duration_explicit: boolean,
 }
 
 type TransRec = {
@@ -148,7 +183,8 @@ type TransRec = {
     has_exit_time: boolean,
     exit_time: number,
     unconditional: boolean,
-    when_fn: ((any) -> any)?,
+    when_fn: ((any, number) -> any)?,
+    trigger: string?,
     conds: { CondRec },
     broken: boolean,
 }
@@ -168,6 +204,8 @@ type LayerRec = {
     active_clip: any,
     active_blend_out: number,
     play_status: string?,
+    elapsed: number,
+    previous: string?,
 }
 
 type ParamRec = {
@@ -182,6 +220,10 @@ AnimGraph.hooks = {
     play = nil :: ((entity: any, dict: any, clip: any, opts: any) -> any)?,
     stop = nil :: ((entity: any, dict: any?, clip: any?, blend_out: number?) -> any)?,
     is_playing = nil :: ((entity: any, dict: any, clip: any) -> any)?,
+    pose_set = nil :: ((entity: any, bone: any, opts: any) -> any)?,
+    pose_clear = nil :: ((entity: any) -> any)?,
+    ped_exists = nil :: ((entity: any) -> boolean?)?,
+    list_custom = nil :: (() -> any)?,
 }
 
 local live: { any } = {}
@@ -240,18 +282,41 @@ local function normalize_ped(ped: any): (any, boolean)
         return nil, false
     end
     if type(ped) == "number" then
-        if is_finite(ped) and ped ~= 0 then
+        if is_finite(ped) and ped > 0 and ped <= 9007199254740991 and ped % 1 == 0 then
             return ped, false
         end
         return nil, true
     end
     if type(ped) == "string" then
-        if #ped == 0 or ped == ZERO_HANDLE then
+        if #ped ~= 16 or ped == ZERO_HANDLE then
             return nil, true
         end
         return ped, false
     end
     return nil, true
+end
+
+local function native_handle(ped: any): any
+    if type(ped) ~= "number" then
+        return ped
+    end
+    -- Playback consumes the native bridge's 16-byte little-endian handles.
+    -- Keep numeric graph ids exact in the low 64 bits, with a zero high half.
+    local bytes = buffer.create(16)
+    buffer.writeu32(bytes, 0, ped % 4294967296)
+    buffer.writeu32(bytes, 4, math.floor(ped / 4294967296))
+    return buffer.tostring(bytes)
+end
+
+local function pose_handle(ped: any): any
+    if type(ped) ~= "string" then
+        return ped
+    end
+    -- The pose service accepts a u64 id/hex string, unlike playback's binary
+    -- handle. Its resolver reconstructs {ped_id, 0}; never pass binary bytes
+    -- to read_exact_u64 or round a 64-bit id through a Luau number.
+    local bytes = buffer.fromstring(ped)
+    return string.format("0x%08x%08x", buffer.readu32(bytes, 4), buffer.readu32(bytes, 0))
 end
 
 local function hooks_active(): boolean
@@ -282,7 +347,7 @@ local function anim_play(entity: any, dict: any, clip: any, opts: any): (any, an
     if api == nil or type(api.play) ~= "function" then
         return { status = "unavailable" }, nil
     end
-    local ok, result = pcall(api.play, entity, dict, clip, opts)
+    local ok, result = pcall(api.play, native_handle(entity), dict, clip, opts)
     if not ok then
         return nil, result
     end
@@ -305,7 +370,7 @@ local function anim_stop(entity: any, dict: any?, clip: any?, blend_out: number?
     if api == nil or type(api.stop) ~= "function" then
         return nil
     end
-    local ok, err = pcall(api.stop, entity, dict, clip, blend_out)
+    local ok, err = pcall(api.stop, native_handle(entity), dict, clip, blend_out)
     if not ok then
         return err
     end
@@ -328,7 +393,7 @@ local function anim_is_playing(entity: any, dict: any, clip: any): boolean?
     if api == nil or type(api.is_playing) ~= "function" then
         return nil
     end
-    local ok, result = pcall(api.is_playing, entity, dict, clip)
+    local ok, result = pcall(api.is_playing, native_handle(entity), dict, clip)
     if ok and type(result) == "boolean" then
         return result
     end
@@ -340,6 +405,119 @@ local function status_of(result: any): string?
         return (result :: any).status
     end
     return nil
+end
+
+local function ped_exists(ped: any): boolean?
+    local hook = AnimGraph.hooks.ped_exists
+    if hook ~= nil then
+        local ok, result = pcall(hook, ped)
+        return if ok and type(result) == "boolean" then result else nil
+    end
+    if hooks_active() then
+        return nil
+    end
+    local native = if type(vise) == "table" then vise.native else nil
+    if type(native) ~= "table" or type(native.available) ~= "function" or type(native.call) ~= "function" then
+        return nil
+    end
+    local ready, available = pcall(native.available)
+    if not ready or available ~= true then
+        return nil
+    end
+    local ok, exists = pcall(native.call, "ENTITY::DOES_ENTITY_EXIST", "h->b", native_handle(ped))
+    return if ok and type(exists) == "boolean" then exists else nil
+end
+
+local function pose_call(method: string, ped: any, bone: any?, opts: any?): (boolean, any)
+    local hook = if method == "set" then AnimGraph.hooks.pose_set else AnimGraph.hooks.pose_clear
+    local api = anim_root()
+    local pose = if api ~= nil then api.pose else nil
+    local fn = hook
+    if fn == nil and not hooks_active() and type(pose) == "table" then
+        fn = pose[method]
+    end
+    if type(fn) ~= "function" then
+        return false, nil
+    end
+    local ok, result = pcall(fn, pose_handle(ped), bone, opts)
+    if not ok then
+        return false, result
+    end
+    -- Unavailable offline services return false, reason; that is a safe no-op.
+    return result == true, nil
+end
+
+local function compile_poses(raw: any, warnings: { string }, name: string): { [string | number]: PoseOverride }
+    local out: { [string | number]: PoseOverride } = {}
+    if raw == nil then
+        return out
+    end
+    if type(raw) ~= "table" then
+        table.insert(warnings, "state '" .. name .. "' pose_overrides must be a bone dictionary")
+        return out
+    end
+    for bone, item in pairs(raw) do
+        local valid = asset_id(bone) ~= nil and type(item) == "table"
+        local rec: any = {}
+        if valid then
+            for _, field in ipairs({ "rot", "pos" }) do
+                local value = item[field]
+                if value ~= nil then
+                    if type(value) ~= "table" then
+                        valid = false
+                    else
+                        local vec: any = {}
+                        local components = if field == "rot" then { "x", "y", "z", "w" } else { "x", "y", "z" }
+                        for _, component in ipairs(components) do
+                            local v = value[component]
+                            if v ~= nil and not is_finite(v) then
+                                valid = false
+                            end
+                            vec[component] = v
+                        end
+                        rec[field] = vec
+                    end
+                end
+            end
+            local scale = item.scale
+            if scale ~= nil then
+                if type(scale) == "number" then
+                    if is_finite(scale) then
+                        rec.scale = { x = scale, y = scale, z = scale }
+                    else
+                        valid = false
+                    end
+                elseif type(scale) == "table" then
+                    local sx = scale.x
+                    local sy = scale.y
+                    local sz = scale.z
+                    if sx == nil and sy == nil and sz == nil then
+                        sx = scale[1]
+                        sy = scale[2]
+                        sz = scale[3]
+                    end
+                    if is_finite(sx) and is_finite(sy) and is_finite(sz) then
+                        rec.scale = { x = sx, y = sy, z = sz }
+                    else
+                        valid = false
+                    end
+                else
+                    valid = false
+                end
+            end
+            if item.weight ~= nil and not is_finite(item.weight) then
+                valid = false
+            end
+            rec.weight = if is_finite(item.weight) then clamp(item.weight, 0, 1) else 1
+            rec.additive = item.additive == true
+        end
+        if valid and (rec.rot ~= nil or rec.pos ~= nil or rec.scale ~= nil) then
+            out[bone] = rec
+        else
+            table.insert(warnings, "state '" .. name .. "' skipped invalid pose for '" .. tostring(bone) .. "'")
+        end
+    end
+    return out
 end
 
 local function compile_param(name: string, raw: any, warnings: { string }): ParamRec?
@@ -424,9 +602,9 @@ local function compile_state(name: string, raw: any, warnings: { string }): Stat
     local rate = 1
     if raw.rate ~= nil then
         if is_finite(raw.rate) then
-            local clamped = clamp(raw.rate, 0, MAX_RATE)
+            local clamped = clamp(raw.rate, 0.05, MAX_RATE)
             if clamped ~= raw.rate then
-                table.insert(warnings, "state '" .. name .. "' rate clamped to [0, 8]")
+                table.insert(warnings, "state '" .. name .. "' rate clamped to [0.05, 8]")
             end
             rate = clamped
         else
@@ -447,7 +625,7 @@ local function compile_state(name: string, raw: any, warnings: { string }): Stat
             return fallback
         end
         if is_finite(v) then
-            return v
+            return clamp(v, 0, 1)
         end
         table.insert(warnings, "state '" .. name .. "' " .. field .. " is not finite")
         return fallback
@@ -463,20 +641,38 @@ local function compile_state(name: string, raw: any, warnings: { string }): Stat
         table.insert(warnings, "state '" .. name .. "' " .. field .. " is not a function")
         return nil
     end
+    local clip = raw.clip
+    local dict = raw.dict
+    if type(clip) == "table" then
+        dict = clip.dict
+        clip = clip.name
+    end
+    local ease = "linear"
+    local raw_ease = raw.ease
+    if raw_ease ~= nil and raw_ease ~= "linear" then
+        if raw_ease == "ease_in" or raw_ease == "ease_out" or raw_ease == "smoothstep" or raw_ease == "ease_in_out" then
+            ease = if raw_ease == "ease_in_out" then "smoothstep" else raw_ease
+        else
+            table.insert(warnings, "state '" .. name .. "' ease is unknown; using linear")
+        end
+    end
     return {
         name = name,
-        dict = asset_id(raw.dict),
-        clip = asset_id(raw.clip),
+        dict = asset_id(dict),
+        clip = asset_id(clip),
         loop = raw.loop == true,
         rate = rate,
         duration = duration,
-        blend_in = blend_of("blend_in", 4),
-        blend_out = blend_of("blend_out", 4),
+        blend_in = blend_of("blend_in", 0.25),
+        blend_out = blend_of("blend_out", 0.25),
+        ease = ease,
         upper_body = raw.upper_body == true,
         secondary = raw.secondary == true,
         on_enter = callback("on_enter"),
         on_exit = callback("on_exit"),
         events = compile_events(raw.events, warnings, name),
+        pose_overrides = compile_poses(raw.pose_overrides, warnings, name),
+        duration_explicit = is_finite(raw.duration) and raw.duration > 0,
     }
 end
 
@@ -520,7 +716,7 @@ local function compile_cond(raw: any): CondRec?
 end
 
 -- unconditional, conds, predicate, broken (broken never matches)
-local function compile_when(raw: any): (boolean, { CondRec }, ((any) -> any)?, boolean)
+local function compile_when(raw: any): (boolean, { CondRec }, ((any, number) -> any)?, boolean)
     if raw == nil then
         return true, {}, nil, false
     end
@@ -546,7 +742,7 @@ local function compile_when(raw: any): (boolean, { CondRec }, ((any) -> any)?, b
             table.insert(conds, cond)
         end
     end
-    if not saw_item or #conds == 0 then
+    if not saw_item or #conds == 0 or #conds ~= #raw then
         return false, {}, nil, true
     end
     return false, conds, nil, false
@@ -581,7 +777,7 @@ local function compile_transitions(raw: any, states: { [string]: StateRec }, war
                         table.insert(warnings, "transition " .. tostring(index) .. " priority is not finite")
                     end
                 end
-                local has_exit = item.has_exit_time == true
+                local has_exit = item.has_exit_time == true or item.exit_time ~= nil
                 local exit_time = 1
                 if has_exit then
                     if item.exit_time == nil then
@@ -593,6 +789,11 @@ local function compile_transitions(raw: any, states: { [string]: StateRec }, war
                     end
                 end
                 local unconditional, conds, when_fn, broken = compile_when(item.when)
+                local trigger = item.trigger
+                if trigger ~= nil and (type(trigger) ~= "string" or #trigger == 0) then
+                    broken = true
+                    trigger = nil
+                end
                 if broken then
                     table.insert(warnings, "transition " .. tostring(index) .. " has an unreadable when")
                 end
@@ -608,6 +809,7 @@ local function compile_transitions(raw: any, states: { [string]: StateRec }, war
                     when_fn = when_fn,
                     conds = conds,
                     broken = broken,
+                    trigger = trigger,
                 })
             end
         end
@@ -663,6 +865,8 @@ local function compile_layer(
         active_clip = nil,
         active_blend_out = 4,
         play_status = nil,
+        elapsed = 0,
+        previous = nil,
     }
 end
 
@@ -855,11 +1059,125 @@ function Graph:_stop_layer_clip(layer: LayerRec, ped: any)
     end
 end
 
+function Graph:_clear_pose()
+    local ped = self._pose_ped
+    self._pose_ped = nil
+    if ped ~= nil then
+        local _, err = pose_call("clear", ped)
+        if err ~= nil then
+            self:_report("pose.clear", err)
+        end
+    end
+end
+
+local function ease_alpha(ease: string, elapsed: number, blend_in: number): number
+    if ease == "linear" or blend_in <= 0 then
+        return 1
+    end
+    local t = elapsed / blend_in
+    if t <= 0 then
+        return 0
+    end
+    if t >= 1 then
+        return 1
+    end
+    if ease == "ease_in" then
+        return t * t
+    end
+    if ease == "ease_out" then
+        local inv = 1 - t
+        return 1 - inv * inv
+    end
+    return t * t * (3 - 2 * t)
+end
+
+-- Copy so a crossfade cannot write the compiled weight. Nil channels stay omitted.
+local function pose_playback_opts(opts: PoseOverride, alpha: number): any
+    local weight = if type(opts.weight) == "number" then opts.weight else 1
+    if alpha < 1 then
+        weight *= alpha
+    end
+    local out: any = {
+        weight = weight,
+        additive = opts.additive == true,
+    }
+    if opts.rot ~= nil then
+        out.rot = opts.rot
+    end
+    if opts.pos ~= nil then
+        out.pos = opts.pos
+    end
+    if opts.scale ~= nil then
+        out.scale = opts.scale
+    end
+    return out
+end
+
+function Graph:_sync_pose()
+    self:_clear_pose()
+    if self._ped == nil or not self._running or self._dead then
+        return
+    end
+    local bones: { [string | number]: any } = {}
+    for _, layer in ipairs(self._layers) do
+        local rec: LayerRec = layer
+        local state = if rec.current ~= nil then rec.states[rec.current] else nil
+        if state ~= nil then
+            local alpha = ease_alpha(state.ease, rec.elapsed, state.blend_in)
+            for bone, opts in pairs(state.pose_overrides) do
+                bones[bone] = pose_playback_opts(opts, alpha)
+            end
+        end
+    end
+    for bone, opts in pairs(bones) do
+        -- Mark ownership before calling: even a partially failing service must
+        -- be cleared on teardown. No clear_all(), which would affect other peds.
+        self._pose_ped = self._ped
+        local _, err = pose_call("set", self._ped, bone, opts)
+        if err ~= nil then
+            self:_report("pose.set", err)
+        end
+        if not self._running or self._dead then
+            return
+        end
+    end
+end
+
+local function custom_duration(state: StateRec): number?
+    local api = anim_root()
+    local fn = AnimGraph.hooks.list_custom
+    if fn == nil and not hooks_active() and api ~= nil then
+        fn = api.list_custom
+    end
+    if type(fn) ~= "function" then
+        return nil
+    end
+    local ok, assets = pcall(fn)
+    if not ok or type(assets) ~= "table" then
+        return nil
+    end
+    for _, asset in ipairs(assets) do
+        if type(asset) == "table" and (asset.name == state.dict or asset.hash32 == state.dict) and type(asset.clips) == "table" then
+            for _, clip in ipairs(asset.clips) do
+                if type(clip) == "table" and (clip.name == state.clip or clip.hash32 == state.clip)
+                    and is_finite(clip.duration) and clip.duration > 0 then
+                    return clip.duration
+                end
+            end
+        end
+    end
+    return nil
+end
+
 function Graph:_play(layer: LayerRec, state: StateRec)
     layer.active_dict = nil
     layer.active_clip = nil
     layer.play_status = nil
-    layer.active_blend_out = state.blend_out
+    -- play takes seconds; stop takes the legacy reciprocal blend rate.
+    layer.active_blend_out = if state.blend_out > 0 then math.min(32, 1 / state.blend_out) else 32
+    if not state.duration_explicit then
+        state.duration = custom_duration(state) or 1
+    end
     if self._ped == nil or state.dict == nil or state.clip == nil then
         return
     end
@@ -872,6 +1190,9 @@ function Graph:_play(layer: LayerRec, state: StateRec)
         blend_out = state.blend_out,
         upper_body = upper,
         secondary = secondary,
+        timeout = QUEUE_TIMEOUT,
+        -- Nil omits the key, so linear playback stays the exact option table.
+        ease = if state.ease ~= "linear" then state.ease else nil,
     }
     local result, err = anim_play(self._ped, state.dict, state.clip, opts)
     if err ~= nil then
@@ -894,6 +1215,11 @@ function Graph:_enter(layer: LayerRec, name: string): boolean
     end
     local prev = layer.current
     if prev ~= nil then
+        -- Remember the state we left so :cancel can return once. Same-state
+        -- re-entry returns above and must not wipe this.
+        layer.previous = prev
+        -- Detach before callbacks so destroy/stop from on_exit cannot exit twice.
+        layer.current = nil
         local prev_state = layer.states[prev]
         if prev_state ~= nil and prev_state.on_exit ~= nil then
             self:_invoke(prev .. ".on_exit", prev_state.on_exit, self, prev)
@@ -907,8 +1233,16 @@ function Graph:_enter(layer: LayerRec, name: string): boolean
     layer.phase = 0
     layer.prev_phase = 0
     layer.applied = 0
+    layer.elapsed = 0
     layer.fired = {}
     self:_play(layer, state)
+    if not self._running or self._dead then
+        return false
+    end
+    self:_sync_pose()
+    if not self._running or self._dead then
+        return false
+    end
     if state.on_enter ~= nil then
         self:_invoke(name .. ".on_enter", state.on_enter, self, name)
     end
@@ -996,34 +1330,49 @@ function Graph:_advance(layer: LayerRec, state: StateRec, travel: number)
 end
 
 function Graph:_prepare_advance(layer: LayerRec, state: StateRec, dt: number)
+    local elapsed_before = layer.elapsed
+    layer.elapsed += dt
     local prev = layer.phase
     layer.prev_phase = prev
     layer.applied = 0
+    local waiting = false
     if layer.play_status == "queued" and self._ped ~= nil and layer.active_dict ~= nil and layer.active_clip ~= nil then
         if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == true then
             layer.play_status = "playing"
+        elseif layer.elapsed < QUEUE_TIMEOUT then
+            -- Exit gates follow playback, not dictionary streaming latency.
+            waiting = true
+        else
+            layer.play_status = "unavailable"
         end
     end
-    local travel = 0
-    if dt > 0 and state.duration > 0 then
-        travel = dt * state.rate / state.duration
-    end
-    self:_advance(layer, state, travel)
-    if not self._running or self._dead then
-        return
-    end
-    layer.prev_phase = prev
-    if not state.loop and layer.play_status == "playing" and layer.phase < 1 and self._ped ~= nil then
-        if layer.active_dict ~= nil and layer.active_clip ~= nil then
-            if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == false then
-                local name = layer.current
-                if name ~= nil then
-                    self:_emit_range(layer, state, name, layer.phase, 1)
-                end
-                if self._running and not self._dead then
-                    layer.phase = 1
+    if not waiting then
+        local travel = 0
+        if dt > 0 and state.duration > 0 then
+            travel = dt * state.rate / state.duration
+        end
+        self:_advance(layer, state, travel)
+        if not self._running or self._dead then
+            return
+        end
+        layer.prev_phase = prev
+        if not state.loop and layer.play_status == "playing" and layer.phase < 1 and self._ped ~= nil then
+            if layer.active_dict ~= nil and layer.active_clip ~= nil then
+                if anim_is_playing(self._ped, layer.active_dict, layer.active_clip) == false then
+                    local name = layer.current
+                    if name ~= nil then
+                        self:_emit_range(layer, state, name, layer.phase, 1)
+                    end
+                    if self._running and not self._dead then
+                        layer.phase = 1
+                    end
                 end
             end
+        end
+    end
+    if state.ease ~= "linear" and state.blend_in > 0 and elapsed_before < state.blend_in then
+        if self._running and not self._dead then
+            self:_sync_pose()
         end
     end
 end
@@ -1147,13 +1496,26 @@ function Graph:_match(layer: LayerRec, trans: TransRec): (boolean, { [string]: b
             return false, nil
         end
     end
+    local consume: { [string]: boolean } = {}
+    if trans.trigger ~= nil then
+        if not self:is_triggered(trans.trigger) then
+            return false, nil
+        end
+        consume[trans.trigger] = true
+    end
     if trans.unconditional then
-        return true, {}
+        return true, consume
     end
     if trans.when_fn ~= nil then
         local previous = self._observe
         self._observe = {}
-        local ok, result = pcall(trans.when_fn, self)
+        local params: any = {}
+        for key in pairs(self._params) do
+            params[key] = self:get_param(key)
+        end
+        -- Retain the original predicate's graph getters for existing callers.
+        setmetatable(params, { __index = self })
+        local ok, result = pcall(trans.when_fn, table.freeze(params), layer.elapsed)
         local observed = self._observe
         self._observe = previous
         if not ok then
@@ -1163,9 +1525,11 @@ function Graph:_match(layer: LayerRec, trans: TransRec): (boolean, { [string]: b
         if result ~= true then
             return false, nil
         end
+        for key in pairs(consume) do
+            observed[key] = true
+        end
         return true, observed
     end
-    local consume: { [string]: boolean } = {}
     for _, cond in ipairs(trans.conds) do
         local passed, trig = self:_eval_cond(cond)
         if not passed then
@@ -1239,13 +1603,18 @@ function Graph:_shutdown(allow_anims: boolean)
             end
         end
         rec.current = nil
+        rec.previous = nil
         rec.phase = 0
         rec.prev_phase = 0
         rec.applied = 0
+        rec.elapsed = 0
         rec.fired = {}
     end
     self._running = false
     self._ped = nil
+    -- Pose service cleanup is safe even when native playback is unavailable
+    -- during host shutdown. The host owns the final task teardown in that case.
+    self:_clear_pose()
     for _, item in ipairs(exits) do
         self:_invoke(item.name .. ".on_exit", item.fn, self, item.name)
     end
@@ -1255,10 +1624,6 @@ function Graph:_shutdown(allow_anims: boolean)
             if err ~= nil then
                 self:_report("stop", err)
             end
-        end
-        local err = anim_stop(ped, nil, nil, nil)
-        if err ~= nil then
-            self:_report("stop", err)
         end
     end
     self:_clear_all_triggers()
@@ -1362,11 +1727,15 @@ function Graph:set_bool(key: string, value: boolean): boolean
 end
 
 function Graph:trigger(key: string): boolean
-    if self._dead or type(key) ~= "string" then
+    if self._dead or type(key) ~= "string" or #key == 0 then
         return false
     end
     local param: ParamRec? = self._params[key]
-    if param == nil or param.kind ~= "trigger" then
+    if param == nil then
+        param = { kind = "trigger", number_value = 0, bool_value = false, trigger_value = false }
+        self._params[key] = param
+    end
+    if param.kind ~= "trigger" then
         self:_report("trigger", "not a trigger param '" .. tostring(key) .. "'")
         return false
     end
@@ -1388,7 +1757,7 @@ function Graph:reset_trigger(key: string): boolean
 end
 
 function Graph:set_ped(ped: any?): boolean
-    if self._dead or not self._running then
+    if self._dead or not self._running or self._in_tick or self._in_start or self._changing or self._shutting then
         return false
     end
     local bound, bad = normalize_ped(ped)
@@ -1400,13 +1769,10 @@ function Graph:set_ped(ped: any?): boolean
         return true
     end
     local old = self._ped
+    self:_clear_pose()
     if old ~= nil then
         for _, layer in ipairs(self._layers) do
             self:_stop_layer_clip(layer, old)
-        end
-        local err = anim_stop(old, nil, nil, nil)
-        if err ~= nil then
-            self:_report("stop", err)
         end
     end
     self._ped = bound
@@ -1422,11 +1788,12 @@ function Graph:set_ped(ped: any?): boolean
             end
         end
     end
+    self:_sync_pose()
     return true
 end
 
 function Graph:start(ped: any?): boolean
-    if self._dead or self._shutting then
+    if self._dead or self._shutting or self._in_tick or self._in_start or self._changing then
         return false
     end
     if self._base == nil then
@@ -1454,12 +1821,31 @@ function Graph:start(ped: any?): boolean
         end
         local rec: LayerRec = layer
         rec.current = nil
+        rec.previous = nil
         rec.phase = 0
         rec.fired = {}
         self:_enter(rec, rec.default_state)
     end
     self._in_start = false
-    return self._running == true and self._dead ~= true
+    local started = self._running == true and self._dead ~= true
+    if started then
+        self:_capture_param_snapshot()
+    end
+    return started
+end
+
+function Graph:_capture_param_snapshot()
+    local snap: { [string]: ParamRec } = {}
+    for key, param in pairs(self._params) do
+        local rec: ParamRec = param
+        snap[key] = {
+            kind = rec.kind,
+            number_value = rec.number_value,
+            bool_value = rec.bool_value,
+            trigger_value = rec.trigger_value,
+        }
+    end
+    self._param_snapshot = snap
 end
 
 function Graph:_tick_body(step: number)
@@ -1506,6 +1892,10 @@ function Graph:tick(dt: number?)
     if self._dead or not self._running or self._in_tick or self._in_start or self._shutting then
         return
     end
+    if self._ped ~= nil and ped_exists(self._ped) == false then
+        self:_shutdown(true)
+        return
+    end
     local step = 0
     if is_finite(dt) and (dt :: number) > 0 then
         step = if (dt :: number) > MAX_DT then MAX_DT else (dt :: number)
@@ -1525,6 +1915,153 @@ function Graph:stop()
         return
     end
     self:_shutdown(true)
+end
+
+function Graph:attach(ped: any): boolean
+    if self._dead or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local bound, bad = normalize_ped(ped)
+    if bad or bound == nil then
+        self:stop()
+        return false
+    end
+    return self:start(bound)
+end
+
+function Graph:set_param(key: string, value: any): boolean
+    if self._dead or type(key) ~= "string" or #key == 0 then
+        return false
+    end
+    if type(value) ~= "boolean" and not is_finite(value) then
+        return false
+    end
+    if self._params[key] == nil then
+        self._params[key] = {
+            kind = if type(value) == "boolean" then "boolean" else "number",
+            number_value = 0,
+            bool_value = false,
+            trigger_value = false,
+        }
+    end
+    if type(value) == "boolean" then
+        return self:set_bool(key, value)
+    end
+    return self:set_float(key, value)
+end
+
+function Graph:get_param(key: string): any
+    if self._dead or type(key) ~= "string" then
+        return nil
+    end
+    local rec: ParamRec? = self._params[key]
+    if rec == nil then
+        return nil
+    end
+    if rec.kind == "number" then
+        return rec.number_value
+    elseif rec.kind == "boolean" then
+        return rec.bool_value
+    end
+    return rec.trigger_value
+end
+
+function Graph:force_state(name: string, layer_name: string?): boolean
+    if not self:is_running() or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local layer = self:_layer(layer_name)
+    if layer == nil or type(name) ~= "string" or layer.states[name] == nil then
+        return false
+    end
+    self._changing = true
+    local ok, result = pcall(function()
+        return self:_enter(layer, name)
+    end)
+    self._changing = false
+    if not ok then
+        self:_report("force_state", result)
+    end
+    return ok and result == true
+end
+
+function Graph:cancel(layer_name: string?): boolean
+    if not self:is_running() or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local layer = self:_layer(layer_name)
+    if layer == nil then
+        return false
+    end
+    local prev = layer.previous
+    if prev == nil or prev == layer.current or layer.states[prev] == nil then
+        return false
+    end
+    self._changing = true
+    local ok, result = pcall(function()
+        return self:_enter(layer, prev)
+    end)
+    self._changing = false
+    if not ok then
+        self:_report("cancel", result)
+        return false
+    end
+    if result ~= true then
+        return false
+    end
+    -- One undo. A second cancel must not bounce back to the state we just left.
+    layer.previous = nil
+    return true
+end
+
+function Graph:restore(): boolean
+    if not self:is_running() or self._in_tick or self._in_start or self._changing or self._shutting then
+        return false
+    end
+    local snap = self._param_snapshot
+    if type(snap) ~= "table" then
+        return false
+    end
+    self._changing = true
+    local ok, result = pcall(function()
+        for key, saved in pairs(snap) do
+            local param: ParamRec? = self._params[key]
+            if param ~= nil and type(saved) == "table" and param.kind == saved.kind then
+                param.number_value = saved.number_value
+                param.bool_value = saved.bool_value
+                param.trigger_value = saved.trigger_value
+            end
+        end
+        for _, layer in ipairs(self._layers) do
+            local rec: LayerRec = layer
+            if rec.current ~= rec.default_state then
+                if not self:_enter(rec, rec.default_state) then
+                    return false
+                end
+            end
+            rec.previous = nil
+        end
+        return self._running == true and self._dead ~= true
+    end)
+    self._changing = false
+    if not ok then
+        self:_report("restore", result)
+        return false
+    end
+    return result == true
+end
+
+function Graph:current_state(): string?
+    return self:state()
+end
+
+function Graph:state_time(): number
+    local layer = self:_layer(nil)
+    return if self:is_running() and layer ~= nil then layer.elapsed else 0
+end
+
+function Graph:step(dt: number?)
+    self:tick(dt)
 end
 
 function Graph:destroy()
@@ -1619,6 +2156,8 @@ function AnimGraph.new(def: GraphDef?): any
         _in_tick = false,
         _in_start = false,
         _ped = nil,
+        _pose_ped = nil,
+        _changing = false,
         _observe = nil,
         _on_error = on_error,
         _on_event = on_event,

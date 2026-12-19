@@ -87,6 +87,8 @@ bool has_default_values(const CoreConfig& cfg) noexcept
            cfg.enable_luau_watch &&
            !cfg.enable_plugin_watch &&
            cfg.enable_overlay &&
+           cfg.overlay_defer_until_ready &&
+           cfg.overlay_init_delay_ms == vise::core::overlay_init_delay_default_ms &&
            cfg.enable_save_blob &&
            !cfg.stop_game_watchdog &&
            cfg.profiles_dir == "profiles" &&

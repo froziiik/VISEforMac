@@ -1,6 +1,9 @@
+#include "phase2_probe.hpp"
+#include "provider_session.hpp"
 #include "readable_regions.hpp"
 #include "runtime_shutdown.hpp"
 #include "stream_index.hpp"
+#include "streaming_pools.hpp"
 #include "vfs_config.hpp"
 #include "vfs_device_wrapper.hpp"
 #include "vfs_index.hpp"
@@ -13,8 +16,11 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <limits>
+#include <memory>
 #include <mutex>
+#include <optional>
 #include <type_traits>
 #include <string>
 #include <string_view>
@@ -34,6 +40,59 @@ void check(bool cond, const char* msg) {
         std::fprintf(stderr, "FAIL: %s\n", msg);
         ++g_failures;
     }
+}
+
+void test_provider_session() {
+    vise_vfs::ProviderSession session;
+    std::atomic<int> winners{0};
+    std::vector<std::thread> publishers;
+    for (int i = 0; i < 8; ++i) {
+        publishers.emplace_back([&] {
+            if (session.begin_publication()) {
+                winners.fetch_add(1);
+            }
+        });
+    }
+    for (auto& publisher : publishers) {
+        publisher.join();
+    }
+    check(winners.load() == 1, "only one publisher can start");
+    check(!session.acquire(), "prefix setup still pending");
+    session.finish_publication(true);
+    auto attributes = session.acquire();
+    std::weak_ptr<const vise_vfs::ProviderSession::LeaseToken> observer = attributes;
+    auto selected = session.acquire();
+    check(static_cast<bool>(selected), "select after publication");
+    std::thread shutdown([&] { session.stop_acquisitions(); });
+    shutdown.join();
+    check(!session.acquire(), "reject new users during shutdown");
+    check(!session.adapter_drained(), "selected provider before Open still held");
+    auto stream = selected;
+    selected.reset();
+    check(!session.adapter_drained(), "open stream holds provider");
+    std::thread close([lease = std::move(stream)]() mutable { lease.reset(); });
+    close.join();
+    check(!session.wait_for_adapter_drain(std::chrono::milliseconds(1)),
+          "attributes still in use after stream closure");
+    auto waiter = std::async(std::launch::async, [&] {
+        return session.wait_for_adapter_drain(std::chrono::seconds(2));
+    });
+    attributes.reset();
+    check(waiter.get() && session.adapter_drained(), "last attribute reader released");
+    check(observer.expired(), "drain prevents reacquisition through a weak lease");
+    check(!session.begin_publication(), "no reactivation after shutdown");
+
+    vise_vfs::ProviderSession interrupted;
+    check(interrupted.begin_publication(), "start interrupted publication");
+    interrupted.stop_acquisitions();
+    check(!interrupted.adapter_drained(), "shutdown waits for publication");
+    interrupted.finish_publication(true);
+    check(interrupted.adapter_drained() && !interrupted.acquire(), "stop wins over publish");
+
+    vise_vfs::ProviderSession failed;
+    check(failed.begin_publication(), "start failed publication");
+    failed.finish_publication(false);
+    check(!failed.acquire() && failed.adapter_drained(), "failed provider stays unavailable");
 }
 
 void test_path_normalization() {
@@ -2871,8 +2930,9 @@ void test_mrf_network_catalog() {
               json.find("\"hash\":" + std::to_string(0x84c5269eu)) != std::string::npos &&
               json.find("\"kind\":\"request\"") != std::string::npos &&
               json.find("\"state_count\":2") != std::string::npos &&
+              json.find("\"version\":19") != std::string::npos &&
               json.find("\"hash32\":" + std::to_string(0x374f036au)) != std::string::npos,
-          "catalog JSON publishes the network name hash, request signal, and state count");
+          "catalog JSON publishes the network version, name hash, request signal, and state count");
 
     bool saw_empty = false;
     for (const auto& entry : catalog.entries()) {
@@ -2883,9 +2943,10 @@ void test_mrf_network_catalog() {
         saw_empty = one.find("\"signal_count\":0") != std::string::npos &&
                     one.find("\"signals\":[]") != std::string::npos &&
                     one.find("state_count") == std::string::npos &&
+                    one.find("\"version\":19") != std::string::npos &&
                     one.find("\"name_hash\":17") != std::string::npos;
     }
-    check(saw_empty, "a graph with no StateMachine omits state_count and still lists zero signals");
+    check(saw_empty, "a graph with no StateMachine omits state_count, keeps version 19, and still lists zero signals");
 
     AnimStreamCatalog typed_catalog;
     const auto type_path = root / "typed.mrf";
@@ -3031,9 +3092,260 @@ void test_stream_path_and_map_guardrails() {
     std::filesystem::remove_all(root, ec);
 }
 
+void test_phase2_probe() {
+    using namespace vise_vfs;
+    struct Directory {
+        std::filesystem::path file;
+        int closes = 0;
+        bool selected = true;
+        Directory* select(std::string_view path) noexcept {
+            return selected && path == "visetest:/probe.bin" ? this : nullptr;
+        }
+        Directory* provider() noexcept { return this; }
+        bool regular(Directory*, const char*) noexcept {
+            std::error_code ec;
+            return std::filesystem::is_regular_file(file, ec);
+        }
+        std::optional<FILE*> open(Directory*, const char*) noexcept {
+            FILE* handle = nullptr;
+#if defined(_MSC_VER)
+            if (_wfopen_s(&handle, file.c_str(), L"rb") != 0) {
+                return std::nullopt;
+            }
+#else
+            handle = std::fopen(file.c_str(), "rb");
+            if (handle == nullptr) {
+                return std::nullopt;
+            }
+#endif
+            return handle;
+        }
+        int read(Directory*, FILE* handle, char* dst, std::size_t) noexcept {
+            const auto n = std::fread(dst, 1, 3, handle);
+            return std::ferror(handle) ? -1 : static_cast<int>(n);
+        }
+        bool close(Directory*, FILE* handle) noexcept {
+            ++closes;
+            return std::fclose(handle) == 0;
+        }
+    };
+    const auto root = std::filesystem::temp_directory_path() /
+                      ("vise-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    if (!std::filesystem::create_directory(root)) {
+        check(false, "private directory");
+        return;
+    }
+    Directory backend{root / "probe.bin", 0, true};
+    const std::string bytes("VISE\0probe", 10);
+    std::ofstream(backend.file, std::ios::binary).write(bytes.data(), 10);
+    ProviderSession session;
+    check(session.begin_publication(), "fixture publication");
+    session.finish_publication(true);
+    using Probe = Phase2Probe<Directory>;
+    Probe probe{session, backend, bytes};
+    Probe::dispatch(&probe, 1);
+    check(probe.result.load() == ProbeResult::pending, "ignore other phases");
+    Probe::dispatch(&probe, 2);
+    Probe::dispatch(&probe, 2);
+    check(probe.result.load() == ProbeResult::passed && backend.closes == 1,
+          "one exact read across short chunks");
+    Probe mismatch{session, backend, std::string("VISE")};
+    Probe::dispatch(&mismatch, 2);
+    check(mismatch.result.load() == ProbeResult::content && backend.closes == 2,
+          "reject trailing data and close");
+    backend.selected = false;
+    Probe missing{session, backend, bytes};
+    Probe::dispatch(&missing, 2);
+    check(missing.result.load() == ProbeResult::selection && backend.closes == 2,
+          "reject missing provider");
+    session.stop_acquisitions();
+    std::filesystem::remove(backend.file);
+    std::filesystem::remove(root);
+}
+
+void test_streaming_pool_headroom() {
+    using namespace vise_vfs;
+
+    struct Spec {
+        uint32_t type_id = 0u;
+        uint32_t base_index = 0u;
+        uint32_t pool_id = 0u;
+        uint32_t capacity = 0u;
+        uint32_t capacity_copy = 0u;
+        uint32_t used = 0u;
+        uint32_t stride = 0u;
+        const char* name = "";
+        const char* ext = "";
+    };
+
+    const auto make_header = [](const Spec& spec) {
+        std::array<uint8_t, kStreamingModuleHeaderSize> raw{};
+        const auto put_u32 = [&](std::size_t offset, uint32_t value) {
+            raw[offset] = static_cast<uint8_t>(value & 0xFFu);
+            raw[offset + 1u] = static_cast<uint8_t>((value >> 8) & 0xFFu);
+            raw[offset + 2u] = static_cast<uint8_t>((value >> 16) & 0xFFu);
+            raw[offset + 3u] = static_cast<uint8_t>((value >> 24) & 0xFFu);
+        };
+        put_u32(0x08u, spec.base_index);
+        put_u32(0x0Cu, spec.pool_id);
+        put_u32(0x10u, spec.capacity);
+        put_u32(0x30u, spec.type_id);
+        put_u32(0x40u, spec.stride);
+        put_u32(0x44u, spec.capacity_copy);
+        put_u32(0x48u, spec.used);
+        if (spec.name != nullptr) {
+            for (std::size_t i = 0u; spec.name[i] != '\0' && i < 19u; ++i) {
+                raw[0x18u + i] = static_cast<uint8_t>(spec.name[i]);
+            }
+        }
+        if (spec.ext != nullptr) {
+            for (std::size_t i = 0u; spec.ext[i] != '\0' && i < 15u; ++i) {
+                raw[0x70u + i] = static_cast<uint8_t>(spec.ext[i]);
+            }
+        }
+        return raw;
+    };
+
+    const auto expect_pool = [&](const Spec& spec, const char* label) {
+        const auto raw = make_header(spec);
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), spec.type_id);
+        check(parsed.has_value(), label);
+        if (!parsed.has_value()) {
+            return;
+        }
+        check(parsed->type_id == spec.type_id && parsed->base_index == spec.base_index &&
+                  parsed->pool_id == spec.pool_id && parsed->capacity == spec.capacity &&
+                  parsed->used == spec.used &&
+                  parsed->free_slots == spec.capacity - spec.used &&
+                  parsed->stride == spec.stride && parsed->name == spec.name &&
+                  parsed->ext == spec.ext,
+              label);
+    };
+
+    expect_pool({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"},
+                "MapTypesStore ztyp header parses with 1192 free");
+    expect_pool({3u, 247753u, 5u, 64600u, 64600u, 55488u, 8u, "FragmentStore", "zft"},
+                "FragmentStore zft header parses with 9112 free");
+    expect_pool({64u, 1165340u, 33u, 800u, 800u, 443u, 16u, "NetworkDefStore", "mrf"},
+                "NetworkDefStore mrf header parses with 357 free");
+
+    const auto reject = [&](const Spec& spec, uint32_t expected, std::size_t size, const char* label) {
+        const auto raw = make_header(spec);
+        check(!parse_streaming_module_header(raw.data(), size, expected).has_value(), label);
+    };
+
+    reject({0u, 1u, 1u, 12005u, 28u, 1u, 8u, "Archive", "ztyp"}, 0u, kStreamingModuleHeaderSize,
+           "Archive-style +0x10 != +0x44 is rejected");
+    reject({79u, 1u, 1u, 33952u, 24480u, 1u, 8u, "NavMeshes", "ztyp"}, 79u, kStreamingModuleHeaderSize,
+           "NavMeshes-style +0x10 != +0x44 is rejected");
+    reject({100u, 1u, 1u, 33696u, 13u, 1u, 8u, "SpatialNav", "ztyp"}, 100u, kStreamingModuleHeaderSize,
+           "SpatialNav-style +0x10 != +0x44 is rejected");
+
+    reject({74u, 748275u, 19u, 7500u, 7500u, 7501u, 16u, "MapTypesStore", "ztyp"}, 74u,
+           kStreamingModuleHeaderSize, "used > capacity is rejected");
+    reject({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"}, 73u,
+           kStreamingModuleHeaderSize, "type_id != expected table index is rejected");
+
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        raw[0x70u] = 0xE9u;
+        check(!parse_streaming_module_header(raw.data(), raw.size(), 74u).has_value(),
+              "non-ASCII extension is rejected");
+    }
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        check(!parse_streaming_module_header(raw.data(), kStreamingModuleHeaderSize - 1u, 74u).has_value(),
+              "truncated module header is rejected");
+        check(!parse_streaming_module_header(nullptr, kStreamingModuleHeaderSize, 74u).has_value(),
+              "null module header is rejected");
+        check(!parse_streaming_module_header(nullptr, 0u, 74u).has_value(),
+              "null empty module header is rejected");
+    }
+    {
+        auto raw = make_header({74u, 748275u, 19u, 7500u, 7500u, 6308u, 16u, "MapTypesStore", "ztyp"});
+        raw[0x18u] = 0x90u;
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), 74u);
+        check(parsed.has_value() && parsed->name.empty() && parsed->ext == "ztyp" &&
+                  parsed->free_slots == 1192u,
+              "non-ASCII inline name falls back to empty and keeps the extension");
+    }
+    {
+        Spec full = {74u, 1u, 1u, 2000000u, 2000000u, 2000000u, 4096u, "Edge", "ztyp"};
+        const auto raw = make_header(full);
+        const auto parsed = parse_streaming_module_header(raw.data(), raw.size(), 74u);
+        check(parsed.has_value() && parsed->free_slots == 0u && parsed->stride == 4096u,
+              "capacity 2000000, stride 4096, and used == capacity are accepted");
+        full.stride = 0u;
+        const auto zero_stride = make_header(full);
+        check(!parse_streaming_module_header(zero_stride.data(), zero_stride.size(), 74u).has_value(),
+              "stride 0 is rejected");
+        full.stride = 4097u;
+        const auto wide = make_header(full);
+        check(!parse_streaming_module_header(wide.data(), wide.size(), 74u).has_value(),
+              "stride above 4096 is rejected");
+        full.stride = 16u;
+        full.capacity = 0u;
+        full.capacity_copy = 0u;
+        full.used = 0u;
+        const auto zero_cap = make_header(full);
+        check(!parse_streaming_module_header(zero_cap.data(), zero_cap.size(), 74u).has_value(),
+              "capacity 0 is rejected");
+    }
+
+    std::vector<StreamingPoolEntry> live;
+    const auto push = [&](const char* ext, uint32_t capacity, uint32_t used) {
+        StreamingPoolEntry entry;
+        entry.ext = ext;
+        entry.capacity = capacity;
+        entry.used = used;
+        entry.free_slots = capacity - used;
+        live.push_back(std::move(entry));
+    };
+    push("zmt", 57000u, 47627u);
+    push("zmap", 187000u, 166070u);
+    push("mrf", 800u, 443u);
+    push("zcd", 85000u, 62385u);
+    push("ztd", 9000u, 2481u);
+    push("zdr", 172000u, 167897u);
+    push("zft", 64600u, 55488u);
+    push("ztyp", 7500u, 6308u);
+    push("zfd", 13u, 11u);
+    const std::string summary = format_addon_pool_headroom_summary(live);
+    check(summary ==
+              "ztyp=1192/7500 free, zft=9112/64600 free, zdr=4103/172000 free, "
+              "ztd=6519/9000 free, zcd=22615/85000 free, mrf=357/800 free, "
+              "zmap=20930/187000 free, zmt=9373/57000 free",
+          "addon headroom summary uses the fixed extension order and skips zfd");
+
+    std::vector<StreamingPoolEntry> low;
+    const auto push_low = [&](const char* ext, uint32_t capacity, uint32_t free_slots) {
+        StreamingPoolEntry entry;
+        entry.ext = ext;
+        entry.capacity = capacity;
+        entry.used = capacity - free_slots;
+        entry.free_slots = free_slots;
+        low.push_back(std::move(entry));
+    };
+    push_low("zft", 64600u, 65u);
+    push_low("ztyp", 7500u, 64u);
+    push_low("mrf", 800u, 0u);
+    const std::string low_summary = format_addon_pool_headroom_summary(low);
+    check(low_summary == "ztyp=64/7500 free [LOW], zft=65/64600 free, mrf=0/800 free [LOW]",
+          "free_slots <= 64 tags that pool [LOW] and 65 stays untagged");
+    check(format_addon_pool_headroom_summary({}).empty(), "empty pool list formats as an empty line");
+    StreamingPoolEntry untracked;
+    untracked.ext = "zfd";
+    untracked.capacity = 13u;
+    untracked.free_slots = 2u;
+    check(format_addon_pool_headroom_summary({untracked}).empty(),
+          "untracked extensions do not appear in the addon headroom line");
+}
+
 } // namespace
 
 int main() {
+    test_phase2_probe();
+    test_provider_session();
     test_path_normalization();
     test_config_parser();
     test_directory_scan_and_hot_rescan();
@@ -3053,6 +3365,7 @@ int main() {
     test_animation_preflight_and_catalog();
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
+    test_streaming_pool_headroom();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);

@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 
 namespace vise::core {
 namespace {
@@ -101,6 +102,55 @@ bool call_handler(const PedSpawnNative& native, const char* step, void* handler,
 }
 
 } // namespace
+
+int32_t decode_title_tls_load(const uint8_t* load, uintptr_t at, uintptr_t& out_thunk) noexcept
+{
+    out_thunk = 0u;
+    if (!load)
+        return -1;
+    constexpr uint8_t original[title_tls_load_size]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    if (std::memcmp(load, original, sizeof(original)) == 0)
+        return 0;
+    if (load[0] != 0xE8 || load[5] != 0x0F || load[6] != 0x1F || load[7] != 0x40 || load[8] != 0x00)
+        return -1;
+    int32_t rel = 0;
+    std::memcpy(&rel, load + 1, sizeof(rel));
+    out_thunk = at + 5u + static_cast<uintptr_t>(static_cast<intptr_t>(rel));
+    return 1;
+}
+
+int32_t decode_title_tls_thunk(const uint8_t* thunk) noexcept
+{
+    if (!thunk)
+        return -1;
+    constexpr uint8_t head[12]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80};
+    if (std::memcmp(thunk, head, sizeof(head)) != 0 || thunk[16] != 0xC3)
+        return -1;
+    uint32_t disp = 0u;
+    std::memcpy(&disp, thunk + sizeof(head), sizeof(disp));
+    if (disp % 8u != 0u || disp / 8u >= 128u)
+        return -1;
+    return static_cast<int32_t>(disp / 8u);
+}
+
+int32_t classify_title_tls_load(const uint8_t* load, uintptr_t at,
+                                const uint8_t* thunk_bytes) noexcept
+{
+    if (!load)
+        return kTitleTlsUnread;
+    uintptr_t thunk = 0u;
+    // Address 0 is not a thunk. Anything that is not a real redirect keeps the
+    // PE `_tls_index`.
+    if (decode_title_tls_load(load, at, thunk) != 1 || thunk == 0u)
+        return kTitleTlsNotRedirect;
+    // The call was rewritten, but the thunk page was not readable yet. The
+    // caller must look again; treating that as "not a redirect" would keep
+    // the zeroed PE index and refuse every later spawn.
+    if (!thunk_bytes)
+        return kTitleTlsUnread;
+    const int32_t slot = decode_title_tls_thunk(thunk_bytes);
+    return slot >= 0 ? slot : kTitleTlsNotRedirect;
+}
 
 void collect_ped_tasks(PedSpawnNative& native) noexcept
 {

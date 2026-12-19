@@ -86,5 +86,24 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
         set_tests_properties(vise.adapter.linux_core_boot PROPERTIES
             ENVIRONMENT "VISE_LINUX_DISABLE=1"
             TIMEOUT 15)
+
+        add_executable(vise_linux_deferred_worker_test
+            tests/linux_deferred_worker_test.cpp
+        )
+        add_dependencies(vise_linux_deferred_worker_test vise_linux_core_preload)
+        target_include_directories(vise_linux_deferred_worker_test PRIVATE
+            "${PROJECT_SOURCE_DIR}/core/include"
+            "${PROJECT_SOURCE_DIR}/sdk/include"
+        )
+        target_link_libraries(vise_linux_deferred_worker_test PRIVATE
+            ${CMAKE_DL_LIBS}
+            Threads::Threads
+        )
+        target_compile_features(vise_linux_deferred_worker_test PRIVATE cxx_std_20)
+        target_compile_options(vise_linux_deferred_worker_test PRIVATE -Wall -Wextra -Wpedantic)
+
+        add_test(NAME vise.adapter.linux_deferred_worker
+            COMMAND vise_linux_deferred_worker_test "$<TARGET_FILE:vise_linux_core_preload>")
+        set_tests_properties(vise.adapter.linux_deferred_worker PROPERTIES TIMEOUT 30)
     endif()
 endif()

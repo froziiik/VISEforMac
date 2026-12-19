@@ -77,12 +77,13 @@ void test_prologues_and_tamper_rejection()
 {
     using namespace vise::core;
 
-    const std::array<std::array<uint8_t, 16>, 5> verified_prologues = {
+    const std::array<std::array<uint8_t, 16>, 6> verified_prologues = {
         kItemDbCreateCollectionImplPrologue,
         kItemDbCreateCollectionHandlerPrologue,
         kItemDbCreateCollectionFillPrologue,
         kItemDbIsItemBlockedHandlerPrologue,
         kItemDbCollectionSlotReaderPrologue,
+        kItemDbGetItemShopCostHandlerPrologue,
     };
 
     for (const auto& expected : verified_prologues) {
@@ -112,6 +113,20 @@ void test_prologues_and_tamper_rejection()
     // Cross-checking distinct prologues must not match
     CHECK(!shop_catalog_prologue_matches(kItemDbCreateCollectionImplPrologue.data(),
                                          kItemDbIsItemBlockedHandlerPrologue));
+
+    // Live probe of 0x03E8DA70: push rsi; push rdi; sub rsp, 0x38; cmp dword [rcx+0x10], 0
+    constexpr uint8_t kShopCostProbe[16] = {
+        0x56u, 0x57u, 0x48u, 0x83u, 0xECu, 0x38u, 0x83u, 0x79u,
+        0x10u, 0x00u, 0x48u, 0x89u, 0xCEu, 0x78u, 0x4Eu, 0x48u
+    };
+    CHECK(kItemDbGetItemShopCostHandlerRva == 0x03E8DA70u);
+    CHECK(std::memcmp(kItemDbGetItemShopCostHandlerPrologue.data(), kShopCostProbe, 16u) == 0);
+    CHECK(kItemDbGetItemShopCostHandlerPrologue[6] == 0x83u);
+    CHECK(kItemDbGetItemShopCostHandlerPrologue[7] == 0x79u);
+    CHECK(kItemDbGetItemShopCostHandlerPrologue[8] == 0x10u);
+    CHECK(kItemDbGetItemShopCostHandlerPrologue[9] == 0x00u);
+    CHECK(kItemDbShopCostPriceOffset == 0xFFFFFFFFu);
+    CHECK(!shop_cost_price_store_enabled());
 }
 
 // ---------------------------------------------------------------------------
@@ -342,6 +357,37 @@ void test_force_unlock_and_price_override()
     CHECK(mgr.clear_owner(20u) == 1u);
     CHECK(!mgr.is_force_unlocked(0x44440001u));
     CHECK(mgr.get_price_override(0x44440001u) == -1);
+
+    int32_t looked = 77;
+    CHECK(!mgr.lookup_price_override(0u, looked));
+    CHECK(looked == 77);
+    CHECK(!mgr.lookup_price_override(0x44440001u, looked));
+    CHECK(looked == 77);
+
+    // 0 is a real override. A later -1 update does not hide an earlier price.
+    CHECK(mgr.add_item({0x44440001u, 10u, 0u, 5, true, 0u}) == VISE_OK);
+    CHECK(mgr.add_item({0x44440001u, 30u, 0u, 0, false, 0u}) == VISE_OK);
+    CHECK(mgr.lookup_price_override(0x44440001u, looked));
+    CHECK(looked == 0);
+    CHECK(mgr.get_price_override(0x44440001u) == 0);
+    CHECK(mgr.add_item({0x44440001u, 30u, 0u, -1, false, 0u}) == VISE_OK);
+    CHECK(mgr.lookup_price_override(0x44440001u, looked));
+    CHECK(looked == 5);
+    CHECK(mgr.remove_item(10u, 0x44440001u) == VISE_OK);
+    looked = 77;
+    CHECK(!mgr.lookup_price_override(0x44440001u, looked));
+    CHECK(looked == 77);
+    CHECK(mgr.get_price_override(0x44440001u) == -1);
+
+    // A negative other than the stored stock sentinel is not an override.
+    CHECK(mgr.add_item({0x44440002u, 10u, 0u, -5, true, 0u}) == VISE_OK);
+    looked = 41;
+    CHECK(!mgr.lookup_price_override(0x44440002u, looked));
+    CHECK(looked == 41);
+    CHECK(mgr.clear_owner(10u) == 1u);
+    CHECK(mgr.clear_owner(30u) == 1u);
+    CHECK(!mgr.lookup_price_override(0x44440002u, looked));
+    CHECK(looked == 41);
 }
 
 // ---------------------------------------------------------------------------
@@ -480,6 +526,21 @@ void test_c_abi_vtable()
     CHECK(api->clear_owner(nullptr, 1u) == 0u);
     CHECK(api->is_available(nullptr) == 0);
     CHECK(api->get_observed_count(nullptr) == 0u);
+    CHECK(api->observed_collections != nullptr);
+    uint32_t snap_count = 9u;
+    CHECK(api->observed_collections(nullptr, nullptr, 0u, &snap_count) == VISE_ERR_INVALID_ARG);
+    CHECK(snap_count == 9u);
+    CHECK(api->observed_collections(api->ctx, nullptr, 0u, nullptr) == VISE_ERR_INVALID_ARG);
+
+    constexpr auto kBaseBytes =
+        static_cast<uint32_t>(offsetof(vise_shop_catalog_api_v1, observed_collections));
+    constexpr auto kSnapshotBytes = static_cast<uint32_t>(
+        kBaseBytes + sizeof(vise_shop_catalog_api_v1::observed_collections));
+    vise_shop_catalog_api_v1 legacy = *api;
+    legacy.size = kBaseBytes;
+    CHECK(legacy.size < sizeof(vise_shop_catalog_api_v1));
+    CHECK(legacy.size < kSnapshotBytes);
+    CHECK(legacy.get_observed_count(legacy.ctx) == 0u);
 
     vise_shop_item_v1 bad_size{};
     bad_size.size = 4u;
@@ -508,8 +569,107 @@ void test_c_abi_vtable()
     CHECK(mgr.item_count() == 0u);
 }
 
+void fill_observed_record(vise_shop_observed_collection_v1& record)
+{
+    record = vise_shop_observed_collection_v1{};
+    record.size = static_cast<uint32_t>(sizeof(record));
+    record.collection_id = 0xDEADBEEFu;
+}
+
 // ---------------------------------------------------------------------------
-// 9. Thread-safety smoke test
+// 9. Observed-collection snapshot and lookup_price_override
+// ---------------------------------------------------------------------------
+void test_observed_snapshot_and_price_lookup()
+{
+    using namespace vise::core;
+
+    ShopCatalogManager mgr;
+    const vise_shop_catalog_api_v1* api = mgr.api();
+    uint32_t count = 7u;
+    CHECK(api->observed_collections(api->ctx, nullptr, 0u, &count) == VISE_OK);
+    CHECK(count == 0u);
+    CHECK(api->observed_collections(api->ctx, nullptr, 1u, &count) == VISE_ERR_INVALID_ARG);
+    CHECK(count == 0u);
+
+    std::array<uint8_t, kItemDbFilterBytesSize> filter{};
+    filter[0] = 0x11u;
+    filter[3] = 0xABu;
+    filter[47] = 0x22u;
+    const uint32_t samples[3] = {0xA1u, 0xA2u, 0xA3u};
+    mgr.record_observed_collection(1u, filter.data(), 4u, samples, 3u, 0x15u);
+    mgr.record_observed_collection(3u, nullptr, 0u, nullptr, 0u, 0u);
+
+    std::array<vise_shop_observed_collection_v1, 4> out{};
+    for (auto& record : out)
+        fill_observed_record(record);
+    count = 7u;
+    CHECK(api->observed_collections(api->ctx, out.data(), 4u, &count) == VISE_OK);
+    CHECK(count == 2u);
+    CHECK(out[0].collection_id == 1u);
+    CHECK(out[0].filter_hash == 0x15u);
+    CHECK(out[0].item_count == 4u);
+    CHECK(out[0].sample_count == 3u);
+    CHECK(out[0].sequence == 1u);
+    CHECK(out[0].reserved0 == 0u);
+    CHECK(out[0].filter_bytes[0] == 0x11u);
+    CHECK(out[0].filter_bytes[3] == 0xABu);
+    CHECK(out[0].filter_bytes[47] == 0x22u);
+    CHECK(out[0].sample_hashes[0] == 0xA1u);
+    CHECK(out[0].sample_hashes[1] == 0xA2u);
+    CHECK(out[0].sample_hashes[2] == 0xA3u);
+    CHECK(out[0].sample_hashes[3] == 0u);
+    CHECK(out[1].collection_id == 3u);
+    CHECK(out[1].filter_hash == 0u);
+    CHECK(out[1].item_count == 0u);
+    CHECK(out[1].sample_count == 0u);
+    CHECK(out[1].sequence == 2u);
+    CHECK(out[1].filter_bytes[0] == 0u);
+    CHECK(out[1].sample_hashes[0] == 0u);
+    CHECK(out[2].collection_id == 0xDEADBEEFu);
+
+    for (auto& record : out)
+        fill_observed_record(record);
+    count = 7u;
+    CHECK(api->observed_collections(api->ctx, out.data(), 1u, &count) == VISE_OK);
+    CHECK(count == 1u);
+    CHECK(out[0].sequence == 2u);
+    CHECK(out[0].collection_id == 3u);
+    CHECK(out[1].collection_id == 0xDEADBEEFu);
+
+    out[0].size = 4u;
+    out[1].size = static_cast<uint32_t>(sizeof(out[1]));
+    count = 0xFFFFFFFFu;
+    CHECK(api->observed_collections(api->ctx, out.data(), 2u, &count) == VISE_ERR_ABI_MISMATCH);
+    CHECK(count == 0xFFFFFFFFu);
+    CHECK(out[1].collection_id == 0xDEADBEEFu);
+
+    for (uint32_t i = 3u; i <= 20u; ++i) {
+        mgr.record_observed_collection(i % kItemDbCollectionSlotCount, nullptr,
+                                       static_cast<uint16_t>(i), nullptr, 0u, i);
+    }
+    std::array<vise_shop_observed_collection_v1, VISE_SHOP_OBSERVED_MAX> window{};
+    for (auto& record : window)
+        fill_observed_record(record);
+    count = 0u;
+    CHECK(api->observed_collections(api->ctx, window.data(), 100u, &count) == VISE_OK);
+    CHECK(count == VISE_SHOP_OBSERVED_MAX);
+    CHECK(window[0].sequence == 5u);
+    CHECK(window[15].sequence == 20u);
+    CHECK(window[15].collection_id == (20u % kItemDbCollectionSlotCount));
+    CHECK(window[15].item_count == 20u);
+    CHECK(window[15].filter_hash == 20u);
+
+    mgr.clear_all();
+    count = 4u;
+    CHECK(api->observed_collections(api->ctx, window.data(), 16u, &count) == VISE_OK);
+    CHECK(count == 0u);
+    int32_t price = 9;
+    CHECK(!mgr.lookup_price_override(0x44440001u, price));
+    CHECK(price == 9);
+}
+
+// ---------------------------------------------------------------------------
+// 10. Thread-safety smoke test
 // ---------------------------------------------------------------------------
 void test_concurrent_access()
 {
@@ -525,8 +685,14 @@ void test_concurrent_access()
                 const uint32_t hash = static_cast<uint32_t>((t << 24u) | i);
                 (void)mgr.add_item({hash, t, 0u, static_cast<int32_t>(i * 10u), true, 0u});
                 (void)mgr.is_force_unlocked(hash);
+                int32_t price = -1;
+                (void)mgr.lookup_price_override(hash, price);
                 mgr.record_observed_collection(i % kItemDbCollectionSlotCount, nullptr, 4u, nullptr, 0u, i);
                 (void)mgr.observed_count();
+                vise_shop_observed_collection_v1 row{};
+                row.size = static_cast<uint32_t>(sizeof(row));
+                uint32_t snap = 0u;
+                (void)mgr.copy_observed_collections(&row, 1u, &snap);
             }
         });
     }
@@ -556,6 +722,7 @@ int main()
     test_observed_collection_ring_buffer();
     test_capacity_and_boundary_guards();
     test_c_abi_vtable();
+    test_observed_snapshot_and_price_lookup();
     test_concurrent_access();
 
     if (g_failures != 0) {

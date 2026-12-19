@@ -8,6 +8,9 @@
 
 #include <vise/dx12_hook_discovery.hpp>
 #include <vise/dx12_imgui_overlay.hpp>
+#include <vise/overlay_boot_gate.hpp>
+
+#include "overlay_boot_wait.hpp"
 
 #include <imgui.h>
 
@@ -773,49 +776,66 @@ bool OverlayDx12::start(MenuUi* ui,
     }
     overlay_->set_visible(true);
 
-    const auto install = [this, cfg]() {
-        // MenuUi owns visibility. Its renderer runs with the DX12 toggle keys disabled.
-        if (FAILED(overlay_->install_auto_hook(cfg)))
-            return false;
-        running_.store(true, std::memory_order_release);
-        return true;
-    };
     const auto discard = [this]() {
         ui_->set_feedback_callback({});
         ui_ = nullptr;
         overlay_.reset();
     };
 
-    if (vise::core::dx12_overlay_ready()) {
-        if (install())
-            return true;
-    } else {
-        install_pending_.store(true, std::memory_order_release);
-        try {
-            installer_ = std::jthread([this, install, discard, failed = std::move(on_install_failed)](
-                                          std::stop_token stop) {
-                bool installed = false;
+    // Never call D3D12CreateDevice on the plugin-init thread. VODKA has a
+    // visible window and D3D12Core loaded while boot shaders are still
+    // compiling, and a synchronous probe deadlocks nvwgf2umx. The installer
+    // waits for the first script tick plus the settle window, then retries a
+    // transient E_OUTOFMEMORY instead of giving up.
+    install_pending_.store(true, std::memory_order_release);
+    try {
+        installer_ = std::jthread([this, cfg, discard, failed = std::move(on_install_failed)](
+                                      std::stop_token stop) {
+            OverlayBootWait boot = OverlayBootWait::capture();
+            bool installed = false;
+            try {
+                while (!stop.stop_requested()) {
+                    if (!boot.settled() || !vise::core::dx12_overlay_ready()) {
+                        Sleep(50);
+                        continue;
+                    }
+                    const HRESULT hr = overlay_->install_auto_hook(cfg);
+                    if (SUCCEEDED(hr)) {
+                        running_.store(true, std::memory_order_release);
+                        installed = true;
+                        break;
+                    }
+                    if (vise::core::overlay_device_failure_is_transient(
+                            static_cast<std::uint32_t>(hr))) {
+                        std::uint32_t slept = 0u;
+                        while (slept < vise::core::overlay_probe_retry_ms &&
+                               !stop.stop_requested()) {
+                            const std::uint32_t remain = vise::core::overlay_probe_retry_ms - slept;
+                            const std::uint32_t slice = remain < 50u ? remain : 50u;
+                            Sleep(static_cast<DWORD>(slice));
+                            slept += slice;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+            } catch (...) {
+            }
+            install_pending_.store(false, std::memory_order_release);
+            if (installed || stop.stop_requested())
+                return;
+
+            discard();
+            if (!stop.stop_requested() && failed) {
                 try {
-                    if (vise::core::wait_for_dx12_overlay_ready(stop))
-                        installed = install();
+                    failed();
                 } catch (...) {
                 }
-                install_pending_.store(false, std::memory_order_release);
-                if (installed || stop.stop_requested())
-                    return;
-
-                discard();
-                if (!stop.stop_requested() && failed) {
-                    try {
-                        failed();
-                    } catch (...) {
-                    }
-                }
-            });
-            return true;
-        } catch (...) {
-            install_pending_.store(false, std::memory_order_release);
-        }
+            }
+        });
+        return true;
+    } catch (...) {
+        install_pending_.store(false, std::memory_order_release);
     }
 
     discard();
@@ -875,10 +895,10 @@ void OverlayDx12::render() {
 
     ImGuiIO& io = ImGui::GetIO();
 
-    // Rasterise the glyphs at the density the draw data is scaled by, so 17/30 px
-    // text stays sharp when the UI fills a larger swap chain. The swap-chain size
-    // is only known once a frame has presented, so this waits for it (and reloads
-    // if it changes, e.g. after a resize).
+    // Rasterise body glyphs at the density the draw data is scaled by. The banner
+    // title is built at 72px (ASCII wordmark) so VISE stays sharp when the UI
+    // scale paints it at 50-75px. The swap-chain size is only known once a frame
+    // has presented, so this waits for it (and reloads if it changes).
     const auto font_stats = overlay_->stats();
     if (font_stats.width > 0u && font_stats.height > 0u && io.DisplaySize.y > 1.0f) {
         float density = static_cast<float>(font_stats.height) / io.DisplaySize.y;
@@ -890,7 +910,7 @@ void OverlayDx12::render() {
         if (std::fabs(density - font_density_) > 0.01f) {
             const auto body = overlay_->load_font("LiberationSans-Regular.ttf", 17.0f, density);
             const auto bold = overlay_->load_font("LiberationSans-Bold.ttf", 17.0f, density);
-            const auto title = overlay_->load_font("LiberationSans-Bold.ttf", 30.0f, density);
+            const auto title = overlay_->load_font("LiberationSans-Bold.ttf", 72.0f, density);
             if (body != 0u) {
                 font_body_ = body;
             }

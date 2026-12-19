@@ -6,6 +6,47 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ---
 
+## [Unreleased]
+
+- **Planned (`vise-menu` Vehicle Cannon follow-up):** preload selected cannon vehicle model ahead of firing and add configurable aim pitch/height & launch style controls.
+
+### Added
+
+- **Phone rows without their section header (`core/`, `plugins/luau/`):** `vise.gameui.phone.label_rows(hash, true, false)` (C `phone_label_rows(hash, 2)`) shows the first plug-in row while keeping its section header hidden, so a script's row sits right under the stock rows with no blank header gap. `label_rows(hash, true)` (header shown) is unchanged.
+
+## [0.9.0] - 2026-12-19
+
+Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
+
+### Added
+
+- **ABI 1.10 HUD Gradients, Clip Rects & RGBA Canvas (`sdk/include/vise.h`, `core/src/dx12_imgui_overlay.cpp`, #340):** bumps `VISE_ABI_MINOR` to `10` (strictly append-only, backward-compatible with ABI 1.0–1.9 plugins) and exposes `draw_rect_gradient` (`VISE_GRADIENT_HORIZONTAL` / `VISE_GRADIENT_VERTICAL`), `push_clip_rect` / `pop_clip_rect`, and `create_canvas` / `update_canvas` / `draw_canvas` / `destroy_canvas` on `vise_draw_api_v1`.
+- **Game Text Overrides & Phone Select Watch (`core/`, `plugins/luau/`, #341):** adds `vise.gameui.text_override(hash, text)` (C `text_override`) to replace stock title text hashes until `text_clear` or unload, plus `vise.gameui.phone.select_watch(hash, on?)` / `select_poll(hash)` (C `phone_select_watch` / `phone_select_poll`) so stock phone screens like Settings can act as native mod menus.
+- **ViceHook `v0.15.0` / `v0.16.0` / `v0.17.0` ABI Parity & Kerosene `v0.13.5-alpha` (`compat/vicehook/`, `packaging/kerosene.json`, `scripts/Install-VISE.cmd`, `scripts/vise-manage.py`):** expands `ViceHook.dll` to **152 exports**, adding custom fonts & animated GIF playback (`createFont`, `getTextWidthFont`, `getImageInfo`, `drawImageFrame`), runtime text label overrides (`textLabelSet`, `textLabelClear`, `textLabelGet`), HUD choice prompts (`hudPromptFor`), spatial audio movement (`audioMove`), `createTexture("game-picture:<name>")`, colored map markers (`mapMarkerColour` / `VH_MARKER_COLOUR_*`), and `gameImageSet`. Updates the offline bundled Kerosene to `v0.13.5-alpha`, neutralizes conflicting `auto` extra hotkeys to `none`, and forces `update_check=0` so Kerosene's out-of-date nag never interrupts gameplay.
+- **Runtime Texture Addition Plugin (`plugins/vise-textures/`, `scripts/stream-texture/`, #331):** adds `vise-textures.asi` and `dgtex.py` to add custom textures into game pools at runtime without repacking `.rpf` archives (with SEH guards, 1 GiB cap, and portable Windows/Linux pool-path parsing).
+- **Weapon-Wheel Item Registration (`core/`, `plugins/luau/`):** `vise.item.register_wheel_item` clones a 1.0.2.1 wheel row (items `0x0ABB9AA8+0x18`, extras `+0x30`, records `0x0ABB75A0+0x58`, looks `+0x110`; layout from stinkysmegma) into VISE-owned buffers and publishes a `VISE_WHEEL_*` text label for a custom name (`is_registered`, `list_registered`, `is_available`). Stock rows are untouched and headers restore cleanly on shutdown.
+- **Callable Custom Phone Contacts (`core/`, `plugins/luau/`, #333):** adds `vise.gameui.phone.contact_{add,remove,clear,poll,choose}` with Call interception and `UiCallScreen` handoff.
+- **`VISE::_SET_ENTITY_CAN_BREAK` (`core/`, #323):** `"h,b->i32"` keeps an entity's breakable pieces and fitted attachments intact, with script-thread validation and recycled-address guards.
+- **Kelvaroq Mapped-Image Handoff (`adapters/kelvaroq/`, `core/`, `plugins/vise-mnk/`, `.github/workflows/release.yml`):** exports `vise_core_set_game_image(base, size)` so `vise_kelvaroq_hook.dll` and ViceHook's `gameImageSet` hand Kelvaroq's manually mapped title image directly to VISE Core, adds `kelvaroq` to `vise-mnk` native-MnK auto-standby, and packages the `VISE-Kelvaroq` release ZIP.
+- **Custom `xinput1_4_orig.dll` Proxy Chaining (`adapters/xinput1_4/`, `scripts/Install-VISE.cmd`, `scripts/vise-manage.py`):** positively verifies non-VISE `xinput1_4.dll` proxies (such as TrueKeys) before preserving and chaining them as `xinput1_4_orig.dll` across install, upgrade, and uninstall.
+- **DLSS / FSR Frame Generation Policy (`core/`, #319):** adds `frame_gen_compat = auto | safe | off` so Frame Generation stays intact when no in-process DX12 overlay consumer is active, while keeping Kerosene and custom HUD overlays visible when loaded.
+- **Animation & AnimGraph Authoring Polish (`scripts/stream-anim/`, `scripts/lib/anim_graph.luau`, `plugins/vise-menu/`):** adds forward-palm `wave_test` and `salute_test` smoke clips, `mrf_inspect.py --scaffold/--emit-luau`, easing/scale/cancel/restore in `anim_graph.luau`, and loop/upper-body/speed/refresh playback controls in VISE Menu.
+- **Shop Collection Snapshot & Price Lookup (`core/`, `plugins/luau/`):** adds `vise.shop.observed_collections()` and `lookup_price_override`.
+- **Save Warning HUD Modes & Framed Menu Banner (`plugins/vise-menu/`, #321):** adds Temporary/Always/Off Save Warning HUD mode with freecam auto-hide, plus a cleaner framed editorial VISE Menu header across all 5 themes.
+
+### Fixed
+
+- **Pause row routing and phone grid (`core/`, #357, #344, #351, #339):** reconcile #356/#346 without changing ABI 1.10: correct pause visibility/router stamps, keep each clone's identity, registration order and stock icon, consume custom-row Accept, and exclude the phone-pill parser look-alike. Deduplicate phone app Accept records from #354 and validate the alternate `home+0x30` app-grid field before using it for reads and notifications.
+
+- **Real Game FPS in Telemetry & Perf HUD (`plugins/vise-menu/`):** samples `MISC::GET_FRAME_COUNT` (`0x030EFF3E882056A7`) over a sliding 0.5 s window instead of reporting the external D3D11 overlay thread's ~57–60 Hz loop, with stall decay to `0` if the game freezes.
+- **Vehicle Cannon Physics & FPS Drop (`plugins/vise-menu/`):** wakes spawned cannon vehicles on the next tick, caps active shells, and drops per-shot pool scans so vehicles launch cleanly without stalling to single-digit FPS.
+- **God Mode Combat Action-Mode Latch (`plugins/vise-menu/`, #336):** stops calling `SET_PLAYER_INVINCIBLE` (`0x7FB384F8DD8F14DF`, which latches `CPedPlayerControlComponent+0x14C` action mode on 1.0.2.1) and uses `SET_ENTITY_INVINCIBLE` only with clean toggle-off.
+- **Phone Multi-Page Double Advance (`core/`, #335):** latches phone pager Accept gestures and blocks re-entrant double page advances across custom apps.
+- **VODKA + NVIDIA DX12 Overlay Boot Deadlock & Keyboard Blocking (`core/`, `compat/vicehook/`, `plugins/vise-menu/`, #334):** defers DX12/D3D11 overlay device creation until after the matched image and first script tick settle (`overlay_defer_until_ready`, `overlay_init_delay_ms`, transient `E_OUTOFMEMORY` retries), and intercepts runner keyboard polling for `VH_BLOCK_KEYBOARD` under VODKA.
+- **`VISE::_CREATE_PED`, `_CREATE_VEHICLE`, `_CREATE_OBJECT`, and `_GIVE_ITEM_TO_PED` Redirected Title TLS (`core/`, `plugins/vise-menu/`, #324, #337):** decodes and lazily retries the host-rewritten TLS load at `pin_task+0xDC` on VODKA, Tequila, and VictoryBogdy so entity/item spawns never stall waiting for script context.
+- **PengVIn / Linux `LD_PRELOAD` & `vise-mnk` Standby (`adapters/linux_preload/`, `plugins/vise-mnk/`):** uses `dladdr` DSO base matching in `reject_self` to prevent `RTLD_LOCAL` GOT preemption, filters `bwrap`/launcher helpers, ships `run-with-vise.sh` / `--pengvin`, expands native-MnK runner standby, and preserves runner `ClipCursor`.
+- **Pose FK, HUD, VFS & Shop Detour Safety (`core/`, `plugins/vise-vfs/`):** bounds FK pose frame spans (256 KiB cap), guards HUD reads and `vise-vfs` null trampolines / `*idx_ptr` under SEH, and validates shop catalog null hashes.
+
 ## [0.8.0] - 2026-12-18
 
 Full release notes: [`docs/releases/v0.8.0.md`](docs/releases/v0.8.0.md).

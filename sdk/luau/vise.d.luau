@@ -7142,6 +7142,7 @@ type ViseBuiltinNativeName =
     | "VISE::_SHOW_OBJECTIVE"
     | "VISE::_CLEAR_OBJECTIVE"
     | "VISE::_START_GPS_ROUTE"
+    | "VISE::_SET_ENTITY_CAN_BREAK"
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
     | "VISE::_LX_BANK"
@@ -7731,7 +7732,13 @@ type ViseGameUiPhoneApi = {
     app_lock: (id: number, locked: boolean) -> (boolean, string?),
     label_watch: (hash: number, on: boolean?) -> (boolean, string?),
     label_show: (hash: number, shown: number) -> (boolean, string?),
-    label_rows: (hash: number, on: boolean?) -> (boolean, string?),
+    label_rows: (hash: number, on: boolean?, header: boolean?) -> (boolean, string?),
+    -- Takes the phone's Select events with this parameter from the game (a stock row
+    -- then does nothing) and counts them; on = false lets go. Game-wide: hold only while
+    -- your screen is up.
+    select_watch: (hash: number, on: boolean?) -> (boolean, string?),
+    -- Presses of a watched parameter since the last poll.
+    select_poll: (hash: number) -> (number | boolean, string?),
     reminder_add: (title: string, body: string?) -> (number | boolean, string?),
     message_send: (thread: string, body: string) -> (number | boolean, string?),
     feed_post: (author: string, body: string?, picture_key: ViseGameUiKey?) -> (number | boolean, string?),
@@ -7743,6 +7750,17 @@ type ViseGameUiPhoneApi = {
     screen_rect: () -> (number?, number?, number?, number?),
     -- Updates the normalized (0..1) phone screen rect calibration for custom resolutions/aspect ratios.
     set_screen_rect: (x: number, y: number, w: number, h: number) -> (boolean, string?),
+    -- Registers or updates a callable contact row in the phone Contacts app (main list and All Contacts).
+    -- Consumes Select/Call before the stock controller indexes its array and optionally arms UiCallScreen.
+    contact_add: (name: string, subtitle: string?, icon_key: ViseGameUiKey?, choices: { string }?, arm_call: boolean?, id: number?) -> (number | boolean, string?),
+    -- Removes a callable contact row registered by this script.
+    contact_remove: (id: number) -> (boolean, string?),
+    -- Removes every callable contact row registered by this script.
+    contact_clear: () -> (boolean, string?),
+    -- Polls one pending callable contact event ({ kind, contact_id, choice, call_id }) or nil when empty.
+    contact_poll: (id: number) -> ({ kind: string, contact_id: number, choice: number, call_id: number } | boolean | nil, string?),
+    -- Queues a 0-based in-call choice selection for a callable contact without touching the stock controller.
+    contact_choose: (id: number, index: number) -> (boolean, string?),
     -- Applies caller/status/icon/background/on-call fields to the native UiCallScreen (0xDD4396C6).
     -- Returns (id) when applied live, (id, "unavailable") when armed while UiCallScreen is closed, or (false, reason).
     call_show: (caller_name: string, status_text: string?, icon_key: ViseGameUiKey?, background_key: ViseGameUiKey?, state: ("ringing" | "connected")?) -> (number | boolean, string?),
@@ -7869,6 +7887,9 @@ type ViseGameUiApi = {
     text_set: (hash: number, text: string) -> (boolean, string?),
     -- Stops serving a hash this script set.
     text_clear: (hash: number) -> (boolean, string?),
+    -- text_set for a hash the game has words under too: ours are shown instead until
+    -- text_clear or unload. A screen reads its words when it builds.
+    text_override: (hash: number, text: string) -> (boolean, string?),
     phone: ViseGameUiPhoneApi,
     pause: ViseGameUiPauseApi,
     settings: ViseGameUiSettingsApi,
@@ -8075,6 +8096,8 @@ type ViseAnimPoseVec3 = {
 type ViseAnimPoseOptions = {
     rot: ViseAnimPoseQuat?,
     pos: ViseAnimPoseVec3?,
+    -- Local XYZ scale. A number is uniform on x, y, and z. The float4 w lane stays as stored.
+    scale: (ViseAnimPoseVec3 | number)?,
     weight: number?,
     additive: boolean?,
     -- Milliseconds. 0 (the default) stays until clear or unload.
@@ -8083,8 +8106,8 @@ type ViseAnimPoseOptions = {
 
 type ViseAnimPoseApi = {
     -- Bone is a lowercase JOAAT32 name ("skel_r_upperarm") or a u32 hash.
-    -- Ped is a non-zero number or a hex string. False plus
-    -- "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
+    -- Ped is a non-zero number or a hex string. Options need rot, pos, or scale.
+    -- False plus "anim pose service unavailable" when the host has not bound vise.anim_pose.v1.
     set: (ped: number | string, bone: number | string, opts: ViseAnimPoseOptions?) -> (boolean, string?),
     clear: (ped: number | string) -> (boolean, string?),
     -- Drops every override this script published.
@@ -8092,8 +8115,38 @@ type ViseAnimPoseApi = {
     is_available: () -> boolean,
 }
 
+type ViseAnimGraphSignal = {
+    -- JOAAT32 from the MoVE definition table.
+    hash: number,
+    -- "bool", "float", "int", "hash", "request", or "type_<n>".
+    kind: string?,
+    -- Set only when the registration payload carried a name. A mounted .mrf does not.
+    name: string?,
+}
+
+type ViseAnimGraphAsset = {
+    kind: string,
+    name: string,
+    hash32: number,
+    str_index: number,
+    addon: boolean,
+    path: string,
+    clips: { ViseAnimClipEntry },
+    -- Header name hash at .mrf +0x14. Present once the file parsed.
+    name_hash: number?,
+    -- MoVE container version. 19 for a parsed v19 graph.
+    version: number?,
+    -- Sum of StateMachine child counts. Omitted when the file has no StateMachine.
+    state_count: number?,
+    signal_count: number?,
+    signals: { ViseAnimGraphSignal }?,
+}
+
 type ViseAnimGraphApi = {
-    list: () -> { ViseAnimCustomAsset },
+    list: () -> { ViseAnimGraphAsset },
+    -- File stem, or a hex hash of hash32 or the MoVE name_hash. Nil when nothing is mounted under that key.
+    -- A non-string raises.
+    info: (name_or_hash: string) -> ViseAnimGraphAsset?,
     has: (graph: string | number) -> boolean,
     send_signal: (ped: number | string, signal: string | number) -> boolean,
     trigger_event: (ped: number | string, event_hash: string | number) -> boolean,
@@ -8124,6 +8177,43 @@ type ViseAnimApi = {
     list_custom: () -> { ViseAnimCustomAsset },
 }
 
+type ViseVehicleAddon = {
+    id: string,
+    name: string,
+    -- Internal model id. The session index uses the same text as `id`.
+    model: string,
+    -- model_hash64(id): sixteen lowercase hex digits. A u64 does not fit in a Luau number.
+    hash: string,
+    maker: string,
+    category: string,
+    -- Generic path of the addons.tsv file this record was read from.
+    path: string,
+}
+
+type ViseVehicleAddonsApi = {
+    -- Vehicle Forge add-ons from VehicleForge/addons.tsv under mods/stream (or [vfs] stream_dir
+    -- in vise-vfs.ini), falling back in a live Windows game session to %LOCALAPPDATA%/VehicleForge/addons.tsv.
+    -- The legacy VehicleSDKStudio/addons.tsv file is used only when the current index is absent.
+    list: () -> { ViseVehicleAddon },
+    -- Model id, display name, sixteen hex digits, a 0x hash, or an exact integer up to 2^53.
+    has: (model_or_hash: string | number) -> boolean,
+}
+
+type ViseShopObservedCollection = {
+    -- Collection slot, 0..4.
+    collection_id: number,
+    -- Monotonic id of this observation. The last table entry is the newest retained one.
+    sequence: number,
+    -- Packed 9-bit filter mask. 0 matches every vise.shop registration.
+    filter_hash: number,
+    -- Stock item count when the collection was created.
+    item_count: number,
+    -- 48 raw filter bytes, each 0..255, in the order the game passed them.
+    filter_bytes: { number },
+    -- Stock item hashes sampled from the collection, at most 16.
+    sample_hashes: { number },
+}
+
 type ViseShopItemOptions = {
     -- 0 (the default) injects into every weapon or shop collection.
     -- A non-zero value must be fully present in the collection's packed filter bits.
@@ -8149,6 +8239,89 @@ type ViseShopApi = {
     clear: () -> (boolean, string?),
     -- How many shop collections are retained in the 16-entry ring (0..16).
     observed_count: () -> number,
+    -- Newest retained shop collections, oldest of that window first, at most 16.
+    -- Empty when the catalog bridge has no snapshot entry.
+    observed_collections: () -> { ViseShopObservedCollection },
+}
+
+type ViseWheelItemOptions = {
+    -- Required. A string is a JOAAT32 name, not a hex literal. 0 is refused.
+    item_id: number | string,
+    -- 0 (the default) clones weaponspec_tool_camera_default (0xA6023444).
+    template_id: (number | string)?,
+    icon_hash: (number | string)?,
+    model_hash: (number | string)?,
+    -- Optional display name. Empty keeps the template name.
+    -- A custom name is stored as text label VISE_WHEEL_ plus eight uppercase hex digits of the item id.
+    name: string?,
+}
+
+type ViseWheelItem = {
+    item_id: number,
+    template_id: number,
+    icon_hash: number,
+    model_hash: number,
+    name_label: number,
+    name: string?,
+}
+
+type ViseItemApi = {
+    -- True once the 1.0.2.1 wheel catalogs can be read.
+    is_available: () -> boolean,
+    -- Clones one template row into the four wheel catalogs. The same id again is success
+    -- and does not change the first registration. False plus a status when refused
+    -- or the bridge is not bound. Rows stay until VISE shuts down.
+    register_wheel_item: (opts: ViseWheelItemOptions) -> (boolean, string?),
+    is_registered: (item_id: number | string) -> boolean,
+    list_registered: () -> { ViseWheelItem },
+}
+
+type ViseWeaponAmmoSlot = {
+    slot_hash: number,
+    -- 0 when the slot has no ammo entry, as on Combat Knife.
+    ammo_hash: number,
+}
+
+type ViseWeaponEntry = {
+    hash: number,
+    group_hash: number,
+    -- Known GROUP_* name. Nil when the live hash is not in the verified table.
+    group: string?,
+    -- Ammo hash of slot 0, or 0 when the weapon has no ammo.
+    default_ammo: number,
+    ammo_slots: { ViseWeaponAmmoSlot },
+}
+
+type ViseWeaponCatalog = {
+    available: boolean,
+    count: number,
+    capacity: number,
+    weapons: { ViseWeaponEntry },
+}
+
+type ViseAmmoEntry = {
+    hash: number,
+    -- Inner kind byte at ammo inner +0x20. Nil when that byte cannot be read.
+    kind: number?,
+}
+
+type ViseAmmoCatalog = {
+    available: boolean,
+    count: number,
+    capacity: number,
+    ammo: { ViseAmmoEntry },
+}
+
+type ViseWeaponApi = {
+    -- True when the live 1.0.2.1 weapon and ammo catalogs can be read.
+    is_available: () -> boolean,
+    catalog: () -> ViseWeaponCatalog,
+    -- Weapon hash, or a name hashed with the same JOAAT32 vise.joaat uses.
+    -- Nil when the catalog is unavailable or the weapon is absent.
+    find: (key: number | string) -> ViseWeaponEntry?,
+    ammo_catalog: () -> ViseAmmoCatalog,
+    -- Nil when the catalog is unavailable, the weapon is absent, or it has no ammo.
+    default_ammo: (key: number | string) -> number?,
 }
 
 type ViseApi = {
@@ -8193,7 +8366,10 @@ type ViseApi = {
     subtitle: ViseSubtitleApi,
     wardrobe: ViseWardrobeApi,
     anim: ViseAnimApi,
+    vehicle_addons: ViseVehicleAddonsApi,
     shop: ViseShopApi,
+    item: ViseItemApi,
+    weapon: ViseWeaponApi,
     spawn: ViseSpawnApi,
 }
 

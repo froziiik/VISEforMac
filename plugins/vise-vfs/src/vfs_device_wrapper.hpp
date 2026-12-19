@@ -507,10 +507,24 @@ private:
             return ~uint64_t{0u};
         }
         std::string resolved;
-        const char* path = translate_path(guard.state(), filename, resolved, true);
+        const char* path = translate_path(guard.state(), filename, resolved, false);
         using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenEx]);
-        return fn ? fn(guard.local_device(), path, read_only, share_mode, flags) : ~uint64_t{0u};
+        if (fn == nullptr) {
+            return ~uint64_t{0u};
+        }
+        const auto handle = fn(guard.local_device(), path, read_only, share_mode, flags);
+        if (handle != ~uint64_t{0u} && path != filename) {
+            LogCallback cb{};
+            {
+                std::lock_guard<std::mutex> log_lock(guard.state()->log_mutex);
+                cb = guard.state()->log;
+            }
+            if (cb.fn != nullptr) {
+                cb.fn(filename, path, cb.user);
+            }
+        }
+        return handle;
     }
 
     // Slot 05 (+0x028): uint64_t OpenBulk(this, const char* filename, uint64_t* outPtr)
@@ -522,10 +536,24 @@ private:
             return ~uint64_t{0u};
         }
         std::string resolved;
-        const char* path = translate_path(guard.state(), filename, resolved, true);
+        const char* path = translate_path(guard.state(), filename, resolved, false);
         using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint64_t*);
         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenBulk]);
-        return fn ? fn(guard.local_device(), path, out_ptr) : ~uint64_t{0u};
+        if (fn == nullptr) {
+            return ~uint64_t{0u};
+        }
+        const auto handle = fn(guard.local_device(), path, out_ptr);
+        if (handle != ~uint64_t{0u} && path != filename) {
+            LogCallback cb{};
+            {
+                std::lock_guard<std::mutex> log_lock(guard.state()->log_mutex);
+                cb = guard.state()->log;
+            }
+            if (cb.fn != nullptr) {
+                cb.fn(filename, path, cb.user);
+            }
+        }
+        return handle;
     }
 
     // Slot 07 (+0x038): uint64_t CreateBulk(this, const char* filename)

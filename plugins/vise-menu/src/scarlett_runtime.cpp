@@ -3,6 +3,7 @@
 #include "first_person_controller.hpp"
 #include "ped_catalog_data.hpp"
 #include "relationship_logic.hpp"
+#include "title_tls_decode.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 
@@ -19,6 +20,7 @@
 
 #include <algorithm>
 #include <array>
+#include <vector>
 #include <atomic>
 #include <bit>
 #include <cmath>
@@ -58,8 +60,6 @@ constexpr uintptr_t kRvaPedPoolPtr           = 0x0ABB6918u;
 constexpr uintptr_t kRvaObjectPoolPtr        = 0x0ABBE2E8u; // Binary-verified CObject_InitPool (0x05AD8EC0, joaat("Object")=0x39958261, stride 0x110)
 constexpr uintptr_t kRvaTaskPin              = 0x0381A110u; // Strong-handle pin helper (holder[4], task*)
 constexpr uintptr_t kRvaTaskUnpin            = 0x0205D410u; // Strong-handle unpin helper (holder[4], nullptr)
-constexpr uintptr_t kRvaVehicleLockRecord    = 0x000F7490u;
-constexpr uintptr_t kRvaVisibilityComp       = 0x04FF0CE0u;
 constexpr uintptr_t kRvaVehicleModComp       = 0x04E681D0u;
 constexpr uintptr_t kRvaVehicleModCompC1E    = 0x04E68150u;
 constexpr uintptr_t kRvaVehicleVisualC16     = 0x04EC8C40u;
@@ -225,16 +225,25 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
 }
 
 bool safe_write_bytes(uintptr_t addr, const void* src, size_t len) noexcept {
-    if (!is_readable_region(addr, len)) {
+    if (!is_canonical_user_ptr(addr) || len == 0u ||
+        addr > std::numeric_limits<uintptr_t>::max() - len ||
+        (addr + len) > (kMaxUserAddress + 1u)) {
         return false;
     }
     MEMORY_BASIC_INFORMATION mbi{};
     if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
         return false;
     }
+    if (mbi.State != MEM_COMMIT || (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u) {
+        return false;
+    }
     constexpr DWORD kWriteMask = PAGE_READWRITE | PAGE_WRITECOPY |
                                  PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
     if ((mbi.Protect & kWriteMask) == 0u) {
+        return false;
+    }
+    const uintptr_t region_end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    if ((addr + len) > region_end) {
         return false;
     }
 #if defined(_MSC_VER)
@@ -1050,7 +1059,58 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
 #endif
 }
 
+// Slot named by a host rewrite of pin_task+0xDC, keyed by image base.
+// -1 means this base was probed and the load is not a redirect thunk.
+std::atomic<int32_t> g_redirected_tls_slot{-1};
+std::atomic<uintptr_t> g_redirected_tls_base{0};
+
+// Hosts that map the title as a library rewrite `mov rax, gs:[0x58]` at
+// pin_task+0xDC into `call thunk; nop4` and zero the PE `_tls_index`. The thunk
+// (`mov rax, gs:[0x58]; lea rax, [rax + slot*8]; ret`) is the only place the
+// real slot is still written. Cached per base; a different base drops the cache
+// and probes again. A failed read is not cached, so a base that is not mapped
+// yet is tried again on the next call.
+int32_t probe_redirected_tls_slot(uintptr_t base) noexcept {
+    if (base == 0u) {
+        return -1;
+    }
+    const uintptr_t cached_base = g_redirected_tls_base.load(std::memory_order_acquire);
+    if (cached_base == base) {
+        return g_redirected_tls_slot.load(std::memory_order_acquire);
+    }
+    if (cached_base != 0u) {
+        g_redirected_tls_slot.store(-1, std::memory_order_relaxed);
+        g_redirected_tls_base.store(0u, std::memory_order_release);
+    }
+
+    std::array<uint8_t, tls_decode::kTitleTlsLoadSize> load{};
+    const uintptr_t at = base + kRvaTaskPin +
+                         static_cast<uintptr_t>(tls_decode::kPinTaskOwnerTlsLoadOffset);
+    if (!safe_read_bytes(at, load.data(), load.size())) {
+        return -1;
+    }
+
+    uintptr_t thunk = 0u;
+    int32_t slot = -1;
+    if (tls_decode::decode_title_tls_load(load.data(), at, thunk) == 1) {
+        std::array<uint8_t, tls_decode::kTitleTlsThunkSize> code{};
+        if (!safe_read_bytes(thunk, code.data(), code.size())) {
+            return -1;
+        }
+        slot = tls_decode::decode_title_tls_thunk(code.data());
+    }
+
+    // Slot is published before the base, so a reader that observes this base
+    // also observes the slot that belongs to it.
+    g_redirected_tls_slot.store(slot, std::memory_order_relaxed);
+    g_redirected_tls_base.store(base, std::memory_order_release);
+    return slot;
+}
+
 int32_t title_tls_slot(uintptr_t base) noexcept {
+    if (const int32_t redirected = probe_redirected_tls_slot(base); redirected >= 0) {
+        return redirected;
+    }
     constexpr uintptr_t index_rva = 0x06E08B2Cu; // Scarlett 1.0.2.1 PE _tls_index
     uint32_t slot = 0u;
     if (base == 0u || !safe_read(base + index_rva, slot) || slot >= 128u) {
@@ -1746,6 +1806,7 @@ bool vehicle_spawner_ready() noexcept {
 }
 
 bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept {
+    note_vehicle_pool_scan();
     out = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -1795,6 +1856,7 @@ int find_spawned_vehicle(const natives::Invoker& inv,
                          uint64_t model_hash,
                          vise::Vec3 target_pos,
                          vise::NativeHandle& out_vehicle) noexcept {
+    note_vehicle_pool_scan();
     out_vehicle = {};
     const uintptr_t base = game_image_base();
     RawVehiclePool raw{};
@@ -1877,21 +1939,54 @@ int find_spawned_vehicle(const natives::Invoker& inv,
 bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                 vise::Vec3 player_pos,
                                 float max_distance,
-                                vise::NativeHandle& out_vehicle) noexcept {
+                                vise::NativeHandle& out_vehicle,
+                                vise::NativeHandle tracked,
+                                uint64_t tracked_model) noexcept {
     out_vehicle = {};
-    const uintptr_t base = game_image_base();
-    RawVehiclePool raw{};
-    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
-        return false;
-    }
-
-    std::vector<uint32_t> states(raw.capacity);
-    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+    if (!inv.ready() || !finite_vec3(player_pos) || !std::isfinite(max_distance) || max_distance <= 0.0f) {
         return false;
     }
 
     float best_dist = max_distance;
     bool found = false;
+    // The pool can omit add-ons. Revalidate the handle returned by our
+    // successful spawn before considering it alongside native search results.
+    if (tracked_model != 0u && tracked.valid() &&
+        inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, tracked) &&
+        inv.call<uint64_t>(natives::hash::GET_ENTITY_MODEL, tracked) == tracked_model) {
+        const auto pos = inv.call<vise::Vec3>(natives::hash::GET_ENTITY_COORDS, tracked, true);
+        if (finite_vec3(pos)) {
+            const float dist = std::hypot(pos.x - player_pos.x,
+                                          pos.y - player_pos.y,
+                                          pos.z - player_pos.z);
+            if (std::isfinite(dist) && dist <= best_dist) {
+                bool occupied = false;
+                for (int32_t seat = -1; seat <= 14; ++seat) {
+                    if (inv.call<vise::NativeHandle>(natives::hash::GET_PED_IN_VEHICLE_SEAT, tracked, seat).valid()) {
+                        occupied = true;
+                        break;
+                    }
+                }
+                if (!occupied) {
+                    best_dist = dist;
+                    out_vehicle = tracked;
+                    found = true;
+                }
+            }
+        }
+    }
+
+    const uintptr_t base = game_image_base();
+    RawVehiclePool raw{};
+    if (base == 0u || !is_exec_rva(kRvaEntityToGuid) || !read_raw_vehicle_pool(base, raw)) {
+        return found;
+    }
+
+    std::vector<uint32_t> states(raw.capacity);
+    if (!safe_read_bytes(raw.slots, states.data(), states.size() * sizeof(uint32_t))) {
+        return found;
+    }
+
     for (size_t i = 0; i < states.size(); ++i) {
         if ((states[i] & raw.mask) == raw.mask) {
             continue;
@@ -1953,6 +2048,7 @@ std::vector<vise::NativeHandle> find_nearby_vehicles(const natives::Invoker& inv
                                                      float max_distance,
                                                      vise::NativeHandle exclude_vehicle,
                                                      size_t max_results) noexcept {
+    note_vehicle_pool_scan();
     std::vector<vise::NativeHandle> out;
     if (!inv.ready() || max_results == 0u || !finite_vec3(center)) {
         return out;
@@ -2067,6 +2163,93 @@ void unlock_and_clear_hotwire(const natives::Invoker& inv,
     inv.call<void>(natives::hash::SET_VEHICLE_HOTWIRE_B, vehicle, false);
 }
 
+int remove_vehicle_trackers(const natives::Invoker& inv,
+                            vise::NativeHandle vehicle,
+                            uint32_t* out_detected_hash) noexcept {
+    if (out_detected_hash != nullptr) {
+        *out_detected_hash = 0u;
+    }
+    if (!inv.ready() || !vehicle.valid()) {
+        return 0;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, vehicle)) {
+        return 0;
+    }
+
+    int detected_count = 0;
+    try {
+        std::vector<uint32_t> detected;
+        detected.reserve(8u);
+        auto push_unique = [](std::vector<uint32_t>& dst, uint32_t hash) {
+            if (hash == 0u || hash == 0xFFFFFFFFu) {
+                return;
+            }
+            if (std::find(dst.begin(), dst.end(), hash) == dst.end()) {
+                dst.push_back(hash);
+            }
+        };
+
+        const uint32_t slot_native = inv.call<uint32_t>(
+            natives::hash::GET_CURRENT_MOD_ITEM_IN_SLOT, vehicle, kTrackerSlotHash);
+        push_unique(detected, slot_native);
+
+        uint32_t slot_ecs = 0u;
+        if (read_vehicle_mod_part(vehicle, kTrackerSlotHash, slot_ecs)) {
+            push_unique(detected, slot_ecs);
+        }
+
+        std::vector<uint32_t> installed;
+        uint32_t plate_style = 0u;
+        if (read_vehicle_mods(vehicle, installed, plate_style)) {
+            for (const uint32_t hash : installed) {
+                if (is_tracker_mod_hash(hash)) {
+                    push_unique(detected, hash);
+                }
+            }
+        }
+
+        detected_count = static_cast<int>(detected.size());
+        if (out_detected_hash != nullptr && !detected.empty()) {
+            *out_detected_hash = detected.front();
+        }
+
+        std::vector<uint32_t> targets;
+        targets.reserve(detected.size() + kTrackerModHashes.size() + 1u);
+        for (const uint32_t hash : detected) {
+            push_unique(targets, hash);
+        }
+        for (const uint32_t hash : kTrackerModHashes) {
+            push_unique(targets, hash);
+        }
+        push_unique(targets, kTrackerSlotHash);
+
+        for (const uint32_t hash : targets) {
+            inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, hash);
+        }
+    } catch (...) {
+        for (const uint32_t hash : kTrackerModHashes) {
+            inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, hash);
+        }
+        inv.call<void>(natives::hash::SET_VEHICLE_MOD_REMOVE, vehicle, kTrackerSlotHash);
+    }
+    return detected_count;
+}
+
+void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
+                                         vise::NativeHandle vehicle) noexcept {
+    if (!inv.ready() || !vehicle.valid()) {
+        return;
+    }
+    if (!inv.call<bool>(natives::hash::DOES_ENTITY_EXIST, vehicle)) {
+        return;
+    }
+    inv.call<void>(natives::hash::SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER, vehicle, true);
+    inv.call<void>(natives::hash::SET_VEHICLE_IS_STOLEN, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_IS_WANTED, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_ALARM, vehicle, false);
+    inv.call<void>(natives::hash::SET_VEHICLE_ALARM_TIME, vehicle, static_cast<int32_t>(0));
+}
+
 // ---------------------------------------------------------------------------
 // Single-Weapon Acquisition
 // ---------------------------------------------------------------------------
@@ -2154,10 +2337,14 @@ bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
     if (base == 0u || !is_exec_rva(kRvaEntityResolve) || !is_exec_rva(kRvaGetPedMoveComp)) {
         return false;
     }
-    uint8_t actual[12]{};
-    if (!safe_read_bytes(base + kRvaGetPedMoveComp, actual, sizeof(actual)) ||
-        std::memcmp(actual, kExpectedPrologue, sizeof(actual)) != 0) {
-        return false;
+    static std::atomic<uintptr_t> s_move_comp_verified_base{0u};
+    if (s_move_comp_verified_base.load(std::memory_order_acquire) != base) {
+        uint8_t actual[12]{};
+        if (!safe_read_bytes(base + kRvaGetPedMoveComp, actual, sizeof(actual)) ||
+            std::memcmp(actual, kExpectedPrologue, sizeof(actual)) != 0) {
+            return false;
+        }
+        s_move_comp_verified_base.store(base, std::memory_order_release);
     }
     const uintptr_t ent_ptr = seh_resolve_entity(base, kRvaEntityResolve, ped);
     uint32_t entity_id = 0u;
@@ -5874,25 +6061,60 @@ uint8_t* fp_alloc_near(uintptr_t target_addr) noexcept {
     const uintptr_t gran = si.dwAllocationGranularity ? static_cast<uintptr_t>(si.dwAllocationGranularity) : 0x10000u;
     const uintptr_t max_delta = 0x7FF00000u;
     const uintptr_t lo = (target_addr > max_delta) ? (target_addr - max_delta) : gran;
-    const uintptr_t hi = target_addr + max_delta;
-    for (uintptr_t d = gran; d < max_delta; d += gran) {
-        for (int sgn = 0; sgn < 2; ++sgn) {
-            const uintptr_t cand = sgn ? ((target_addr + d) & ~(gran - 1u))
-                                       : ((target_addr > d) ? ((target_addr - d) & ~(gran - 1u)) : 0u);
-            if (cand < lo || cand > hi) {
-                continue;
-            }
-            MEMORY_BASIC_INFORMATION mbi{};
-            if (!VirtualQuery(reinterpret_cast<const void*>(cand), &mbi, sizeof(mbi)) ||
-                mbi.State != MEM_FREE) {
-                continue;
-            }
-            void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000u,
-                                   MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
-            if (p != nullptr) {
-                return static_cast<uint8_t*>(p);
+    const uintptr_t hi = (target_addr <= std::numeric_limits<uintptr_t>::max() - max_delta)
+                             ? (target_addr + max_delta)
+                             : std::numeric_limits<uintptr_t>::max();
+    const auto align_up = [gran](uintptr_t v) noexcept -> uintptr_t {
+        return (v + (gran - 1u)) & ~(gran - 1u);
+    };
+
+    // Walk regions by mbi.RegionSize (O(regions) instead of 65k 64 KiB probes).
+    uintptr_t cursor = align_up(target_addr);
+    while (cursor < hi) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(cursor), &mbi, sizeof(mbi)) == 0u) {
+            break;
+        }
+        const uintptr_t reg_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t reg_end = reg_base + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t cand = align_up(std::max(reg_base, cursor));
+            if (cand >= lo && cand < hi && cand + 0x1000u <= reg_end) {
+                void* p = VirtualAlloc(reinterpret_cast<void*>(cand), 0x1000u,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+                if (p != nullptr) {
+                    return static_cast<uint8_t*>(p);
+                }
             }
         }
+        if (reg_end <= cursor) {
+            break;
+        }
+        cursor = align_up(reg_end);
+    }
+
+    uintptr_t down = (target_addr > gran) ? ((target_addr - gran) & ~(gran - 1u)) : 0u;
+    while (down >= lo) {
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (VirtualQuery(reinterpret_cast<const void*>(down), &mbi, sizeof(mbi)) == 0u) {
+            break;
+        }
+        const uintptr_t reg_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t reg_end = reg_base + mbi.RegionSize;
+        if (mbi.State == MEM_FREE) {
+            const uintptr_t upper = std::min(down, (reg_end >= 0x1000u) ? ((reg_end - 0x1000u) & ~(gran - 1u)) : 0u);
+            if (upper >= reg_base && upper >= lo && upper < hi) {
+                void* p = VirtualAlloc(reinterpret_cast<void*>(upper), 0x1000u,
+                                       MEM_RESERVE | MEM_COMMIT, PAGE_EXECUTE_READWRITE);
+                if (p != nullptr) {
+                    return static_cast<uint8_t*>(p);
+                }
+            }
+        }
+        if (reg_base < lo + gran) {
+            break;
+        }
+        down = (reg_base - gran) & ~(gran - 1u);
     }
     return nullptr;
 }

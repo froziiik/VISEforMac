@@ -9,6 +9,33 @@
 
 local inspect = {}
 
+-- Offline tests cannot replace vise.native or vise.anim: the host freezes that table.
+-- nil uses the live globals.
+inspect.hooks = {
+    native = nil :: any,
+    anim = nil :: any,
+}
+
+local function native_api(): any
+    if inspect.hooks.native ~= nil then
+        return inspect.hooks.native
+    end
+    if type(vise) == "table" then
+        return vise.native
+    end
+    return nil
+end
+
+local function anim_api(): any
+    if inspect.hooks.anim ~= nil then
+        return inspect.hooks.anim
+    end
+    if type(vise) == "table" then
+        return vise.anim
+    end
+    return nil
+end
+
 local function handle_to_hex(handle: any): string?
     if type(handle) == "number" then
         return string.format("0x%X", handle)
@@ -24,10 +51,11 @@ local function handle_to_hex(handle: any): string?
 end
 
 local function safe_call(name: string, sig: string, ...: any): (boolean, ...any)
-    if type(vise) ~= "table" or type(vise.native) ~= "table" or type(vise.native.call) ~= "function" then
+    local native = native_api()
+    if type(native) ~= "table" or type(native.call) ~= "function" then
         return false, "vise.native.call unavailable"
     end
-    return pcall(vise.native.call, name, sig, ...)
+    return pcall(native.call, name, sig, ...)
 end
 
 -- Safe pcall wrapper around vise.native.call returning a JSON-serializable table:
@@ -40,14 +68,15 @@ function inspect.probe_native(name: string, ...: any): { [string]: any }
             error = "native name must be a non-empty string",
         }
     end
-    if type(vise) ~= "table" or type(vise.native) ~= "table" or type(vise.native.call) ~= "function" then
+    local native = native_api()
+    if type(native) ~= "table" or type(native.call) ~= "function" then
         return {
             ok = false,
             results = {},
             error = "vise.native.call unavailable",
         }
     end
-    local packed = table.pack(pcall(vise.native.call, name, ...))
+    local packed = table.pack(pcall(native.call, name, ...))
     if packed[1] == true then
         local results: { any } = {}
         for i = 2, packed.n do
@@ -70,7 +99,8 @@ end
 --   ped handle (hex), coords, heading, model, health, max_health,
 --   in_vehicle, vehicle, wanted_level, alive.
 function inspect.player(): { [string]: any }
-    if type(vise) ~= "table" or type(vise.native) ~= "table" or not vise.native.available() then
+    local native = native_api()
+    if type(native) ~= "table" or type(native.available) ~= "function" or not native.available() then
         return {
             ok = false,
             natives_available = false,
@@ -79,7 +109,7 @@ function inspect.player(): { [string]: any }
     end
 
     local ok_ped, ped = safe_call("PLAYER::PLAYER_PED_ID", "->h")
-    if not ok_ped or not vise.native.handle_valid(ped) then
+    if not ok_ped or not native.handle_valid(ped) then
         return {
             ok = false,
             natives_available = true,
@@ -115,7 +145,7 @@ function inspect.player(): { [string]: any }
     local vehicle_hex: string? = nil
     if in_vehicle then
         local ok_veh, veh = safe_call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", ped, false)
-        if ok_veh and vise.native.handle_valid(veh) then
+        if ok_veh and native.handle_valid(veh) then
             vehicle_hex = handle_to_hex(veh)
         end
     end
@@ -145,7 +175,8 @@ end
 
 -- Checks animation dictionary/clip state, custom streamed packs, and pose FK availability.
 function inspect.anim(dict: (string | number)?, clip: (string | number)?): { [string]: any }
-    local has_anim = type(vise) == "table" and type(vise.anim) == "table"
+    local anim = anim_api()
+    local has_anim = type(anim) == "table"
     if not has_anim then
         return {
             ok = false,
@@ -160,31 +191,32 @@ function inspect.anim(dict: (string | number)?, clip: (string | number)?): { [st
     local is_playing = false
 
     if dict ~= nil then
-        local ok_dh, dh = pcall(vise.anim.hash, dict)
+        local ok_dh, dh = pcall(anim.hash, dict)
         if ok_dh and type(dh) == "number" then
             dict_hash = dh
         end
-        local ok_ex, ex = pcall(vise.anim.dict_exists, dict)
+        local ok_ex, ex = pcall(anim.dict_exists, dict)
         if ok_ex then
             dict_exists = ex == true
         end
-        local ok_ld, ld = pcall(vise.anim.has_dict_loaded, dict)
+        local ok_ld, ld = pcall(anim.has_dict_loaded, dict)
         if ok_ld then
             has_dict_loaded = ld == true
         end
     end
 
     if clip ~= nil then
-        local ok_ch, ch = pcall(vise.anim.hash, clip)
+        local ok_ch, ch = pcall(anim.hash, clip)
         if ok_ch and type(ch) == "number" then
             clip_hash = ch
         end
     end
 
-    if dict ~= nil and clip ~= nil and type(vise.native) == "table" and vise.native.available() then
+    local native = native_api()
+    if dict ~= nil and clip ~= nil and type(native) == "table" and type(native.available) == "function" and native.available() then
         local ok_ped, ped = safe_call("PLAYER::PLAYER_PED_ID", "->h")
-        if ok_ped and vise.native.handle_valid(ped) then
-            local ok_pl, pl = pcall(vise.anim.is_playing, ped, dict, clip)
+        if ok_ped and native.handle_valid(ped) then
+            local ok_pl, pl = pcall(anim.is_playing, ped, dict, clip)
             if ok_pl then
                 is_playing = pl == true
             end
@@ -192,8 +224,8 @@ function inspect.anim(dict: (string | number)?, clip: (string | number)?): { [st
     end
 
     local custom_packs: { any } = {}
-    if type(vise.anim.list_custom) == "function" then
-        local ok_list, list = pcall(vise.anim.list_custom)
+    if type(anim.list_custom) == "function" then
+        local ok_list, list = pcall(anim.list_custom)
         if ok_list and type(list) == "table" then
             custom_packs = list
         end
@@ -214,8 +246,8 @@ function inspect.anim(dict: (string | number)?, clip: (string | number)?): { [st
     end
 
     local pose_available = false
-    if type(vise.anim.pose) == "table" and type(vise.anim.pose.is_available) == "function" then
-        local ok_pose, avail = pcall(vise.anim.pose.is_available)
+    if type(anim.pose) == "table" and type(anim.pose.is_available) == "function" then
+        local ok_pose, avail = pcall(anim.pose.is_available)
         if ok_pose then
             pose_available = avail == true
         end
@@ -272,24 +304,26 @@ function inspect.env(): { [string]: any }
 
     local pose_available = false
     local custom_anim_packs = 0
-    if type(vise.anim) == "table" then
-        if type(vise.anim.pose) == "table" and type(vise.anim.pose.is_available) == "function" then
-            local ok_pose, avail = pcall(vise.anim.pose.is_available)
+    local anim = anim_api()
+    if type(anim) == "table" then
+        if type(anim.pose) == "table" and type(anim.pose.is_available) == "function" then
+            local ok_pose, avail = pcall(anim.pose.is_available)
             if ok_pose then
                 pose_available = avail == true
             end
         end
-        if type(vise.anim.list_custom) == "function" then
-            local ok_list, list = pcall(vise.anim.list_custom)
+        if type(anim.list_custom) == "function" then
+            local ok_list, list = pcall(anim.list_custom)
             if ok_list and type(list) == "table" then
                 custom_anim_packs = #list
             end
         end
     end
 
-    local natives_available = type(vise.native) == "table"
-        and type(vise.native.available) == "function"
-        and vise.native.available() == true
+    local native = native_api()
+    local natives_available = type(native) == "table"
+        and type(native.available) == "function"
+        and native.available() == true
 
     local stats: any = nil
     if type(vise.stats) == "function" then

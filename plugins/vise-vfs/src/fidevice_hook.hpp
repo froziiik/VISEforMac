@@ -7,6 +7,7 @@
 #include <string>
 
 namespace vise_vfs {
+uintptr_t verified_title_base() noexcept;
 
 enum class HookInstallResult : uint8_t {
     Installed = 0,

@@ -1,6 +1,7 @@
 #include "stream_hook.hpp"
 
 #include "readable_regions.hpp"
+#include <vector>
 
 #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
 #  define VISE_VFS_STREAM_WIN64 1
@@ -76,6 +77,10 @@ constexpr uintptr_t kRvaSetObjectHandle             = 0x05561790u;
 constexpr uintptr_t kRvaSetResourceFlag             = 0x055AEC40u;
 constexpr uintptr_t kRvaMapTypesStore               = 0x07C21AC8u;
 constexpr uintptr_t kRvaMapTypesVtable              = 0x061D0ED0u;
+// The static initializer at 0x05BB1EA0 runs the constructor (0x05BB1EE0, which
+// stores the base vtable 0x061D0ED0) and then stores the final MapTypesStore
+// vtable 0x061CEEA0 over it, so the live store carries the latter.
+constexpr uintptr_t kRvaMapTypesVtableFinal         = 0x061CEEA0u;
 constexpr uintptr_t kRvaStreamingManagerPtr         = 0x0764B240u;
 constexpr uintptr_t kRvaGetModuleSlot               = 0x04DA24A0u;
 constexpr uintptr_t kRvaRequestPermanentMapTypes    = 0x01A24810u;
@@ -634,7 +639,8 @@ MapTypesRequestResult seh_request_map_types(uintptr_t base, GetStreamingModuleFn
         uint32_t base_index = 0u;
         uint32_t pool_id = 0u;
         if (mod_addr != base + kRvaMapTypesStore ||
-            !safe_read_ptr(mod_addr, vtable) || vtable != base + kRvaMapTypesVtable ||
+            !safe_read_ptr(mod_addr, vtable) ||
+            (vtable != base + kRvaMapTypesVtableFinal && vtable != base + kRvaMapTypesVtable) ||
             !safe_read_u32(mod_addr + kModOffBaseIndex, base_index) ||
             !safe_read_u32(mod_addr + kModOffPoolId, pool_id) || str_index < base_index) {
             return MapTypesRequestResult::Failed;
@@ -794,11 +800,20 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     const StreamCall call;
     const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
         call.original()));
+    // Admission can fail while the jmp is still the first instruction (uninstall
+    // publishes installed=false before the prologue bytes are restored). A null
+    // trampoline must not be called: that is an instant CTD on the streaming thread.
+    if (original == nullptr) {
+        return out_str_index;
+    }
     if (!call) {
         return original(out_str_index, handle);
     }
 
     StreamIndex* const index = g_stream_hook.index;
+    if (index == nullptr) {
+        return original(out_str_index, handle);
+    }
     const StreamLogFn log_fn = g_stream_hook.log_fn;
     void* const log_user = g_stream_hook.log_user;
     const GetCollectionFn fn_get_collection = g_stream_hook.fn_get_collection;
@@ -874,8 +889,13 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
     if (intercepted && index != nullptr) {
         try {
             const uint32_t* idx_ptr = (out_str_index != nullptr) ? out_str_index : result;
-            const uint32_t assigned_str_idx =
-                (idx_ptr != nullptr) ? *idx_ptr : kInvalidStrIndex;
+            uint32_t assigned_str_idx = kInvalidStrIndex;
+            // C++ catch below does not stop an access violation. A bad out-pointer
+            // during an MLO mount burst has to miss, not kill the streaming thread.
+            if (idx_ptr != nullptr &&
+                !safe_read_u32(reinterpret_cast<uintptr_t>(idx_ptr), assigned_str_idx)) {
+                assigned_str_idx = kInvalidStrIndex;
+            }
             if (!valid_stream_index(assigned_str_idx)) {
                 index->mark_entry_state_if_generation(
                     matched_gen, matched_entry_idx, StreamEntryState::Failed);
@@ -907,6 +927,89 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
 #endif // VISE_VFS_STREAM_WIN64
 
 } // namespace
+
+bool register_startup_fragments_1021(uintptr_t image, void* provider) noexcept {
+#if VISE_VFS_STREAM_WIN64
+    // Owner-thread only, after the provider's outer mount lock has been released.
+    void* raw = nullptr;
+    uintptr_t table = 0;
+    if (provider == nullptr || !read_verified_raw_streamer(image, raw, table)) return false;
+    auto reg = reinterpret_cast<RegisterStreamingFileFn>(image + kRvaRegisterStreamingFile);
+    if (std::memcmp(reinterpret_cast<void*>(reg), kExpectedRegisterPrologue.data(),
+                    kExpectedRegisterPrologue.size()) != 0) {
+        return false;
+    }
+    auto module = reinterpret_cast<GetStreamingModuleFn>(image + kRvaGetStreamingModuleByTypeId);
+    auto make = reinterpret_cast<MakeStrIndexFn>(image + kRvaMakeStrIndex);
+    using Resolve = void* (*)(const char*, uint8_t);
+    auto resolve = reinterpret_cast<Resolve>(image + 0x968480u);
+    struct File {
+        std::string path;
+        uint64_t expected = 0;
+        uint32_t type = 0;
+        uint16_t entry = 0;
+        StreamAssetMeta meta{};
+    };
+    try {
+        wchar_t path[32768]{};
+        const DWORD length = GetEnvironmentVariableW(L"VISE_STARTUP_RESOURCES", path, 32768);
+        if (length == 0u || length >= 32768u) return false;
+        const StartupManifest manifest = load_startup_resource_manifest(std::filesystem::path(path));
+        if (manifest.status != StartupManifestStatus::Ok) return false;
+        std::vector<File> files;
+        files.reserve(manifest.files.size());
+        for (const auto& spec : manifest.files) {
+            File file;
+            file.path = spec.vfs_path;
+            file.expected = spec.expected;
+            file.type = spec.type;
+            files.push_back(std::move(file));
+        }
+        if (files.empty()) return false;
+        uint32_t local = 0;
+        uint32_t index = 0;
+        for (auto& fragment : files) {
+            if (resolve(fragment.path.c_str(), 1) != provider ||
+                !seh_bind_raw_file(raw, table, fragment.path.c_str(), &fragment.entry, &fragment.meta)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_PREPARE %s entry=%u type=%u resource=%d hash=%llx\n",
+                         fragment.path.c_str(), static_cast<unsigned>(fragment.entry),
+                         static_cast<unsigned>(fragment.meta.file_type_id),
+                         fragment.meta.is_resource ? 1 : 0,
+                         static_cast<unsigned long long>(fragment.meta.hash64));
+            const uint64_t observed = fragment.type == 11u
+                ? static_cast<uint64_t>(fragment.meta.hash32)
+                : fragment.meta.hash64;
+            if (fragment.entry == kInvalidRawEntryIndex || fragment.meta.file_type_id != fragment.type ||
+                !fragment.meta.is_resource || observed != fragment.expected ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index) ||
+                local != kInvalidLocalSlot) {
+                return false;
+            }
+        }
+        for (auto& fragment : files) {
+            uint32_t assigned = kInvalidStrIndex;
+            if (!seh_register_addon(reg, fragment.entry, &assigned) ||
+                !seh_find_existing_slot(module, make, fragment.type, fragment.meta.hash32,
+                                        fragment.meta.hash64, &local, &index)) {
+                return false;
+            }
+            std::fprintf(stderr, "VISE_FRAGMENT %s assigned=%u local=%u lookup=%u\n",
+                         fragment.path.c_str(), assigned, local, index);
+            if (assigned == kInvalidStrIndex || local == kInvalidLocalSlot || index != assigned) return false;
+        }
+        return true;
+    } catch (...) {
+        return false;
+    }
+#else
+    (void)image;
+    (void)provider;
+    return false;
+#endif
+}
 
 StreamHook::~StreamHook() noexcept {
     (void)uninstall();
@@ -1189,7 +1292,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
 StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
 #if VISE_VFS_STREAM_WIN64
     const StreamCall call(this);
-    if (call && g_stream_hook.index->enabled()) {
+    if (call && g_stream_hook.index != nullptr && g_stream_hook.index->enabled()) {
         const auto sync = g_stream_hook.index->try_sync();
         if (sync) {
             const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
@@ -1237,6 +1340,46 @@ bool StreamHook::installed() const noexcept {
     return g_stream_hook.installed.load(std::memory_order_acquire);
 #else
     return false;
+#endif
+}
+
+std::vector<StreamingPoolEntry> snapshot_streaming_pools_1021() noexcept {
+#if !VISE_VFS_STREAM_WIN64
+    return {};
+#else
+    try {
+        const uintptr_t base = find_scarlett_game_base();
+        constexpr uintptr_t kTableBytes = kStreamingModuleTableCount * sizeof(uintptr_t);
+        if (base == 0u ||
+            base > std::numeric_limits<uintptr_t>::max() - kRvaStreamingModuleTable1021 ||
+            base + kRvaStreamingModuleTable1021 >
+                std::numeric_limits<uintptr_t>::max() - (kTableBytes - 1u)) {
+            return {};
+        }
+        const uintptr_t table = base + kRvaStreamingModuleTable1021;
+        std::vector<StreamingPoolEntry> pools;
+        pools.reserve(48u);
+        for (std::size_t index = 0u; index < kStreamingModuleTableCount; ++index) {
+            const uintptr_t slot = table + index * sizeof(uintptr_t);
+            uintptr_t mod = 0u;
+            if (!safe_read_ptr(slot, mod) || mod == 0u ||
+                mod > std::numeric_limits<uintptr_t>::max() - (kStreamingModuleHeaderSize - 1u)) {
+                continue;
+            }
+            std::array<uint8_t, kStreamingModuleHeaderSize> raw{};
+            if (!safe_read_bytes(mod, raw.data(), raw.size())) {
+                continue;
+            }
+            std::optional<StreamingPoolEntry> parsed = parse_streaming_module_header(
+                raw.data(), raw.size(), static_cast<uint32_t>(index));
+            if (parsed.has_value()) {
+                pools.push_back(std::move(*parsed));
+            }
+        }
+        return pools;
+    } catch (...) {
+        return {};
+    }
 #endif
 }
 

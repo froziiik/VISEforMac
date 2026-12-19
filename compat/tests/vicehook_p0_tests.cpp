@@ -100,6 +100,11 @@ void p0_fiber_main()
     WAIT(0);
 }
 
+void p0_keyboard_block_fiber()
+{
+    blockGameInput(VH_BLOCK_KEYBOARD);
+}
+
 } // namespace
 
 int test_vicehook_p0()
@@ -115,7 +120,7 @@ int test_vicehook_p0()
         const auto by_ord = GetProcAddress(dll, MAKEINTRESOURCEA(ordinal));
         CHECK(by_name != nullptr && by_name == by_ord);
     }
-    CHECK(getHookVersion() == 0x000E00u);
+    CHECK(getHookVersion() == 0x001100u);
 
     // 2. Verify vh_pad_kind_observe state transitions.
     {
@@ -149,6 +154,81 @@ int test_vicehook_p0()
         CHECK(!vh_mouse_eat(0u, true, 1u, true, 0u));
     }
 
+    // 3b. VH_BLOCK_KEYBOARD gating, 500 ms expiry, plugin and menu stay unblocked.
+    {
+        using namespace vise::compat;
+        constexpr uint64_t armed = 1000u;
+        constexpr uint64_t fresh = armed + 10u;
+        constexpr uint64_t almost = armed + 499u;
+        constexpr uint64_t expired = armed + 500u;
+
+        CHECK(vh_keyboard_is_key(0x08) && vh_keyboard_is_key(0xFE));
+        CHECK(!vh_keyboard_is_key(0x07) && !vh_keyboard_is_key(0xFF) && !vh_keyboard_is_key(VK_LBUTTON));
+
+        CHECK(vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_ESCAPE, fresh, armed));
+        CHECK(vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, 'V', fresh, armed));
+        CHECK(vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_SHIFT, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_LBUTTON, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, 0xFF, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Plugin, VK_ESCAPE, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Plugin, 'V', fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::ViseMenu, VK_ESCAPE, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::ViseMenu, 'V', fresh, armed));
+        CHECK(vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_ESCAPE, almost, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_ESCAPE, expired, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, 'V', expired, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_ESCAPE, fresh, 0u));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, VK_ESCAPE, armed - 1u, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_PAD_NAV, false, VhKeyCaller::Game, VK_ESCAPE, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(VH_BLOCK_MOUSE, false, VhKeyCaller::Game, VK_ESCAPE, fresh, armed));
+
+        CHECK(vh_keyboard_hide_key(0u, true, VhKeyCaller::Game, 'Z', fresh, armed));
+        CHECK(vh_keyboard_hide_key(0u, true, VhKeyCaller::Game, VK_LBUTTON, fresh, armed));
+        CHECK(!vh_keyboard_hide_key(0u, true, VhKeyCaller::Plugin, 'Z', fresh, armed));
+        CHECK(!vh_keyboard_hide_key(0u, true, VhKeyCaller::ViseMenu, 'Z', fresh, armed));
+        CHECK(!vh_keyboard_hide_key(0u, true, VhKeyCaller::Game, 'Z', expired, armed));
+
+        CHECK(vh_keyboard_filter_async(0x8001, true) == 0);
+        CHECK(vh_keyboard_filter_async(0x8001, false) == 0x8001);
+        CHECK(vh_keyboard_clear_down_bit(static_cast<unsigned char>(0x81), true) == 0x01);
+        CHECK(vh_keyboard_clear_down_bit(static_cast<unsigned char>(0x81), false) == 0x81);
+
+        std::array<unsigned char, 256> state{};
+        state.fill(static_cast<unsigned char>(0x81));
+        for (int vk = 0; vk < 256; ++vk) {
+            const bool hide = vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Game, vk, fresh, armed);
+            state[static_cast<size_t>(vk)] = vh_keyboard_clear_down_bit(state[static_cast<size_t>(vk)], hide);
+        }
+        CHECK(state[VK_ESCAPE] == 0x01);
+        CHECK(state[static_cast<size_t>('V')] == 0x01);
+        CHECK(state[VK_SHIFT] == 0x01);
+        CHECK(state[VK_LBUTTON] == 0x81);
+
+        std::array<unsigned char, 256> plugin_state{};
+        plugin_state.fill(static_cast<unsigned char>(0x80));
+        for (int vk = 0; vk < 256; ++vk) {
+            const bool hide = vh_keyboard_hide_key(VH_BLOCK_KEYBOARD, false, VhKeyCaller::Plugin, vk, fresh, armed);
+            plugin_state[static_cast<size_t>(vk)] =
+                vh_keyboard_clear_down_bit(plugin_state[static_cast<size_t>(vk)], hide);
+        }
+        CHECK(plugin_state[VK_ESCAPE] == 0x80);
+        CHECK(plugin_state[static_cast<size_t>('V')] == 0x80);
+        CHECK(plugin_state[VK_LBUTTON] == 0x80);
+
+        CHECK(vh_keyboard_force_raw_up(true, true));
+        CHECK(!vh_keyboard_force_raw_up(false, true));
+        CHECK(!vh_keyboard_force_raw_up(true, false));
+        CHECK(vh_keyboard_raw_message(0x100u, true) == 0x101u);
+        CHECK(vh_keyboard_raw_message(0x104u, true) == 0x105u);
+        CHECK(vh_keyboard_raw_message(0x101u, true) == 0x101u);
+        CHECK(vh_keyboard_raw_message(0x100u, false) == 0x100u);
+        CHECK(vh_keyboard_raw_stride(25u) == 32u);
+        CHECK(vh_keyboard_raw_stride(40u) == 40u);
+        CHECK(vh_keyboard_raw_flags(0u, true) == 1u);
+        CHECK(vh_keyboard_raw_flags(0x4u, true) == 0x5u);
+        CHECK(vh_keyboard_raw_flags(0u, false) == 0u);
+    }
+
     // 4. Verify getMouseState null/size guards and getHookFeature probes.
     {
         CHECK(getMouseState(nullptr) == FALSE);
@@ -162,8 +242,8 @@ int test_vicehook_p0()
         CHECK(getHookFeature("getPadKind") == 1);
         CHECK(getHookFeature("getMouseState") == 1);
         CHECK(getHookFeature("getHookFeature") == 1);
-        CHECK(getHookFeature("memRead") == 0);
-        CHECK(getHookFeature("audioPlay") == 0);
+        CHECK(getHookFeature("memRead") == 1);
+        CHECK(getHookFeature("audioPlay") == 1);
     }
 
     // 5. Verify off-fiber nativeCall refusal + in-fiber 3-fault SEH circuit breaker.
@@ -194,6 +274,28 @@ int test_vicehook_p0()
         CHECK(core.dispatch(0.016) == VISE_OK);
         CHECK(core.dispatch(0.016) == VISE_OK);
 
+        // Distinct module: scriptUnregister only flags a fiber that is still live,
+        // and the next tick would also cancel a second script on the same module.
+        const HMODULE keyboard_mod = reinterpret_cast<HMODULE>(static_cast<uintptr_t>(0x33400u));
+        scriptRegister(keyboard_mod, &p0_keyboard_block_fiber);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        const auto& control = attachment.control();
+        CHECK(control.key_blocked(VK_ESCAPE) == 1);
+        CHECK(control.key_blocked(static_cast<uint32_t>('V')) == 1);
+        CHECK(control.key_blocked(VK_LBUTTON) == 0);
+        CHECK(core.dispatch(0.016) == VISE_OK);
+        const int console_key = getHookKey(VH_KEY_CONSOLE);
+        const int reload_key = getHookKey(VH_KEY_RELOAD);
+        const auto blocked_after_tick = [&](uint32_t vk) {
+            const bool hook_key = vk != 0u && (vk == static_cast<uint32_t>(console_key) ||
+                                               vk == static_cast<uint32_t>(reload_key));
+            return hook_key ? 1 : 0;
+        };
+        CHECK(control.key_blocked(VK_ESCAPE) == blocked_after_tick(VK_ESCAPE));
+        CHECK(control.key_blocked(static_cast<uint32_t>('V')) == blocked_after_tick(static_cast<uint32_t>('V')));
+        CHECK(control.key_blocked(VK_LBUTTON) == 0);
+
+        scriptUnregister(keyboard_mod);
         scriptUnregister(fake_mod);
         attachment.detach();
         g_p0_fx = nullptr;

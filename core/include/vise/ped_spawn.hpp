@@ -31,6 +31,7 @@
 
 #include <array>
 #include <atomic>
+#include <cstddef>
 #include <cstdint>
 
 namespace vise::core {
@@ -101,6 +102,41 @@ struct PedSpawnNative {
 };
 
 void collect_ped_tasks(PedSpawnNative& native) noexcept;
+
+// The title was built as an executable, so it reaches its thread-local block
+// as slot 0 of the thread's TLS array: `mov rax, gs:[0x58]` then `[rax]`. A
+// host that maps it as a library gets another TLS index. larp-loader, as VODKA
+// and Tequila ship it, rewrites each such load as `call thunk; nop4` with a
+// thunk of `mov rax, gs:[0x58]; lea rax, [rax + index*8]; ret` and sets the
+// title's `_tls_index` to 0, so on such a host only the title's own loads tell
+// the slot.
+inline constexpr std::size_t title_tls_load_size = 9u;
+inline constexpr std::size_t title_tls_thunk_size = 17u;
+
+// From the 9 bytes of one `mov rax, gs:[0x58]` of the title at address `at`:
+// 0 when the load is unchanged (`out_thunk` 0), 1 when it was rewritten
+// (`out_thunk` = the thunk it calls), -1 when the bytes are neither.
+// A host may place that thunk before the image (VictoryBogdy 2.6.0 uses
+// `image_base - 0x10000`); the rel32 is signed and may be negative.
+int32_t decode_title_tls_load(const uint8_t* load, uintptr_t at, uintptr_t& out_thunk) noexcept;
+
+// The slot a redirect thunk for rax adds (its first 17 bytes), or -1 when the
+// bytes are not one or the slot is out of the TLS array's range.
+int32_t decode_title_tls_thunk(const uint8_t* thunk) noexcept;
+
+// classify_title_tls_load: one look at the load and, when it is a redirect, the
+// thunk bytes. `thunk_bytes` is ignored unless the load is a redirect.
+//   >= 0                  the slot the thunk adds
+//   kTitleTlsNotRedirect  the load is not a redirect (or its thunk address is 0);
+//                         the PE `_tls_index` holds
+//   kTitleTlsUnread       `load` is null, or the load is a redirect to a non-zero
+//                         thunk and `thunk_bytes` is null (that thunk was not
+//                         readable yet — the caller must look again)
+inline constexpr int32_t kTitleTlsNotRedirect = -1;
+inline constexpr int32_t kTitleTlsUnread = -2;
+
+int32_t classify_title_tls_load(const uint8_t* load, uintptr_t at,
+                                const uint8_t* thunk_bytes) noexcept;
 
 vise_status_t ped_spawn_native(void* user, NativeCallContext& ctx) noexcept;
 

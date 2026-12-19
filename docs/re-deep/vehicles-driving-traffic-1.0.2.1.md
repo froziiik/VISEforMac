@@ -98,6 +98,18 @@ Two cars freshly spawned from one model differed in about 55 of about 140 items,
 
 Recipe, copy one car's look onto another: read the source item list and dirt; on the target remove the items it has that the source lacks; add the source's items; set dirt; read the target's list back about 1.5 s later and repeat for missing items (3 rounds were enough); apply to at most 2 cars per tick to keep a frame short.
 
+### Parts breaking off
+
+Tested by crashing one police car (fragment type `montagne`, 58 pieces, 26 fitted parts) and watching its roof light bar (`cmn_siren_roofbar1_02`).
+
+| Native | Hash | RVA | Finding |
+| :--- | :--- | :--- | :--- |
+| `VEHICLE::SET_VEHICLE_CAN_BREAK` | `0x4B9B99EE3A1262A6` | `0x04A922D0` | With `false` the light bar still fell off: it sets the vehicle's own fragment instance only. `called`, seen on screen, 2026-12-17 |
+| `VEHICLE::_SET_VEHICLE_PART_CAN_BE_BROKEN_OFF` | `0x4206462198644846` | `0x02B79260` | With `false` the light bar still fell off. `called`, seen on screen, 2026-12-17 |
+| `VISE::_SET_ENTITY_CAN_BREAK` | `0x5649534546524731` | | With `false` the light bar stayed on: it sets the 26 fitted parts' instances too. `called`, seen on screen, 2026-12-17 |
+
+Each fitted part has a fragment instance of its own, with its own switches. The vehicle's instance points at its cache (`+0x170`); the cache heads a list of the parts' caches (`+0x488` first, then `+0x478` next), and a cache points back at its instance (`+0x100`). `read`, 2026-12-17.
+
 ## 9. Traffic lights
 
 | Native | Hash | RVA | Finding |

@@ -140,6 +140,7 @@ struct FirstPersonController {
             component = 0u;
             applied = false;
             restoring = false;
+            next_verify = 0.0;
         }
         const bool finite_now = std::isfinite(now_seconds);
         if (!std::isfinite(next_verify)) {
@@ -157,10 +158,10 @@ struct FirstPersonController {
                     adopt(caught, ops);
                 }
             }
-        } else if (component == 0u || (finite_now && now_seconds >= next_verify)) {
+        } else if (finite_now ? (now_seconds >= next_verify) : (component == 0u)) {
             if (arm(ops)) {
                 // Wait for camera update on next frame(s).
-            } else if (component != 0u && finite_now) {
+            } else if (finite_now) {
                 next_verify = now_seconds + kFpVerifyRetryBackoffSec;
             }
         }

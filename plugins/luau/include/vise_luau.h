@@ -250,6 +250,17 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_shop_bridge_fn)(
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
         vise_luau_set_shop_bridge
 
+/* Bind or clear the weapon-wheel item catalog (vise.item). Passing NULL clears
+ * the bridge. Rows already published stay until the host restores the catalogs.
+ * The struct lives in vise/item_catalog.hpp; this header stays C-compatible. */
+struct vise_item_catalog_api_v1;
+typedef vise_status_t (VISE_CALL *vise_luau_set_item_catalog_bridge_fn)(
+    const struct vise_item_catalog_api_v1 *bridge);
+
+#define VISE_LUAU_SET_ITEM_CATALOG_BRIDGE \
+    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL \
+        vise_luau_set_item_catalog_bridge
+
 /* Invoke registered vise.ui.on_menu (when overlay_open != 0) and vise.ui.on_hud
  * (every frame) callbacks across all loaded scripts on the render thread.
  * Thread-safe with respect to script ticks; vise.native.call remains unavailable

@@ -31,7 +31,11 @@ inline constexpr uint64_t SET_PLAYER_WANTED_LEVEL            = 0x88C97E5E37D82C5
 inline constexpr uint64_t SET_POLICE_IGNORE_PLAYER           = 0x3CDC5451252F7504ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_EVERYONE_IGNORE_PLAYER         = 0x76DA47ADCB9CF589ULL; // (Ped, b) -> void (3 -> 0)
 inline constexpr uint64_t IS_PLAYER_FREE_AIMING              = 0xB41E31626C906982ULL; // (i32 player) -> bool
-inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL; // (i32, b) -> void (2 -> 0)
+// (i32 playerIdx, b) -> void (2 -> 0). NOT damage immunity.
+// Impl 0x045109E0 writes CPedPlayerControlComponent (CPedECS_C33+0x1078) byte +0x14C,
+// the action-mode latch beside SET_PED_USING_ACTION_MODE's duration dword at +0x148.
+// A true write forces the combat/action idle (#336). Real invincibility is SET_ENTITY_INVINCIBLE.
+inline constexpr uint64_t SET_PLAYER_INVINCIBLE              = 0x7FB384F8DD8F14DFULL;
 inline constexpr uint64_t SET_WANTED_ACTION_IGNORED_FOR_PED  = 0xC6E004E4798B2EC7ULL; // (Ped, b) -> void (3 -> 0)
 // Criminal record & heat (LAW::, 1.0.2.1). Layouts from docs/re-shards rage.tools sweep;
 // only _GET_NUM_LAW_PURSUERS and _SUPPRESS_WITNESS_REPORTS_FOR_PED match an SDK vise::game::Law wrapper.
@@ -119,6 +123,9 @@ inline constexpr uint64_t GET_ID_OF_THIS_THREAD              = 0x9410969FAAADA3C
 inline constexpr uint64_t SET_ENTITY_COLLISION               = 0xF6BAC47309907DF6ULL; // (Entity, b, b, b) -> void (5 -> 0)
 inline constexpr uint64_t SET_ENTITY_COMPLETELY_DISABLE_COL  = 0xB7EC78A51FA7F137ULL; // (Entity, b, b) -> void (4 -> 0)
 inline constexpr uint64_t FREEZE_ENTITY_POSITION             = 0x294E68AB82610485ULL; // (Entity, b) -> void (3 -> 0)
+// Fresh mid-air creates stay kinematic until this is cleared (docs/re-shards/streaming-physics-ai-1.0.2.1.md).
+inline constexpr uint64_t SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION = 0x09FD360B8BF34B0CULL; // (Entity, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_ENTITY_LOAD_COLLISION_FLAG     = 0x12B7F8D164611CE5ULL; // (Entity, b) -> void (3 -> 0)
 inline constexpr uint64_t GET_ENTITY_SPEED                   = 0x5ACC207E04945AEFULL; // (Entity) -> f32 (2 -> 1)
 inline constexpr uint64_t GET_ENTITY_SPEED_VECTOR            = 0x95BE623A0D24F67EULL; // (Entity, b) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_FORWARD_VECTOR          = 0xA44F6468DBED263FULL; // (Entity) -> Vec3 (2 -> 2)
@@ -131,6 +138,10 @@ inline constexpr uint32_t kSetEntityHeadingArgCells          = 3u; // guid (2) +
 inline constexpr uint32_t kSetEntityHeadingRetCells          = 0u;
 inline constexpr uint64_t GET_ENTITY_VELOCITY                = 0x27306B56B7FA2D4EULL; // (Entity, i32) -> Vec3 (3 -> 2)
 inline constexpr uint64_t GET_ENTITY_MODEL                   = 0x6DEF2C9A2589560CULL; // (Entity) -> u64 (2 -> 1)
+inline constexpr uint64_t DOES_ENTITY_BELONG_TO_THIS_SCRIPT  = 0x341ECCCD9DD4E67FULL; // (Entity) -> b (2 -> 1)
+inline constexpr uint64_t GET_ENTITY_BONE_INDEX_BY_NAME      = 0x3893EDB145357016ULL; // (Entity, u32 boneName) -> i32 (3 -> 1)
+inline constexpr uint64_t GET_WORLD_POSITION_OF_ENTITY_BONE  = 0xCB97E35A7D305AF1ULL; // (Entity, i32 bone) -> Vec3 (3 -> 2)
+inline constexpr uint64_t GET_OFFSET_FROM_ENTITY_GIVEN_WORLD_COORDS = 0xD3651963B68394E5ULL; // (Entity, Vec3) -> Vec3 (4 -> 2)
 inline constexpr uint64_t ATTACH_ENTITY_TO_ENTITY            = 0x54F86920946442C7ULL; // (Entity, Entity, i32 bone, Vec3 pos, Vec3 rotRad, b, b, b, b, i32 rotOrder) -> void (14 -> 0, RADIANS!)
 inline constexpr uint64_t DETACH_ENTITY                      = 0x4071352C9B321629ULL; // (Entity, b dynamic, b collision) -> void (4 -> 0)
 inline constexpr uint64_t SET_PLAYER_CONTROL                 = 0xD9EE36D7A7D55161ULL; // (i32 playerIndex, b bHasControl, i32 flags) -> void (3 -> 0)
@@ -308,6 +319,12 @@ inline constexpr uint64_t SET_VEHICLE_OUT_OF_CONTROL         = 0x6F3C6EA75E7D4D1
 inline constexpr uint64_t EXPLODE_VEHICLE                    = 0x13A896288A231261ULL; // (Vehicle, b unused, b useLastCulprit, Entity) -> void (6 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_A              = 0xE0EF4FFB6A7C23C7ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HOTWIRE_B              = 0xEF7185CF3B34C7C6ULL; // (Vehicle, b) -> void (3 -> 0)
+// Ownership, stolen/wanted flags & alarm state (GlobalECS_G1E / CVehicleECS_C09, binary-verified 1.0.2.1)
+inline constexpr uint64_t SET_VEHICLE_HAS_BEEN_OWNED_BY_PLAYER = 0x12C6863A44A5C057ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_STOLEN                = 0x200DA36593CD037EULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_IS_WANTED                = 0x61DEA2C9752A9062ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM                    = 0xAF1B44ADE11A2AB3ULL; // (Vehicle, b) -> void (3 -> 0)
+inline constexpr uint64_t SET_VEHICLE_ALARM_TIME               = 0x10F7701F2CDFDC59ULL; // (Vehicle, i32) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_GRAVITY                = 0x588ADBCC60B33179ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t MODIFY_VEHICLE_TOP_SPEED           = 0x8B353295CA526C73ULL; // (Vehicle, f32 pctDelta [-99..100]) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_CHEAT_POWER_INCREASE   = 0xAD41E5E73182066BULL; // (Vehicle, f32 powerMult) -> void (3 -> 0)
@@ -378,6 +395,7 @@ inline constexpr uint64_t LOWER_CONVERTIBLE_ROOF             = 0x2B04D92D74EB602
 inline constexpr uint64_t RAISE_CONVERTIBLE_ROOF             = 0x7B979FB614C5499EULL; // (Vehicle, b instantly) -> void (3 -> 0)
 inline constexpr uint64_t SET_VEHICLE_HAS_UNBREAKABLE_LIGHTS = 0xFD75FA0D36FC7AA1ULL; // (Vehicle, b) -> void (3 -> 0)
 inline constexpr uint64_t DELETE_VEHICLE                     = 0x73B58F071DF56F62ULL; // (AlignedHandle*) -> void (1 -> 0, zeroes 16B!)
+inline constexpr uint64_t GET_CLOSEST_VEHICLE                = 0xC9BAE7E4AD0BA2FCULL; // (Vec3, f32 radius, u64 model, i32 flags) -> Vehicle (5 -> 2)
 
 // Weapons & Fire
 inline constexpr uint64_t IS_WEAPON_VALID                    = 0xA30CCB4C6C838EE9ULL; // (u32) -> b (1 -> 1)
@@ -490,6 +508,7 @@ inline constexpr uint64_t SET_WETNESS_OVERRIDE               = 0xA0A82DD5D52BBF6
 inline constexpr uint64_t CLEAR_WETNESS_OVERRIDE             = 0xA117AF47CF2C2E11ULL; // () -> void (0 -> 0, writes -0.01f to clear override)
 inline constexpr uint64_t SET_WIND_SPEED                     = 0x23FB56602FF3D27DULL; // (f32) -> void (1 -> 0, min floor; < 0.0f clears)
 inline constexpr uint64_t SET_TIME_SCALE                     = 0xAF7AB7A9697D509FULL; // (f32) -> void (1 -> 0)
+inline constexpr uint64_t GET_FRAME_COUNT                    = 0x030EFF3E882056A7ULL; // () -> u32 (0 -> 1, MISC::GET_FRAME_COUNT)
 inline constexpr uint64_t SET_GAME_PAUSED                    = 0xD74E21B50513F772ULL; // (b) -> void (1 -> 0)
 inline constexpr uint64_t CLEAR_AREA                         = 0x15882A4EC477D569ULL; // (Vec3, f32, u64 clearFlagsMask) -> void (4 -> 0)
 inline constexpr uint64_t CLEAR_AREA_OF_PEDS                 = 0x13EF4B1E67AE2185ULL; // (Vec3, f32, b, b, i32) -> void (6 -> 0)

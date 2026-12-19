@@ -7,10 +7,15 @@ _Static_assert(sizeof(vise_handle_t) == 8, "handle uses fixed-width fields");
 _Static_assert(sizeof(vise_str_view_t) == 16, "x64 string view layout");
 _Static_assert(sizeof(vise_native_ctx_v1) == 304, "x64 native call context layout");
 _Static_assert(sizeof(vise_target_image_info_v1) == 40, "x64 target image info layout");
-_Static_assert(sizeof(vise_draw_api_v1) == 80, "x64 draw api layout");
+_Static_assert(sizeof(vise_draw_api_v1) == 136, "x64 draw api layout");
 _Static_assert(offsetof(vise_draw_api_v1, draw_text_px) == 64, "x64 ABI 1.8 draw_text_px offset");
+_Static_assert(offsetof(vise_draw_api_v1, draw_rect_gradient) == 80, "x64 ABI 1.10 draw_rect_gradient offset");
+_Static_assert(offsetof(vise_draw_api_v1, destroy_canvas) == 128, "x64 ABI 1.10 destroy_canvas offset");
 _Static_assert(sizeof(vise_pause_command_v1) == 32, "x64 pause command layout");
-_Static_assert(sizeof(vise_pause_entry_desc_v1) == 48, "x64 pause entry desc layout");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_kind) == 48, "ABI 1.5 pause prefix");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_index) == 52, "pause stock index offset");
+_Static_assert(offsetof(vise_pause_entry_desc_v1, icon_key) == 56, "pause texture key offset");
+_Static_assert(sizeof(vise_pause_entry_desc_v1) == 64, "x64 pause entry desc layout");
 _Static_assert(sizeof(vise_hook_desc_v1) == 48, "x64 hook desc layout");
 _Static_assert(sizeof(vise_host_api_v1) == 240, "x64 host table layout");
 _Static_assert(offsetof(vise_host_api_v1, ctx) == 8, "x64 context offset");
@@ -37,6 +42,8 @@ _Static_assert(offsetof(vise_host_api_v1, register_hook) == 216, "x64 ABI 1.6 re
 _Static_assert(offsetof(vise_host_api_v1, unregister_hook) == 224, "x64 ABI 1.6 unregister_hook offset");
 _Static_assert(offsetof(vise_host_api_v1, read_log) == 232, "x64 ABI 1.7 read_log offset");
 _Static_assert(sizeof(vise_plugin_info_v1) == 56, "x64 plugin info layout");
+_Static_assert(offsetof(vise_anim_pose_override_v1, scale_x) == 56, "pose scale follows ttl_ms");
+_Static_assert(sizeof(vise_anim_pose_override_v1) == 72, "x64 pose override with scale");
 #endif
 
 static struct {

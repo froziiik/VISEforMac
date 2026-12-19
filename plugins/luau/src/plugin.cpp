@@ -1,6 +1,7 @@
 #include <vise.hpp>
 #include <vise_story.hpp>
 #include <vise/clothing_inventory.hpp>
+#include <vise/item_catalog.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/subtitle.hpp>
@@ -9,6 +10,8 @@
 
 #include "anim_runtime.hpp"
 #include "directory_watch.hpp"
+#include "vehicle_addons.hpp"
+#include "weapon_catalog_runtime.hpp"
 #include "guarded_read.hpp"
 #include "hot_state.hpp"
 #include "input_keys.hpp"
@@ -293,9 +296,28 @@ constexpr std::int64_t kPoseMaxTtlMs = 86400000LL * 365LL;
 
 [[nodiscard]] bool shop_api_usable(const vise_shop_catalog_api_v1* api) noexcept
 {
-    return api && api->ctx && api->size >= sizeof(vise_shop_catalog_api_v1) &&
-           api->version == VISE_SHOP_CATALOG_API_VERSION && api->add_item && api->remove_item &&
-           api->clear_owner && api->is_available && api->get_observed_count;
+    constexpr auto base =
+        static_cast<uint32_t>(offsetof(vise_shop_catalog_api_v1, observed_collections));
+    return api && api->ctx && api->size >= base && api->version == VISE_SHOP_CATALOG_API_VERSION &&
+           api->add_item && api->remove_item && api->clear_owner && api->is_available &&
+           api->get_observed_count;
+}
+
+[[nodiscard]] bool item_api_usable(const vise_item_catalog_api_v1* api) noexcept
+{
+    return api && api->ctx && api->size >= sizeof(vise_item_catalog_api_v1) &&
+           api->version == VISE_ITEM_CATALOG_API_VERSION && api->register_item &&
+           api->is_registered && api->registered_count && api->list_registered && api->is_available;
+}
+
+[[nodiscard]] bool shop_snapshot_ready(const vise_shop_catalog_api_v1* api) noexcept
+{
+    if (!shop_api_usable(api))
+        return false;
+    constexpr auto need = static_cast<uint32_t>(
+        offsetof(vise_shop_catalog_api_v1, observed_collections) +
+        sizeof(vise_shop_catalog_api_v1::observed_collections));
+    return api->size >= need && api->observed_collections != nullptr;
 }
 // 0 is a text_set claim that has not been committed yet. Live scripts start at 1.
 std::atomic<std::uint64_t> g_next_text_owner_id{1u};
@@ -2140,6 +2162,7 @@ private:
     static int anim_list_custom(lua_State*);
     static int anim_graph_list(lua_State*);
     static int anim_graph_has(lua_State*);
+    static int anim_graph_info(lua_State*);
     static int anim_graph_send_signal(lua_State*);
     static int anim_graph_trigger_event(lua_State*);
     static int anim_graph_set_bool(lua_State*);
@@ -2161,7 +2184,22 @@ private:
     static int shop_remove_item(lua_State*);
     static int shop_clear(lua_State*);
     static int shop_observed_count(lua_State*);
+    static int shop_observed_collections(lua_State*);
     static const vise_shop_catalog_api_v1* shop_api(lua_State* vm);
+    static int item_is_available(lua_State*);
+    static int item_register_wheel_item(lua_State*);
+    static int item_is_registered(lua_State*);
+    static int item_list_registered(lua_State*);
+    static const vise_item_catalog_api_v1* item_api(lua_State* vm);
+    static int vehicle_addons_list(lua_State*);
+    static int vehicle_addons_has(lua_State*);
+    static std::vector<vise::luau::VehicleAddon> vehicle_addons_for(lua_State* vm);
+    static vise::luau::weapon::WeaponCatalogSnapshot weapon_snapshot(lua_State* vm);
+    static int weapon_is_available(lua_State*);
+    static int weapon_catalog(lua_State*);
+    static int weapon_find(lua_State*);
+    static int weapon_ammo_catalog(lua_State*);
+    static int weapon_default_ammo(lua_State*);
     static int native_interface_call(lua_State*);
     static int memory_read(lua_State*);
     static int memory_read_string(lua_State*);
@@ -2263,6 +2301,11 @@ private:
     static int gameui_phone_contact_add(lua_State*);
     static int gameui_phone_contact_remove(lua_State*);
     static int gameui_phone_contact_poll(lua_State*);
+    static int gameui_phone_contact_callable_add(lua_State*);
+    static int gameui_phone_contact_callable_remove(lua_State*);
+    static int gameui_phone_contact_callable_clear(lua_State*);
+    static int gameui_phone_contact_callable_poll(lua_State*);
+    static int gameui_phone_contact_callable_choose(lua_State*);
     static int gameui_phone_reminder_add(lua_State*);
     static int gameui_phone_message_send(lua_State*);
     static int gameui_phone_feed_post(lua_State*);
@@ -2296,6 +2339,10 @@ private:
     static int gameui_text_key(lua_State*);
     static int gameui_text_key_release(lua_State*);
     static int gameui_text_set(lua_State*);
+    static int gameui_text_override(lua_State*);
+    static int gameui_text_set_common(lua_State*, bool over_title);
+    static int gameui_phone_select_watch(lua_State*);
+    static int gameui_phone_select_poll(lua_State*);
     static int gameui_text_clear(lua_State*);
     static int gameui_map_style_add(lua_State*);
     static int gameui_map_style_remove(lua_State*);
@@ -2407,7 +2454,11 @@ private:
     // Label watches this script holds. The core counts holders and puts forced
     // rows back when the last one lets go, so a reloaded script keeps them.
     std::vector<uint32_t> owned_label_watches_;
+    std::vector<uint32_t> owned_select_watches_;
     std::vector<uint32_t> owned_phone_contacts_;
+    // Callable Contacts rows this script registered. contact_clear and unload
+    // remove only these ids. The process-wide C clear stays with the host.
+    std::vector<uint32_t> owned_callable_contacts_;
     uint32_t owned_phone_call_id_ = 0u;
     uint32_t owned_phone_overlay_token_ = 0u;
     bool loading_ = true;
@@ -3079,9 +3130,11 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "is_available");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "pose");
-    lua_createtable(vm, 0, 13);
+    lua_createtable(vm, 0, 14);
     lua_pushcfunction(vm, anim_graph_list, "vise.anim.graph.list");
     lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, anim_graph_info, "vise.anim.graph.info");
+    lua_setfield(vm, -2, "info");
     lua_pushcfunction(vm, anim_graph_has, "vise.anim.graph.has");
     lua_setfield(vm, -2, "has");
     lua_pushcfunction(vm, anim_graph_send_signal, "vise.anim.graph.send_signal");
@@ -3112,7 +3165,7 @@ int Script::install_api(lua_State* vm)
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "anim");
 
-    lua_createtable(vm, 0, 5);
+    lua_createtable(vm, 0, 6);
     lua_pushcfunction(vm, shop_is_available, "vise.shop.is_available");
     lua_setfield(vm, -2, "is_available");
     lua_pushcfunction(vm, shop_add_item, "vise.shop.add_item");
@@ -3123,8 +3176,44 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "clear");
     lua_pushcfunction(vm, shop_observed_count, "vise.shop.observed_count");
     lua_setfield(vm, -2, "observed_count");
+    lua_pushcfunction(vm, shop_observed_collections, "vise.shop.observed_collections");
+    lua_setfield(vm, -2, "observed_collections");
     lua_setreadonly(vm, -1, true);
     lua_setfield(vm, -2, "shop");
+
+    lua_createtable(vm, 0, 4);
+    lua_pushcfunction(vm, item_is_available, "vise.item.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, item_register_wheel_item, "vise.item.register_wheel_item");
+    lua_setfield(vm, -2, "register_wheel_item");
+    lua_pushcfunction(vm, item_is_registered, "vise.item.is_registered");
+    lua_setfield(vm, -2, "is_registered");
+    lua_pushcfunction(vm, item_list_registered, "vise.item.list_registered");
+    lua_setfield(vm, -2, "list_registered");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "item");
+
+    lua_createtable(vm, 0, 2);
+    lua_pushcfunction(vm, vehicle_addons_list, "vise.vehicle_addons.list");
+    lua_setfield(vm, -2, "list");
+    lua_pushcfunction(vm, vehicle_addons_has, "vise.vehicle_addons.has");
+    lua_setfield(vm, -2, "has");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "vehicle_addons");
+
+    lua_createtable(vm, 0, 5);
+    lua_pushcfunction(vm, weapon_is_available, "vise.weapon.is_available");
+    lua_setfield(vm, -2, "is_available");
+    lua_pushcfunction(vm, weapon_catalog, "vise.weapon.catalog");
+    lua_setfield(vm, -2, "catalog");
+    lua_pushcfunction(vm, weapon_find, "vise.weapon.find");
+    lua_setfield(vm, -2, "find");
+    lua_pushcfunction(vm, weapon_ammo_catalog, "vise.weapon.ammo_catalog");
+    lua_setfield(vm, -2, "ammo_catalog");
+    lua_pushcfunction(vm, weapon_default_ammo, "vise.weapon.default_ammo");
+    lua_setfield(vm, -2, "default_ammo");
+    lua_setreadonly(vm, -1, true);
+    lua_setfield(vm, -2, "weapon");
 
     lua_createtable(vm, 0, 2);
     lua_pushcfunction(vm, memory_read, "vise.memory.read");
@@ -3342,7 +3431,7 @@ int Script::install_api(lua_State* vm)
     lua_pushcfunction(vm, gameui_save_set, "vise.gameui.save_set");
     lua_setfield(vm, -2, "save_set");
 
-    lua_createtable(vm, 0, 28);
+    lua_createtable(vm, 0, 33);
     lua_pushcfunction(vm, gameui_phone_app_add, "vise.gameui.phone.app_add");
     lua_setfield(vm, -2, "app_add");
     lua_pushcfunction(vm, gameui_phone_app_remove, "vise.gameui.phone.app_remove");
@@ -3369,6 +3458,10 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "label_watch");
     lua_pushcfunction(vm, gameui_phone_label_show, "vise.gameui.phone.label_show");
     lua_setfield(vm, -2, "label_show");
+    lua_pushcfunction(vm, gameui_phone_select_watch, "vise.gameui.phone.select_watch");
+    lua_setfield(vm, -2, "select_watch");
+    lua_pushcfunction(vm, gameui_phone_select_poll, "vise.gameui.phone.select_poll");
+    lua_setfield(vm, -2, "select_poll");
     lua_pushcfunction(vm, gameui_phone_label_rows, "vise.gameui.phone.label_rows");
     lua_setfield(vm, -2, "label_rows");
     lua_pushcfunction(vm, gameui_phone_reminder_add, "vise.gameui.phone.reminder_add");
@@ -3387,6 +3480,16 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "screen_rect");
     lua_pushcfunction(vm, gameui_phone_set_screen_rect, "vise.gameui.phone.set_screen_rect");
     lua_setfield(vm, -2, "set_screen_rect");
+    lua_pushcfunction(vm, gameui_phone_contact_callable_add, "vise.gameui.phone.contact_add");
+    lua_setfield(vm, -2, "contact_add");
+    lua_pushcfunction(vm, gameui_phone_contact_callable_remove, "vise.gameui.phone.contact_remove");
+    lua_setfield(vm, -2, "contact_remove");
+    lua_pushcfunction(vm, gameui_phone_contact_callable_clear, "vise.gameui.phone.contact_clear");
+    lua_setfield(vm, -2, "contact_clear");
+    lua_pushcfunction(vm, gameui_phone_contact_callable_poll, "vise.gameui.phone.contact_poll");
+    lua_setfield(vm, -2, "contact_poll");
+    lua_pushcfunction(vm, gameui_phone_contact_callable_choose, "vise.gameui.phone.contact_choose");
+    lua_setfield(vm, -2, "contact_choose");
     lua_pushcfunction(vm, gameui_phone_call_show, "vise.gameui.phone.call_show");
     lua_setfield(vm, -2, "call_show");
     lua_pushcfunction(vm, gameui_phone_call_update, "vise.gameui.phone.call_update");
@@ -3454,6 +3557,8 @@ int Script::install_api(lua_State* vm)
     lua_setfield(vm, -2, "text_set");
     lua_pushcfunction(vm, gameui_text_clear, "vise.gameui.text_clear");
     lua_setfield(vm, -2, "text_clear");
+    lua_pushcfunction(vm, gameui_text_override, "vise.gameui.text_override");
+    lua_setfield(vm, -2, "text_override");
 
     lua_createtable(vm, 0, 4);
     lua_pushcfunction(vm, gameui_map_style_add, "vise.gameui.map.style_add");
@@ -4852,39 +4957,127 @@ int Script::anim_is_playing(lua_State* vm)
 
 namespace {
 
-void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets)
+void push_graph_signal(lua_State* vm, const vise::luau::anim::AnimGraphSignal& sig)
+{
+    int records = 0;
+    if (sig.has_hash)
+        ++records;
+    if (sig.has_kind)
+        ++records;
+    if (!sig.name.empty())
+        ++records;
+    lua_createtable(vm, 0, records > 0 ? records : 1);
+    if (sig.has_hash) {
+        lua_pushnumber(vm, static_cast<double>(sig.hash));
+        lua_setfield(vm, -2, "hash");
+    }
+    if (sig.has_kind) {
+        lua_pushlstring(vm, sig.kind.data(), sig.kind.size());
+        lua_setfield(vm, -2, "kind");
+    }
+    if (!sig.name.empty()) {
+        lua_pushlstring(vm, sig.name.data(), sig.name.size());
+        lua_setfield(vm, -2, "name");
+    }
+}
+
+void push_custom_anim_asset(lua_State* vm, const vise::luau::anim::CustomAnimAsset& asset, bool graph_meta)
+{
+    int records = 7;
+    if (graph_meta) {
+        records += asset.has_name_hash ? 1 : 0;
+        records += asset.has_version ? 1 : 0;
+        records += asset.has_state_count ? 1 : 0;
+        records += asset.has_signal_count ? 1 : 0;
+        records += asset.has_signals ? 1 : 0;
+    }
+    lua_createtable(vm, 0, records);
+    lua_pushlstring(vm, asset.kind.data(), asset.kind.size());
+    lua_setfield(vm, -2, "kind");
+    lua_pushlstring(vm, asset.name.data(), asset.name.size());
+    lua_setfield(vm, -2, "name");
+    lua_pushnumber(vm, static_cast<double>(asset.hash32));
+    lua_setfield(vm, -2, "hash32");
+    lua_pushnumber(vm, static_cast<double>(asset.str_index));
+    lua_setfield(vm, -2, "str_index");
+    lua_pushboolean(vm, asset.addon ? 1 : 0);
+    lua_setfield(vm, -2, "addon");
+    lua_pushlstring(vm, asset.path.data(), asset.path.size());
+    lua_setfield(vm, -2, "path");
+    lua_createtable(vm, static_cast<int>(asset.clips.size()), 0);
+    for (std::size_t c = 0; c < asset.clips.size(); ++c) {
+        const auto& clip = asset.clips[c];
+        lua_createtable(vm, 0, 3);
+        lua_pushlstring(vm, clip.name.data(), clip.name.size());
+        lua_setfield(vm, -2, "name");
+        lua_pushnumber(vm, static_cast<double>(clip.hash32));
+        lua_setfield(vm, -2, "hash32");
+        lua_pushnumber(vm, clip.duration);
+        lua_setfield(vm, -2, "duration");
+        lua_rawseti(vm, -2, static_cast<int>(c + 1u));
+    }
+    lua_setfield(vm, -2, "clips");
+    if (!graph_meta)
+        return;
+    if (asset.has_name_hash) {
+        lua_pushnumber(vm, static_cast<double>(asset.name_hash));
+        lua_setfield(vm, -2, "name_hash");
+    }
+    if (asset.has_version) {
+        lua_pushnumber(vm, static_cast<double>(asset.version));
+        lua_setfield(vm, -2, "version");
+    }
+    if (asset.has_state_count) {
+        lua_pushnumber(vm, static_cast<double>(asset.state_count));
+        lua_setfield(vm, -2, "state_count");
+    }
+    if (asset.has_signal_count) {
+        lua_pushnumber(vm, static_cast<double>(asset.signal_count));
+        lua_setfield(vm, -2, "signal_count");
+    }
+    if (asset.has_signals) {
+        lua_createtable(vm, static_cast<int>(asset.signals.size()), 0);
+        for (std::size_t s = 0; s < asset.signals.size(); ++s) {
+            push_graph_signal(vm, asset.signals[s]);
+            lua_rawseti(vm, -2, static_cast<int>(s + 1u));
+        }
+        lua_setfield(vm, -2, "signals");
+    }
+}
+
+void push_custom_anim_list(lua_State* vm, const std::vector<vise::luau::anim::CustomAnimAsset>& assets,
+                           bool graph_meta)
 {
     lua_createtable(vm, static_cast<int>(assets.size()), 0);
     for (std::size_t i = 0; i < assets.size(); ++i) {
-        const auto& asset = assets[i];
-        lua_createtable(vm, 0, 7);
-        lua_pushlstring(vm, asset.kind.data(), asset.kind.size());
-        lua_setfield(vm, -2, "kind");
-        lua_pushlstring(vm, asset.name.data(), asset.name.size());
-        lua_setfield(vm, -2, "name");
-        lua_pushnumber(vm, static_cast<double>(asset.hash32));
-        lua_setfield(vm, -2, "hash32");
-        lua_pushnumber(vm, static_cast<double>(asset.str_index));
-        lua_setfield(vm, -2, "str_index");
-        lua_pushboolean(vm, asset.addon ? 1 : 0);
-        lua_setfield(vm, -2, "addon");
-        lua_pushlstring(vm, asset.path.data(), asset.path.size());
-        lua_setfield(vm, -2, "path");
-        lua_createtable(vm, static_cast<int>(asset.clips.size()), 0);
-        for (std::size_t c = 0; c < asset.clips.size(); ++c) {
-            const auto& clip = asset.clips[c];
-            lua_createtable(vm, 0, 3);
-            lua_pushlstring(vm, clip.name.data(), clip.name.size());
-            lua_setfield(vm, -2, "name");
-            lua_pushnumber(vm, static_cast<double>(clip.hash32));
-            lua_setfield(vm, -2, "hash32");
-            lua_pushnumber(vm, clip.duration);
-            lua_setfield(vm, -2, "duration");
-            lua_rawseti(vm, -2, static_cast<int>(c + 1u));
-        }
-        lua_setfield(vm, -2, "clips");
+        push_custom_anim_asset(vm, assets[i], graph_meta);
         lua_rawseti(vm, -2, static_cast<int>(i + 1u));
     }
+}
+
+// Trimmed name or 0x hash. Empty and malformed hex raise. A hex literal does not also match by name.
+void read_graph_lookup_text(lua_State* vm, int index, uint32_t& hash, std::string& name, bool& match_name)
+{
+    std::size_t length = 0;
+    const char* text = lua_tolstring(vm, index, &length);
+    const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
+    std::size_t begin = 0u;
+    std::size_t end = raw.size();
+    while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
+        ++begin;
+    while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
+        --end;
+    const std::string_view trimmed = raw.substr(begin, end - begin);
+    if (trimmed.empty())
+        luaL_error(vm, "anim hash string is empty");
+    const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
+    if (parsed.kind != vise::luau::anim::HashParseKind::ok)
+        luaL_error(vm, "invalid anim hash");
+    hash = parsed.value;
+    const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' && (trimmed[1] == 'x' || trimmed[1] == 'X');
+    if (!hex)
+        name.assign(trimmed.data(), trimmed.size());
+    match_name = !hex;
 }
 
 [[nodiscard]] bool read_graph_key_and_ped(lua_State* vm, vise::NativeHandle& ped, uint32_t& key)
@@ -4905,7 +5098,7 @@ int Script::anim_list_custom(lua_State* vm)
         lua_createtable(vm, 0, 0);
         return 1;
     }
-    push_custom_anim_list(vm, assets);
+    push_custom_anim_list(vm, assets, false);
     return 1;
 }
 
@@ -4918,7 +5111,30 @@ int Script::anim_graph_list(lua_State* vm)
         lua_createtable(vm, 0, 0);
         return 1;
     }
-    push_custom_anim_list(vm, assets);
+    push_custom_anim_list(vm, assets, true);
+    return 1;
+}
+
+int Script::anim_graph_info(lua_State* vm)
+{
+    if (lua_type(vm, 1) != LUA_TSTRING)
+        luaL_typeerror(vm, 1, "string");
+    uint32_t hash = 0u;
+    std::string name;
+    bool match_name = false;
+    read_graph_lookup_text(vm, 1, hash, name, match_name);
+    vise::luau::anim::CustomAnimAsset asset;
+    bool found = false;
+    try {
+        found = vise::luau::anim::find_network_def(hash, name, match_name, asset);
+    } catch (...) {
+        found = false;
+    }
+    if (!found) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_custom_anim_asset(vm, asset, true);
     return 1;
 }
 
@@ -4927,31 +5143,10 @@ int Script::anim_graph_has(lua_State* vm)
     uint32_t hash = 0u;
     std::string name;
     bool match_name = false;
-    if (lua_type(vm, 1) == LUA_TSTRING) {
-        std::size_t length = 0;
-        const char* text = lua_tolstring(vm, 1, &length);
-        const std::string_view raw(text != nullptr ? text : "", text != nullptr ? length : 0u);
-        std::size_t begin = 0u;
-        std::size_t end = raw.size();
-        while (begin < end && (raw[begin] == ' ' || raw[begin] == '\t'))
-            ++begin;
-        while (end > begin && (raw[end - 1u] == ' ' || raw[end - 1u] == '\t'))
-            --end;
-        const std::string_view trimmed = raw.substr(begin, end - begin);
-        if (trimmed.empty())
-            luaL_error(vm, "anim hash string is empty");
-        const auto parsed = vise::luau::anim::parse_anim_hash_text(trimmed);
-        if (parsed.kind != vise::luau::anim::HashParseKind::ok)
-            luaL_error(vm, "invalid anim hash");
-        hash = parsed.value;
-        const bool hex = trimmed.size() >= 2u && trimmed[0] == '0' &&
-                         (trimmed[1] == 'x' || trimmed[1] == 'X');
-        if (!hex)
-            name.assign(trimmed.data(), trimmed.size());
-        match_name = !hex;
-    } else {
+    if (lua_type(vm, 1) == LUA_TSTRING)
+        read_graph_lookup_text(vm, 1, hash, name, match_name);
+    else
         (void)read_anim_hash_arg(vm, 1, hash);
-    }
     lua_pushboolean(vm, vise::luau::anim::has_network_def(hash, name, match_name) ? 1 : 0);
     return 1;
 }
@@ -5248,10 +5443,33 @@ int Script::anim_pose_set(lua_State* vm)
             override.flags |= VISE_ANIM_POSE_WRITE_TRANSLATION;
         }
         lua_pop(vm, 1);
+
+        lua_getfield(vm, 3, "scale");
+        if (!lua_isnil(vm, -1)) {
+            const int scale_type = lua_type(vm, -1);
+            if (scale_type == LUA_TNUMBER) {
+                float uniform = 0.0f;
+                if (!read_finite_f32(lua_tonumber(vm, -1), uniform))
+                    luaL_error(vm, "pose option 'scale' must be finite");
+                override.scale_x = uniform;
+                override.scale_y = uniform;
+                override.scale_z = uniform;
+                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+            } else if (scale_type == LUA_TTABLE) {
+                read_pose_component(vm, "x", 1, override.scale_x);
+                read_pose_component(vm, "y", 2, override.scale_y);
+                read_pose_component(vm, "z", 3, override.scale_z);
+                override.flags |= VISE_ANIM_POSE_WRITE_SCALE;
+            } else {
+                luaL_error(vm, "pose option 'scale' must be a table or a number");
+            }
+        }
+        lua_pop(vm, 1);
     }
 
-    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION)) == 0u)
-        luaL_error(vm, "pose options need rot or pos");
+    if ((override.flags & (VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
+                           VISE_ANIM_POSE_WRITE_SCALE)) == 0u)
+        luaL_error(vm, "pose options need rot, pos, or scale");
 
     auto& self = script(vm);
     const auto status = api->set_override(api->ctx, ped, self.pose_owner_id_, &override);
@@ -7794,6 +8012,7 @@ struct Runtime {
     std::atomic<const vise_spawn_intercept_api_v1*> spawn_bridge{nullptr};
     std::atomic<const vise_anim_pose_api_v1*> pose_api{nullptr};
     std::atomic<const vise_shop_catalog_api_v1*> shop_api{nullptr};
+    std::atomic<const vise_item_catalog_api_v1*> item_api{nullptr};
     std::atomic<std::uint64_t> script_thread_token{0u};
     // How many scripts use each game texture set VISE holds: the hold goes
     // back to the game only when the last of them releases it.
@@ -8577,6 +8796,21 @@ bool gameui_has_text_set(const vise_gameui_api_v1& bridge)
     return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, text_clear),
                              sizeof(bridge.text_clear)) &&
            bridge.text_set && bridge.text_clear;
+}
+
+bool gameui_has_text_override(const vise_gameui_api_v1& bridge)
+{
+    return gameui_has_text_set(bridge) &&
+           gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, text_override),
+                             sizeof(bridge.text_override)) &&
+           bridge.text_override;
+}
+
+bool gameui_has_select_watch(const vise_gameui_api_v1& bridge)
+{
+    return gameui_bridge_has(bridge, offsetof(vise_gameui_api_v1, phone_select_poll),
+                             sizeof(bridge.phone_select_poll)) &&
+           bridge.phone_select_watch && bridge.phone_select_poll;
 }
 
 bool gameui_has_map_styles(const vise_gameui_api_v1& bridge)
@@ -9728,7 +9962,57 @@ int Script::gameui_phone_label_show(lua_State* vm)
     return push_gameui_ok(vm, bridge->phone_label_show(bridge->ctx, hash, shown));
 }
 
-// vise.gameui.phone.label_rows(hash, on?) -> true | false, reason
+// vise.gameui.phone.select_watch(hash, on?) -> true | false, reason
+int Script::gameui_phone_select_watch(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_select_watch(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    auto& owned = script(vm).owned_select_watches_;
+    const auto it = std::find(owned.begin(), owned.end(), hash);
+    if ((it != owned.end()) == (on != 0))
+        return push_gameui_ok(vm, VISE_OK);
+    if (on) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
+        }
+        const vise_status_t status = bridge->phone_select_watch(bridge->ctx, hash, 1);
+        if (status == VISE_OK)
+            owned.push_back(hash);
+        return push_gameui_ok(vm, status);
+    }
+    owned.erase(it);
+    return push_gameui_ok(vm, bridge->phone_select_watch(bridge->ctx, hash, 0));
+}
+
+// vise.gameui.phone.select_poll(hash) -> presses | false, reason
+int Script::gameui_phone_select_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_has_select_watch(*bridge))
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+    uint32_t hash = 0u;
+    if (!read_gameui_hash(vm, 1, hash))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    uint32_t count = 0u;
+    const vise_status_t status = bridge->phone_select_poll(bridge->ctx, hash, &count);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+    lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+// vise.gameui.phone.label_rows(hash, on?, header?) -> true | false, reason
 int Script::gameui_phone_label_rows(lua_State* vm)
 {
     const auto* bridge = gameui_bridge(vm);
@@ -9740,7 +10024,10 @@ int Script::gameui_phone_label_rows(lua_State* vm)
     uint32_t hash = 0u;
     if (!read_gameui_hash(vm, 1, hash))
         return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
-    const int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    int on = lua_isnoneornil(vm, 2) ? 1 : lua_toboolean(vm, 2);
+    // A third argument false: the first row without the section's header.
+    if (on != 0 && !lua_isnoneornil(vm, 3) && !lua_toboolean(vm, 3))
+        on = 2;
     return push_gameui_ok(vm, bridge->phone_label_rows(bridge->ctx, hash, on));
 }
 
@@ -9834,6 +10121,266 @@ int Script::gameui_phone_contact_poll(lua_State* vm)
     uint32_t called_id = 0u;
     const auto status = bridge->phone_contact_poll(bridge->ctx, id, &called_id);
     return push_gameui_id(vm, status, called_id);
+}
+
+// UTF-8 with no controls and no embedded NUL. `max_len` is the byte cap the
+// Contacts row stores (255 for a name or subtitle, 63 for a choice).
+bool plain_contact_text(const char* text, std::size_t size, std::size_t max_len, bool allow_empty) noexcept
+{
+    if (text == nullptr)
+        return allow_empty && size == 0u;
+    if (size > max_len || std::memchr(text, '\0', size) != nullptr)
+        return false;
+    if (size == 0u)
+        return allow_empty;
+    for (std::size_t i = 0; i < size; ++i) {
+        const auto c = static_cast<unsigned char>(text[i]);
+        if (c < 0x20u || c == 0x7Fu)
+            return false;
+    }
+    return true;
+}
+
+// Choices stay alive in `storage` for the bridge call. Empty and nil are no choices.
+bool read_callable_choices(
+    lua_State* vm, int index, std::vector<std::string>& storage, std::vector<const char*>& pointers)
+{
+    storage.clear();
+    pointers.clear();
+    if (lua_isnoneornil(vm, index))
+        return true;
+    if (lua_type(vm, index) != LUA_TTABLE)
+        return false;
+    const int count = static_cast<int>(lua_objlen(vm, index));
+    if (count < 0 || count > static_cast<int>(VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES))
+        return false;
+    storage.reserve(static_cast<std::size_t>(count));
+    for (int i = 1; i <= count; ++i) {
+        lua_rawgeti(vm, index, i);
+        std::size_t len = 0u;
+        const char* text = nullptr;
+        const bool ok = lua_type(vm, -1) == LUA_TSTRING;
+        if (ok)
+            text = lua_tolstring(vm, -1, &len);
+        lua_pop(vm, 1);
+        if (!ok || !plain_contact_text(text, len, 63u, false))
+            return false;
+        storage.emplace_back(text, len);
+    }
+    pointers.reserve(storage.size());
+    for (const auto& row : storage)
+        pointers.push_back(row.c_str());
+    return true;
+}
+
+bool read_choice_index(lua_State* vm, int index, int32_t& out)
+{
+    if (lua_type(vm, index) != LUA_TNUMBER)
+        return false;
+    const double value = lua_tonumber(vm, index);
+    if (!std::isfinite(value) || value != std::floor(value) ||
+        value < static_cast<double>(std::numeric_limits<int32_t>::min()) ||
+        value > static_cast<double>(std::numeric_limits<int32_t>::max()))
+        return false;
+    out = static_cast<int32_t>(value);
+    return true;
+}
+
+// vise.gameui.phone.contact_add(name, subtitle?, icon_key?, choices?, arm_call?, id?) -> id | false, reason
+// Nil opts (no subtitle, icon, choices, or arm_call) arms a ringing call.
+int Script::gameui_phone_contact_callable_add(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_add),
+                           sizeof(bridge->phone_contact_callable_add)) ||
+        !bridge->phone_contact_callable_add)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    if (lua_type(vm, 1) != LUA_TSTRING ||
+        (!lua_isnoneornil(vm, 2) && lua_type(vm, 2) != LUA_TSTRING) ||
+        (!lua_isnoneornil(vm, 5) && lua_type(vm, 5) != LUA_TBOOLEAN))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    std::size_t name_size = 0u;
+    const char* name = lua_tolstring(vm, 1, &name_size);
+    if (!plain_contact_text(name, name_size, 255u, false))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    std::size_t subtitle_size = 0u;
+    const bool has_subtitle = lua_type(vm, 2) == LUA_TSTRING;
+    const char* subtitle = has_subtitle ? lua_tolstring(vm, 2, &subtitle_size) : nullptr;
+    if (has_subtitle && !plain_contact_text(subtitle, subtitle_size, 255u, true))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    uint64_t icon_key = 0u;
+    if (!read_gameui_u64(vm, 3, icon_key))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    std::vector<std::string> choice_storage;
+    std::vector<const char*> choices;
+    if (!read_callable_choices(vm, 4, choice_storage, choices))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    int32_t arm_call = 1;
+    if (lua_type(vm, 5) == LUA_TBOOLEAN)
+        arm_call = lua_toboolean(vm, 5) != 0 ? 1 : 0;
+
+    uint32_t requested_id = 0u;
+    if (!lua_isnoneornil(vm, 6) && !read_gameui_id(vm, 6, requested_id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+
+    auto& owned = script(vm).owned_callable_contacts_;
+    if (requested_id != 0u && std::find(owned.begin(), owned.end(), requested_id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+    if (requested_id == 0u) {
+        try {
+            owned.reserve(owned.size() + 1u);
+        } catch (...) {
+            return push_gameui_status(vm, VISE_ERR_UNAVAILABLE);
+        }
+    }
+
+    const bool omit_opts = !has_subtitle && lua_isnoneornil(vm, 3) && lua_isnoneornil(vm, 4) &&
+                           lua_isnoneornil(vm, 5);
+    vise_gameui_phone_contact_opts_v1 opts{};
+    const vise_gameui_phone_contact_opts_v1* opts_ptr = nullptr;
+    if (!omit_opts) {
+        opts.size = static_cast<uint32_t>(sizeof(opts));
+        opts.subtitle = subtitle;
+        opts.icon_key = icon_key;
+        opts.choices = choices.empty() ? nullptr : choices.data();
+        opts.choice_count = static_cast<uint32_t>(choices.size());
+        opts.arm_call = arm_call;
+        opts_ptr = &opts;
+    }
+
+    uint32_t id = 0u;
+    const auto status =
+        bridge->phone_contact_callable_add(bridge->ctx, requested_id, name, opts_ptr, &id);
+    if (status == VISE_OK && requested_id == 0u)
+        owned.push_back(id);
+    return push_gameui_id(vm, status, id);
+}
+
+// vise.gameui.phone.contact_remove(id) -> true | false, reason
+int Script::gameui_phone_contact_callable_remove(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_remove),
+                           sizeof(bridge->phone_contact_callable_remove)) ||
+        !bridge->phone_contact_callable_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    auto& owned = script(vm).owned_callable_contacts_;
+    const auto it = std::find(owned.begin(), owned.end(), id);
+    if (it == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    const auto status = bridge->phone_contact_callable_remove(bridge->ctx, id);
+    if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+        owned.erase(it);
+    return push_gameui_ok(vm, status);
+}
+
+// vise.gameui.phone.contact_clear() -> true | false, reason
+// Drops only the callable rows this script registered.
+int Script::gameui_phone_contact_callable_clear(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_remove),
+                           sizeof(bridge->phone_contact_callable_remove)) ||
+        !bridge->phone_contact_callable_remove)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    auto& owned = script(vm).owned_callable_contacts_;
+    vise_status_t failure = VISE_OK;
+    std::size_t index = owned.size();
+    while (index > 0u) {
+        --index;
+        const auto status = bridge->phone_contact_callable_remove(bridge->ctx, owned[index]);
+        if (status == VISE_OK || status == VISE_ERR_NOT_FOUND)
+            owned.erase(owned.begin() + static_cast<std::ptrdiff_t>(index));
+        else if (failure == VISE_OK)
+            failure = status;
+    }
+    return push_gameui_ok(vm, failure);
+}
+
+// vise.gameui.phone.contact_poll(id) -> { kind, contact_id, choice, call_id } | false, reason
+int Script::gameui_phone_contact_callable_poll(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_poll),
+                           sizeof(bridge->phone_contact_callable_poll)) ||
+        !bridge->phone_contact_callable_poll)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    if (!read_gameui_id(vm, 1, id))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_callable_contacts_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    vise_gameui_phone_contact_event_v1 event{};
+    event.size = static_cast<uint32_t>(sizeof(event));
+    const auto status = bridge->phone_contact_callable_poll(bridge->ctx, id, &event);
+    if (status != VISE_OK)
+        return push_gameui_status(vm, status);
+
+    const uint32_t kind = event.kind;
+    const char* kind_name = "none";
+    if (kind == static_cast<uint32_t>(VISE_GAMEUI_PHONE_CONTACT_EVENT_SELECT))
+        kind_name = "select";
+    else if (kind == static_cast<uint32_t>(VISE_GAMEUI_PHONE_CONTACT_EVENT_CALL))
+        kind_name = "call";
+    else if (kind == static_cast<uint32_t>(VISE_GAMEUI_PHONE_CONTACT_EVENT_CHOICE))
+        kind_name = "choice";
+
+    lua_createtable(vm, 0, 4);
+    lua_pushstring(vm, kind_name);
+    lua_setfield(vm, -2, "kind");
+    lua_pushnumber(vm, static_cast<double>(event.contact_id));
+    lua_setfield(vm, -2, "contact_id");
+    lua_pushnumber(vm, static_cast<double>(event.choice));
+    lua_setfield(vm, -2, "choice");
+    lua_pushnumber(vm, static_cast<double>(event.call_id));
+    lua_setfield(vm, -2, "call_id");
+    return 1;
+}
+
+// vise.gameui.phone.contact_choose(id, index) -> true | false, reason
+// `index` is 0-based. This queues a choice and does not touch the controller.
+int Script::gameui_phone_contact_callable_choose(lua_State* vm)
+{
+    const auto* bridge = gameui_bridge(vm);
+    if (!bridge)
+        return push_gameui_unavailable(vm);
+    if (!gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_choose),
+                           sizeof(bridge->phone_contact_callable_choose)) ||
+        !bridge->phone_contact_callable_choose)
+        return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
+
+    uint32_t id = 0u;
+    int32_t index = 0;
+    if (!read_gameui_id(vm, 1, id) || !read_choice_index(vm, 2, index))
+        return push_gameui_status(vm, VISE_ERR_INVALID_ARG);
+    const auto& owned = script(vm).owned_callable_contacts_;
+    if (std::find(owned.begin(), owned.end(), id) == owned.end())
+        return push_gameui_status(vm, VISE_ERR_NOT_FOUND);
+
+    return push_gameui_ok(vm, bridge->phone_contact_callable_choose(bridge->ctx, id, index));
 }
 
 void Script::release_gameui_text_keys() noexcept
@@ -10004,8 +10551,10 @@ void Script::release_gameui_entries() noexcept
     }
     if (!vm_ || (owned_prompts_.empty() && owned_pause_rows_.empty() &&
                  owned_groups_.empty() && owned_pages_.empty() &&
-                 owned_phone_contacts_.empty() && owned_phone_apps_.empty() &&
-                 owned_label_watches_.empty() && owned_phone_call_id_ == 0u &&
+                 owned_phone_contacts_.empty() && owned_callable_contacts_.empty() &&
+                 owned_phone_apps_.empty() &&
+                 owned_label_watches_.empty() && owned_select_watches_.empty() &&
+                 owned_phone_call_id_ == 0u &&
                  owned_phone_overlay_token_ == 0u))
         return;
     const auto* bridge = gameui_bridge(vm_.get());
@@ -10040,11 +10589,24 @@ void Script::release_gameui_entries() noexcept
             (void)bridge->phone_label_watch(bridge->ctx, hash, 0);
     }
     owned_label_watches_.clear();
+    if (bridge && gameui_has_select_watch(*bridge)) {
+        for (const auto hash : owned_select_watches_)
+            (void)bridge->phone_select_watch(bridge->ctx, hash, 0);
+    }
+    owned_select_watches_.clear();
     if (bridge && gameui_contacts_present(*bridge)) {
         for (const auto id : owned_phone_contacts_)
             (void)bridge->phone_contact_remove(bridge->ctx, id);
     }
     owned_phone_contacts_.clear();
+    if (bridge &&
+        gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_contact_callable_remove),
+                          sizeof(bridge->phone_contact_callable_remove)) &&
+        bridge->phone_contact_callable_remove) {
+        for (const auto id : owned_callable_contacts_)
+            (void)bridge->phone_contact_callable_remove(bridge->ctx, id);
+    }
+    owned_callable_contacts_.clear();
     if (owned_phone_call_id_ != 0u && bridge &&
         gameui_bridge_has(*bridge, offsetof(vise_gameui_api_v1, phone_call_end),
                           sizeof(bridge->phone_call_end)) &&
@@ -11310,10 +11872,22 @@ int Script::gameui_text_key_release(lua_State* vm)
 
 int Script::gameui_text_set(lua_State* vm)
 {
+    return gameui_text_set_common(vm, false);
+}
+
+// vise.gameui.text_override(hash, text) -> true | false, reason: text_set for a
+// hash the title has words under too; text_clear (or unload) puts them back.
+int Script::gameui_text_override(lua_State* vm)
+{
+    return gameui_text_set_common(vm, true);
+}
+
+int Script::gameui_text_set_common(lua_State* vm, bool over_title)
+{
     const auto* bridge = gameui_bridge(vm);
     if (!bridge)
         return push_gameui_unavailable(vm);
-    if (!gameui_has_text_set(*bridge))
+    if (!gameui_has_text_set(*bridge) || (over_title && !gameui_has_text_override(*bridge)))
         return push_gameui_status(vm, VISE_ERR_NOT_SUPPORTED);
     uint32_t hash = 0;
     if (!read_text_hash(vm, 1, hash)) {
@@ -11345,7 +11919,8 @@ int Script::gameui_text_set(lua_State* vm)
             return push_gameui_status(vm, VISE_ERR_OUT_OF_MEMORY);
         }
     }
-    const vise_status_t status = bridge->text_set(bridge->ctx, hash, text);
+    const vise_status_t status = over_title ? bridge->text_override(bridge->ctx, hash, text)
+                                            : bridge->text_set(bridge->ctx, hash, text);
     if (status != VISE_OK) {
         if (inserted)
             self.runtime_->text_set_owners.erase(hash);
@@ -12096,6 +12671,15 @@ const vise_shop_catalog_api_v1* Script::shop_api(lua_State* vm)
     return shop_api_usable(api) ? api : nullptr;
 }
 
+const vise_item_catalog_api_v1* Script::item_api(lua_State* vm)
+{
+    const auto* rt = script(vm).owner_runtime();
+    if (!rt)
+        return nullptr;
+    const auto* api = rt->item_api.load(std::memory_order_acquire);
+    return item_api_usable(api) ? api : nullptr;
+}
+
 void Script::release_shop_entries() noexcept
 {
     const auto* api = runtime_ ? runtime_->shop_api.load(std::memory_order_acquire) : nullptr;
@@ -12198,6 +12782,21 @@ void push_shop_field(lua_State* vm, int table, const char* primary, const char* 
     return nullptr;
 }
 
+// Absent or nil leaves `out` unchanged. A present value must be a u32 or a JOAAT name.
+[[nodiscard]] const char* read_optional_u32_field(lua_State* vm, int table, const char* primary,
+                                                  const char* alias, uint32_t& out,
+                                                  const char* invalid)
+{
+    push_shop_field(vm, table, primary, alias);
+    if (lua_isnil(vm, -1)) {
+        lua_pop(vm, 1);
+        return nullptr;
+    }
+    const bool ok = read_shop_u32(vm, -1, out, true);
+    lua_pop(vm, 1);
+    return ok ? nullptr : invalid;
+}
+
 } // namespace
 
 int Script::shop_is_available(lua_State* vm)
@@ -12285,6 +12884,412 @@ int Script::shop_observed_count(lua_State* vm)
     const auto* api = shop_api(vm);
     const uint32_t count = api ? api->get_observed_count(api->ctx) : 0u;
     lua_pushnumber(vm, static_cast<double>(count));
+    return 1;
+}
+
+int Script::shop_observed_collections(lua_State* vm)
+{
+    const auto* api = shop_api(vm);
+    std::array<vise_shop_observed_collection_v1, VISE_SHOP_OBSERVED_MAX> records{};
+    uint32_t count = 0u;
+    if (api && shop_snapshot_ready(api)) {
+        for (auto& record : records)
+            record.size = static_cast<uint32_t>(sizeof(record));
+        const auto status = api->observed_collections(
+            api->ctx, records.data(), static_cast<uint32_t>(records.size()), &count);
+        if (status != VISE_OK || count > records.size())
+            count = 0u;
+    }
+
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& rec = records[i];
+        lua_createtable(vm, 0, 6);
+        lua_pushnumber(vm, static_cast<double>(rec.collection_id));
+        lua_setfield(vm, -2, "collection_id");
+        lua_pushnumber(vm, static_cast<double>(rec.sequence));
+        lua_setfield(vm, -2, "sequence");
+        lua_pushnumber(vm, static_cast<double>(rec.filter_hash));
+        lua_setfield(vm, -2, "filter_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.item_count));
+        lua_setfield(vm, -2, "item_count");
+
+        lua_createtable(vm, static_cast<int>(sizeof(rec.filter_bytes)), 0);
+        for (std::size_t b = 0u; b < sizeof(rec.filter_bytes); ++b) {
+            lua_pushnumber(vm, static_cast<double>(rec.filter_bytes[b]));
+            lua_rawseti(vm, -2, static_cast<int>(b + 1u));
+        }
+        lua_setfield(vm, -2, "filter_bytes");
+
+        uint32_t samples = rec.sample_count;
+        if (samples > VISE_SHOP_OBSERVED_SAMPLE_MAX)
+            samples = VISE_SHOP_OBSERVED_SAMPLE_MAX;
+        lua_createtable(vm, static_cast<int>(samples), 0);
+        for (uint32_t s = 0u; s < samples; ++s) {
+            lua_pushnumber(vm, static_cast<double>(rec.sample_hashes[s]));
+            lua_rawseti(vm, -2, static_cast<int>(s + 1u));
+        }
+        lua_setfield(vm, -2, "sample_hashes");
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::item_is_available(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    const bool available = api && api->is_available(api->ctx) != 0;
+    lua_pushboolean(vm, available ? 1 : 0);
+    return 1;
+}
+
+int Script::item_register_wheel_item(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    if (!api)
+        return push_shop_fail(vm, "item catalog unavailable");
+    if (lua_type(vm, 1) != LUA_TTABLE)
+        return push_shop_fail(vm, "options must be a table");
+
+    lua_getfield(vm, 1, "item_id");
+    uint32_t item_id = 0u;
+    const bool id_ok = read_shop_u32(vm, -1, item_id, false);
+    lua_pop(vm, 1);
+    if (!id_ok)
+        return push_shop_fail(vm, "invalid item_id");
+
+    vise_wheel_item_v1 item{};
+    item.size = static_cast<uint32_t>(sizeof(item));
+    item.item_id = item_id;
+    if (const char* error = read_optional_u32_field(vm, 1, "template_id", nullptr, item.template_id,
+                                                    "invalid template_id"))
+        return push_shop_fail(vm, error);
+    if (const char* error = read_optional_u32_field(vm, 1, "icon_hash", "icon", item.icon_hash,
+                                                    "invalid icon_hash"))
+        return push_shop_fail(vm, error);
+    if (const char* error = read_optional_u32_field(vm, 1, "model_hash", "model", item.model_hash,
+                                                    "invalid model_hash"))
+        return push_shop_fail(vm, error);
+
+    lua_getfield(vm, 1, "name");
+    if (!lua_isnil(vm, -1)) {
+        if (lua_type(vm, -1) != LUA_TSTRING) {
+            lua_pop(vm, 1);
+            return push_shop_fail(vm, "invalid name");
+        }
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, -1, &length);
+        if (text != nullptr && length != 0u)
+            item.name = text;
+    }
+
+    uint32_t out_id = 0u;
+    const vise_status_t status = api->register_item(api->ctx, &item, &out_id);
+    lua_pop(vm, 1);
+    (void)out_id;
+    if (status != VISE_OK)
+        return push_shop_fail(vm, vise_status_name(status));
+    lua_pushboolean(vm, 1);
+    return 1;
+}
+
+int Script::item_is_registered(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    uint32_t item_id = 0u;
+    const bool registered = api != nullptr && read_shop_u32(vm, 1, item_id, false) &&
+                            api->is_registered(api->ctx, item_id) != 0;
+    lua_pushboolean(vm, registered ? 1 : 0);
+    return 1;
+}
+
+int Script::item_list_registered(lua_State* vm)
+{
+    const auto* api = item_api(vm);
+    std::array<vise_wheel_item_info_v1, vise::core::kWheelMaxCustom> rows{};
+    uint32_t count = 0u;
+    if (api) {
+        for (auto& row : rows)
+            row.size = static_cast<uint32_t>(sizeof(row));
+        const auto status = api->list_registered(api->ctx, rows.data(),
+                                                 static_cast<uint32_t>(rows.size()), &count);
+        if (status != VISE_OK || count > rows.size())
+            count = 0u;
+    }
+
+    lua_createtable(vm, static_cast<int>(count), 0);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const auto& rec = rows[i];
+        lua_createtable(vm, 0, 6);
+        lua_pushnumber(vm, static_cast<double>(rec.item_id));
+        lua_setfield(vm, -2, "item_id");
+        lua_pushnumber(vm, static_cast<double>(rec.template_id));
+        lua_setfield(vm, -2, "template_id");
+        lua_pushnumber(vm, static_cast<double>(rec.icon_hash));
+        lua_setfield(vm, -2, "icon_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.model_hash));
+        lua_setfield(vm, -2, "model_hash");
+        lua_pushnumber(vm, static_cast<double>(rec.name_label));
+        lua_setfield(vm, -2, "name_label");
+        if (rec.name != nullptr && rec.name[0] != '\0') {
+            lua_pushstring(vm, rec.name);
+            lua_setfield(vm, -2, "name");
+        }
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+namespace {
+
+void push_lstring_field(lua_State* vm, const char* key, std::string_view value)
+{
+    lua_pushlstring(vm, value.data(), value.size());
+    lua_setfield(vm, -2, key);
+}
+
+void push_vehicle_addon(lua_State* vm, const vise::luau::VehicleAddon& addon)
+{
+    lua_createtable(vm, 0, 7);
+    push_lstring_field(vm, "id", addon.id);
+    push_lstring_field(vm, "name", addon.name);
+    push_lstring_field(vm, "model", addon.model);
+    push_lstring_field(vm, "hash", addon.hash);
+    push_lstring_field(vm, "maker", addon.maker);
+    push_lstring_field(vm, "category", addon.category);
+    push_lstring_field(vm, "path", addon.path);
+}
+
+} // namespace
+
+// Catalog root follows the watched scripts directory: vise-vfs.ini [vfs] stream_dir,
+// otherwise <game>/mods/stream, falling back in a live Windows game session to
+// %LOCALAPPDATA%/VehicleForge/addons.tsv (Vehicle Forge's default session index).
+std::vector<vise::luau::VehicleAddon> Script::vehicle_addons_for(lua_State* vm)
+{
+    std::vector<vise::luau::VehicleAddon> addons;
+    try {
+        const auto& self = script(vm);
+        if (self.runtime_ == nullptr || !self.runtime_->directory.has_value())
+            return addons;
+        const std::filesystem::path primary = vise::luau::vehicle_addon_root_for_scripts_dir(
+            self.runtime_->directory->directory());
+        std::filesystem::path fallback;
+#ifdef _WIN32
+        const vise_host_api_v1* raw_host = self.runtime_->host.get();
+        if (raw_host != nullptr &&
+            raw_host->size >= offsetof(vise_host_api_v1, target_image) + sizeof(raw_host->target_image) &&
+            raw_host->target_image != nullptr) {
+            vise_target_image_info_v1 img{};
+            img.size = sizeof(img);
+            if (raw_host->target_image(raw_host->ctx, &img) == VISE_OK) {
+                wchar_t local_app[32768]{};
+                const DWORD len = GetEnvironmentVariableW(L"LOCALAPPDATA", local_app, 32768u);
+                if (len > 0u && len < 32768u)
+                    fallback = std::filesystem::path(local_app);
+            }
+        }
+#endif
+        addons = vise::luau::list_vehicle_addons_with_fallback(primary, fallback);
+    } catch (...) {
+        addons.clear();
+    }
+    return addons;
+}
+
+int Script::vehicle_addons_list(lua_State* vm)
+{
+    const auto addons = vehicle_addons_for(vm);
+    lua_createtable(vm, static_cast<int>(addons.size()), 0);
+    for (std::size_t i = 0u; i < addons.size(); ++i) {
+        push_vehicle_addon(vm, addons[i]);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+    }
+    return 1;
+}
+
+int Script::vehicle_addons_has(lua_State* vm)
+{
+    vise::luau::AddonQuery query;
+    const int arg_type = lua_type(vm, 1);
+    if (arg_type == LUA_TNUMBER) {
+        std::uint64_t hash = 0u;
+        if (!vise::luau::addon_hash_from_number(lua_tonumber(vm, 1), hash)) {
+            lua_pushboolean(vm, 0);
+            return 1;
+        }
+        query.kind = vise::luau::AddonQueryKind::hash;
+        query.hash = hash;
+    } else if (arg_type == LUA_TSTRING) {
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, 1, &length);
+        query = vise::luau::parse_addon_query(
+            std::string_view(text != nullptr ? text : "", length));
+        if (query.kind == vise::luau::AddonQueryKind::invalid) {
+            lua_pushboolean(vm, 0);
+            return 1;
+        }
+    } else {
+        luaL_argerror(vm, 1, "string or number expected");
+    }
+
+    lua_pushboolean(vm, vise::luau::any_addon_matches(vehicle_addons_for(vm), query) ? 1 : 0);
+    return 1;
+}
+
+enum class WeaponKeyKind : std::uint8_t { ok, absent, bad_type };
+
+[[nodiscard]] WeaponKeyKind read_weapon_key(lua_State* vm, int index, std::uint32_t& out)
+{
+    const int type = lua_type(vm, index);
+    if (type == LUA_TSTRING) {
+        std::size_t length = 0u;
+        const char* text = lua_tolstring(vm, index, &length);
+        if (text == nullptr)
+            return WeaponKeyKind::absent;
+        out = compute_joaat(std::string_view(text, length));
+        return WeaponKeyKind::ok;
+    }
+    if (type == LUA_TNUMBER) {
+        const double value = lua_tonumber(vm, index);
+        if (!std::isfinite(value) || value < 0.0 || value > 4294967295.0 || std::floor(value) != value)
+            return WeaponKeyKind::absent;
+        out = static_cast<std::uint32_t>(value);
+        return WeaponKeyKind::ok;
+    }
+    return WeaponKeyKind::bad_type;
+}
+
+void weapon_push_u32(lua_State* vm, const char* key, std::uint32_t value)
+{
+    lua_pushnumber(vm, static_cast<double>(value));
+    lua_setfield(vm, -2, key);
+}
+
+void push_weapon_record(lua_State* vm, const vise::luau::weapon::WeaponCatalogEntry& entry)
+{
+    lua_createtable(vm, 0, 5);
+    weapon_push_u32(vm, "hash", entry.hash);
+    weapon_push_u32(vm, "group_hash", entry.group_hash);
+    if (entry.group_name != nullptr) {
+        lua_pushstring(vm, entry.group_name);
+        lua_setfield(vm, -2, "group");
+    }
+    weapon_push_u32(vm, "default_ammo", entry.default_ammo_hash);
+    lua_createtable(vm, static_cast<int>(entry.ammo_slots.size()), 0);
+    for (std::size_t i = 0u; i < entry.ammo_slots.size(); ++i) {
+        lua_createtable(vm, 0, 2);
+        weapon_push_u32(vm, "slot_hash", entry.ammo_slots[i].slot_hash);
+        weapon_push_u32(vm, "ammo_hash", entry.ammo_slots[i].ammo_hash);
+        lua_rawseti(vm, -2, static_cast<int>(i + 1));
+    }
+    lua_setfield(vm, -2, "ammo_slots");
+}
+
+vise::luau::weapon::WeaponCatalogSnapshot Script::weapon_snapshot(lua_State* vm)
+{
+    std::uintptr_t base = 0u;
+    vise_target_image_info_v1 info{};
+    info.size = static_cast<std::uint32_t>(sizeof(info));
+    const auto& self = script(vm);
+    if (self.host_.target_image(&info) == VISE_OK && info.base_address != 0u &&
+        info.base_address <= static_cast<std::uint64_t>(std::numeric_limits<std::uintptr_t>::max())) {
+        base = static_cast<std::uintptr_t>(info.base_address);
+    }
+    return vise::luau::weapon::current_weapon_catalog(base);
+}
+
+int Script::weapon_is_available(lua_State* vm)
+{
+    lua_pushboolean(vm, weapon_snapshot(vm).available ? 1 : 0);
+    return 1;
+}
+
+int Script::weapon_catalog(lua_State* vm)
+{
+    const auto snap = weapon_snapshot(vm);
+    lua_createtable(vm, 0, 4);
+    lua_pushboolean(vm, snap.available ? 1 : 0);
+    lua_setfield(vm, -2, "available");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.count : 0u));
+    lua_setfield(vm, -2, "count");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.capacity : 0u));
+    lua_setfield(vm, -2, "capacity");
+    lua_createtable(vm, snap.available ? static_cast<int>(snap.weapons.size()) : 0, 0);
+    if (snap.available) {
+        for (std::size_t i = 0u; i < snap.weapons.size(); ++i) {
+            push_weapon_record(vm, snap.weapons[i]);
+            lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+        }
+    }
+    lua_setfield(vm, -2, "weapons");
+    return 1;
+}
+
+int Script::weapon_find(lua_State* vm)
+{
+    std::uint32_t key = 0u;
+    const WeaponKeyKind kind = read_weapon_key(vm, 1, key);
+    if (kind == WeaponKeyKind::bad_type)
+        luaL_typeerror(vm, 1, "number or string");
+    if (kind != WeaponKeyKind::ok) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto snap = weapon_snapshot(vm);
+    const auto* entry = vise::luau::weapon::find_weapon(snap, key);
+    if (entry == nullptr) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    push_weapon_record(vm, *entry);
+    return 1;
+}
+
+int Script::weapon_ammo_catalog(lua_State* vm)
+{
+    const auto snap = weapon_snapshot(vm);
+    lua_createtable(vm, 0, 4);
+    lua_pushboolean(vm, snap.available ? 1 : 0);
+    lua_setfield(vm, -2, "available");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.ammo_count : 0u));
+    lua_setfield(vm, -2, "count");
+    lua_pushnumber(vm, static_cast<double>(snap.available ? snap.ammo_capacity : 0u));
+    lua_setfield(vm, -2, "capacity");
+    lua_createtable(vm, snap.available ? static_cast<int>(snap.ammo.size()) : 0, 0);
+    if (snap.available) {
+        for (std::size_t i = 0u; i < snap.ammo.size(); ++i) {
+            const auto& row = snap.ammo[i];
+            lua_createtable(vm, 0, 2);
+            weapon_push_u32(vm, "hash", row.hash);
+            if (row.has_inner_kind) {
+                lua_pushnumber(vm, static_cast<double>(row.inner_kind));
+                lua_setfield(vm, -2, "kind");
+            }
+            lua_rawseti(vm, -2, static_cast<int>(i + 1u));
+        }
+    }
+    lua_setfield(vm, -2, "ammo");
+    return 1;
+}
+
+int Script::weapon_default_ammo(lua_State* vm)
+{
+    std::uint32_t key = 0u;
+    const WeaponKeyKind kind = read_weapon_key(vm, 1, key);
+    if (kind == WeaponKeyKind::bad_type)
+        luaL_typeerror(vm, 1, "number or string");
+    if (kind != WeaponKeyKind::ok) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    const auto snap = weapon_snapshot(vm);
+    const auto* entry = vise::luau::weapon::find_weapon(snap, key);
+    if (entry == nullptr || entry->default_ammo_hash == 0u) {
+        lua_pushnil(vm);
+        return 1;
+    }
+    lua_pushnumber(vm, static_cast<double>(entry->default_ammo_hash));
     return 1;
 }
 
@@ -12853,6 +13858,7 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host)
         runtime->pose_api.store(nullptr, std::memory_order_release);
         runtime->release_shop_resources();
         runtime->shop_api.store(nullptr, std::memory_order_release);
+        runtime->item_api.store(nullptr, std::memory_order_release);
         tick_handle = runtime->tick_handle;
         event_handle = runtime->event_handle;
         anim_event_handle = runtime->anim_event_handle;
@@ -13006,6 +14012,17 @@ VISE_LUAU_SET_SHOP_BRIDGE(const vise_shop_catalog_api_v1* bridge)
     return VISE_OK;
 }
 
+VISE_LUAU_SET_ITEM_CATALOG_BRIDGE(const vise_item_catalog_api_v1* bridge)
+{
+    ScopedLock lock(runtime_mutex);
+    if (!runtime || runtime->shutting_down)
+        return VISE_ERR_UNAVAILABLE;
+    if (bridge && !item_api_usable(bridge))
+        return VISE_ERR_ABI_MISMATCH;
+    runtime->item_api.store(bridge, std::memory_order_release);
+    return VISE_OK;
+}
+
 VISE_LUAU_SET_SPAWN_BRIDGE(const vise_spawn_intercept_api_v1* bridge)
 {
     ScopedLock lock(runtime_mutex);
@@ -13091,6 +14108,13 @@ VISE_LUAU_SET_TEST_KEY(vise_str_view_t name, int down)
         return VISE_ERR_INVALID_ARG;
     vise::luau::set_test_key(vk, down != 0);
     return VISE_OK;
+}
+
+// Offline tests only. A null reader or a zero image base clears the hook.
+extern "C" VISE_PLUGIN_EXPORT void VISE_CALL vise_luau_set_test_weapon_catalog(
+    std::uintptr_t image_base, vise::luau::weapon::ReadMemFn read, void* ctx)
+{
+    vise::luau::weapon::set_weapon_catalog_override(image_base, read, ctx);
 }
 
 VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)

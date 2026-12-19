@@ -100,7 +100,8 @@ void CompatOverlayState::add_text(std::string_view utf8, float x, float y, float
         cmd.size_or_opacity = size_fraction;
         cmd.rgba = rgba;
         cmd.align = clamp_align(align);
-        cmd.font = font >= 0 && font <= max_font ? font : 0;
+        // Built-ins are 0..max_font. createFont ids start at 64 and must survive this clamp.
+        cmd.font = (font >= 0 && font <= max_font) || font >= 64 ? font : 0;
         cmd.text.assign(utf8.data(), std::min<std::size_t>(utf8.size(), 1024u));
         pending_.push_back(std::move(cmd));
     } catch (...) {
@@ -108,7 +109,7 @@ void CompatOverlayState::add_text(std::string_view utf8, float x, float y, float
 }
 
 bool CompatOverlayState::add_image(uint32_t texture_id, float x, float y, float w, float h,
-                                   uint32_t rgba) noexcept
+                                   uint32_t rgba, int frame) noexcept
 {
     if (texture_id == 0u || (rgba & 0xFFu) == 0u)
         return false;
@@ -134,6 +135,7 @@ bool CompatOverlayState::add_image(uint32_t texture_id, float x, float y, float 
         cmd.w = w;
         cmd.h = h > 0.0f ? h : 0.0f;
         cmd.rgba = rgba;
+        cmd.image_frame = frame < 0 ? -1 : frame;
         pending_.push_back(std::move(cmd));
         return true;
     } catch (...) {
@@ -155,7 +157,7 @@ bool CompatOverlayState::push(DrawCommand&& cmd) noexcept
 }
 
 bool CompatOverlayState::add_image_additive(uint32_t texture_id, float x, float y, float w, float h,
-                                            uint32_t tint) noexcept
+                                            uint32_t tint, int frame) noexcept
 {
     if (texture_id == 0u || (tint & 0xFFu) == 0u || (tint & 0xFFFFFF00u) == 0u)
         return false;
@@ -173,6 +175,7 @@ bool CompatOverlayState::add_image_additive(uint32_t texture_id, float x, float 
     cmd.w = w;
     cmd.h = h;
     cmd.rgba = tint;
+    cmd.image_frame = frame < 0 ? -1 : frame;
     return push(std::move(cmd));
 }
 
@@ -461,6 +464,25 @@ bool CompatOverlayState::texture_is_memory(uint32_t texture_id) const noexcept
     const auto it = std::find_if(textures_.begin(), textures_.end(),
                                  [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
     return it != textures_.end() && it->memory;
+}
+
+bool CompatOverlayState::memory_texture_size(uint32_t texture_id, uint32_t& width,
+                                             uint32_t& height) const noexcept
+{
+    if (texture_id == 0u)
+        return false;
+    try {
+        std::scoped_lock lock(mutex_);
+        const auto it = std::find_if(textures_.begin(), textures_.end(),
+                                     [texture_id](const TextureRecord& rec) { return rec.id == texture_id; });
+        if (it == textures_.end() || !it->memory || it->width == 0u || it->height == 0u)
+            return false;
+        width = it->width;
+        height = it->height;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 bool CompatOverlayState::copy_memory_pixels(uint32_t texture_id, std::vector<uint8_t>& rgba,

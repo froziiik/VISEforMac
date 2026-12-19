@@ -59,7 +59,30 @@
         "enable_overlay": {
           "type": "boolean",
           "default": true,
-          "description": "Enable the core D3D11/DX12 overlay hook."
+          "description": "Enable the core DX12 overlay hook. Alias: overlay_enabled. When false, vise_core does not create a dummy D3D12 device."
+        },
+        "overlay_enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Alias of enable_overlay."
+        },
+        "overlay_defer_until_ready": {
+          "type": "boolean",
+          "default": true,
+          "description": "Wait until the game image is active and the first script tick has run before creating a dummy D3D12 or D3D11 device. Prevents the NVIDIA boot deadlock on VODKA, where D3D12CreateDevice during shader compilation locks up nvwgf2umx."
+        },
+        "overlay_init_delay_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 120000,
+          "default": 2000,
+          "description": "Milliseconds to keep waiting after the first script tick before the dummy device probe. 0 probes on that tick."
+        },
+        "frame_gen_compat": {
+          "type": "string",
+          "enum": ["auto", "automatic", "safe", "off"],
+          "default": "auto",
+          "description": "DLSS-G / FSR3 / XeSS frame generation compatibility mode. auto skips raw dxgi/d3d12 vtable patches when no in-process ViceHook overlay is loaded; safe always prioritizes frame generation; off always hooks DX12."
         },
         "stop_game_watchdog": {
           "type": "boolean",

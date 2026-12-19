@@ -58,7 +58,7 @@ void write_set(std::ostream& out, const PropSet& set) {
 } // namespace
 
 PropSetStore::PropSetStore()
-    : Store(L"vise-menu-propsets.json", "sets", read_set, write_set) {}
+    : Store(L"vise-menu-propsets.json", "sets", read_set, write_set, kMaxPropSets) {}
 
 bool valid_prop_position(vise::Vec3 position) noexcept {
     // Same world bounds as the trainer's saved locations and loadouts.

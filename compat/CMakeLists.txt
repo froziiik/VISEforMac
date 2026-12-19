@@ -36,8 +36,10 @@ target_link_libraries(vise_compat_vicehook_headers INTERFACE
 
 if(WIN32)
     add_library(vise_compat_vicehook SHARED
+        vicehook/src/vh_audio.cpp
         vicehook/src/vh_pixel_textures.cpp
         vicehook/src/vicehook_dll.cpp
+        vicehook/src/vicehook_keys.cpp
         vicehook/src/vicehook_flow.cpp
         vicehook/src/vicehook_pad.cpp
         vicehook/src/vicehook_raster.cpp
@@ -72,6 +74,7 @@ if(WIN32)
             d2d1
             dwrite
             windowscodecs
+            mfplat mfreadwrite mfuuid xaudio2
     )
     target_compile_features(vise_compat_vicehook PRIVATE cxx_std_20)
     if(MSVC)

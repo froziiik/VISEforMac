@@ -294,6 +294,7 @@ struct MenuProfileData {
     }
     s.gamepad_combo = std::clamp(s.gamepad_combo, 0, static_cast<int>(GamepadCombo::Count) - 1);
     s.language = sanitize_language_code(s.language);
+    s.save_warning_mode = sanitize_save_warning_mode(static_cast<int>(s.save_warning_mode));
     return s;
 }
 
@@ -1061,8 +1062,9 @@ public:
         const MenuSettings ui = sanitize_menu_settings(data_.ui);
         const TrainerPreferences pr = sanitize_trainer_prefs(data_.prefs);
 
-        char ui_buf[768]{};
+        char ui_buf[1280]{};
         const std::string esc_lang = menu_settings_detail::escape_json(ui.language);
+        const char* const warning_mode = save_warning_mode_label(ui.save_warning_mode);
         std::snprintf(ui_buf, sizeof(ui_buf),
                       "  \"ui\": {\n"
                       "    \"theme\": %d,\n"
@@ -1080,6 +1082,7 @@ public:
                       "    \"gamepad_combo\": %d,\n"
                       "    \"sound_haptics\": %s,\n"
                       "    \"live_hover_previews\": %s,\n"
+                      "    \"save_warning_mode\": \"%s\",\n"
                       "    \"language\": \"%s\"\n"
                       "  },\n",
                       ui.theme,
@@ -1097,6 +1100,7 @@ public:
                       ui.gamepad_combo,
                       ui.sound_haptics ? "true" : "false",
                       ui.live_hover_previews ? "true" : "false",
+                      warning_mode,
                       esc_lang.c_str());
 
         char tuning_buf[1024]{};
@@ -1268,6 +1272,17 @@ public:
             std::string sval;
             if (menu_settings_detail::find_json_string(obj, "language", sval)) {
                 parsed.ui.language = sanitize_language_code(sval);
+                recognized = true;
+            }
+            std::string warning_mode;
+            if (menu_settings_detail::find_json_string(obj, "save_warning_mode", warning_mode)) {
+                parsed.ui.save_warning_mode = save_warning_mode_from_text(warning_mode);
+                recognized = true;
+            } else if (menu_settings_detail::find_json_number(obj, "save_warning_mode", num)) {
+                int mode_i = 0;
+                if (menu_settings_detail::try_double_to_int(num, mode_i)) {
+                    parsed.ui.save_warning_mode = sanitize_save_warning_mode(mode_i);
+                }
                 recognized = true;
             }
         };

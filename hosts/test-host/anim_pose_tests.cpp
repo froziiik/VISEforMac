@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <thread>
 #include <vector>
 
@@ -377,6 +378,213 @@ bool test_apply_blend_mask_and_bounds()
     return true;
 }
 
+void fill_sentinel(float* slot)
+{
+    const std::uint32_t bits[4] = {0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu};
+    std::memcpy(slot, bits, sizeof(bits));
+}
+
+bool slot_is_sentinel(const float* slot)
+{
+    std::uint32_t bits[4]{};
+    std::memcpy(bits, slot, sizeof(bits));
+    return bits[0] == 0xFFFFFFFFu && bits[1] == 0xFFFFFFFFu && bits[2] == 0xFFFFFFFFu &&
+           bits[3] == 0xFFFFFFFFu;
+}
+
+bool test_apply_scale()
+{
+    AnimPoseManager poses;
+    const auto now = AnimPoseManager::Clock::time_point{};
+
+    BoneOverride bone;
+    bone.bone = 0u;
+    bone.write_scale = true;
+    bone.scale = PoseVec3{1.5f, 2.0f, 0.5f};
+    PoseOverrideDesc desc = desc_of(4u, 2u, &bone, 1u);
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+
+    float frame[16];
+    write_identity(frame, 16u);
+    frame[8] = 1.0f;
+    frame[9] = 2.0f;
+    frame[10] = 3.0f;
+    frame[11] = 6.0f;
+    ChannelRecord record{};
+    record.translation = 0u;
+    record.rotation = 4u;
+    record.scale = 8u;
+    CHECK(poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now));
+    CHECK(near(frame[8], 1.5f));
+    CHECK(near(frame[9], 2.0f));
+    CHECK(near(frame[10], 0.5f));
+    CHECK(near(frame[11], 6.0f));
+    CHECK(near(frame[0], 0.0f));
+    CHECK(near(frame[3], 1.0f));
+    CHECK(near(frame[7], 1.0f));
+
+    bone.scale = PoseVec3{3.0f, 5.0f, 9.0f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    desc.weight = 0.5f;
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+    write_identity(frame, 16u);
+    frame[8] = 1.0f;
+    frame[9] = 1.0f;
+    frame[10] = 1.0f;
+    frame[11] = 0.125f;
+    CHECK(poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now));
+    CHECK(near(frame[8], 2.0f));
+    CHECK(near(frame[9], 3.0f));
+    CHECK(near(frame[10], 5.0f));
+    CHECK(near(frame[11], 0.125f));
+
+    bone.scale = PoseVec3{1.0f, -2.0f, 0.5f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    desc.blend = PoseBlend::additive;
+    desc.weight = 0.5f;
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+    write_identity(frame, 16u);
+    frame[8] = 2.0f;
+    frame[9] = 4.0f;
+    frame[10] = 6.0f;
+    frame[11] = -2.0f;
+    CHECK(poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now));
+    CHECK(near(frame[8], 2.5f));
+    CHECK(near(frame[9], 3.0f));
+    CHECK(near(frame[10], 6.25f));
+    CHECK(near(frame[11], -2.0f));
+
+    bone.write_translation = true;
+    bone.translation = PoseVec3{9.0f, 0.0f, 0.0f};
+    bone.scale = PoseVec3{2.0f, 2.0f, 2.0f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    desc.weight = 1.0f;
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+    write_identity(frame, 16u);
+    frame[0] = 1.0f;
+    frame[1] = 1.0f;
+    frame[2] = 1.0f;
+    frame[3] = 3.0f;
+    fill_sentinel(frame + 8);
+    CHECK(poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now, true));
+    CHECK(near(frame[0], 9.0f));
+    CHECK(near(frame[3], 3.0f));
+    CHECK(slot_is_sentinel(frame + 8));
+
+    bone.write_translation = false;
+    bone.write_rotation = true;
+    bone.rotation = y_rot(0.78539816339f);
+    bone.write_scale = true;
+    bone.scale = PoseVec3{4.0f, 0.0f, 0.0f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+    write_identity(frame, 16u);
+    const float saved_rot = frame[4];
+    record.scale = 100u;
+    CHECK(!poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now));
+    CHECK(near(frame[4], saved_rot));
+    CHECK(near(frame[8], 0.0f));
+    CHECK(near(frame[11], 1.0f));
+    record.scale = 8u;
+
+    const auto generation = poses.generation();
+    bone.write_rotation = false;
+    bone.scale = PoseVec3{std::numeric_limits<float>::quiet_NaN(), 1.0f, 1.0f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    CHECK(poses.set_override(desc, now) == PoseStatus::invalid_argument);
+    bone.scale = PoseVec3{1.0f, std::numeric_limits<float>::infinity(), 1.0f};
+    CHECK(poses.set_override(desc, now) == PoseStatus::invalid_argument);
+    bone.scale = PoseVec3{1.0f, 1.0f, -std::numeric_limits<float>::infinity()};
+    CHECK(poses.set_override(desc, now) == PoseStatus::invalid_argument);
+    CHECK(poses.generation() == generation);
+
+    const PoseQuat q90 = y_rot(0.78539816339f);
+    bone.write_rotation = true;
+    bone.write_translation = true;
+    bone.write_scale = true;
+    bone.rotation = q90;
+    bone.translation = PoseVec3{2.0f, 0.0f, 0.0f};
+    bone.scale = PoseVec3{2.0f, 3.0f, 4.0f};
+    desc = desc_of(4u, 2u, &bone, 1u);
+    desc.weight = 1.0f;
+    desc.blend = PoseBlend::replace;
+    CHECK(poses.set_override(desc, now) == PoseStatus::ok);
+    write_identity(frame, 16u);
+    frame[3] = 9.0f;
+    frame[11] = 4.0f;
+    CHECK(poses.apply_to_frame(frame, 16u, &record, 1u, 4u, now));
+    CHECK(near(frame[0], 2.0f));
+    CHECK(near(frame[3], 9.0f));
+    CHECK(quat_near(PoseQuat{frame[4], frame[5], frame[6], frame[7]}, AnimPoseManager::canonicalize(q90)));
+    CHECK(near(frame[8], 2.0f));
+    CHECK(near(frame[9], 3.0f));
+    CHECK(near(frame[10], 4.0f));
+    CHECK(near(frame[11], 4.0f));
+
+    BoneOverride masked[2] = {};
+    masked[0].bone = 2u;
+    masked[0].write_scale = true;
+    masked[0].scale = PoseVec3{9.0f, 9.0f, 9.0f};
+    masked[1].bone = 10u;
+    masked[1].write_scale = true;
+    masked[1].scale = PoseVec3{8.0f, 1.0f, 0.5f};
+    PoseOverrideDesc upper = desc_of(4u, 2u, masked, 2u);
+    upper.mask = PoseMask::upper_body;
+    CHECK(poses.set_override(upper, now) == PoseStatus::ok);
+    float wide[64];
+    write_identity(wide, 64u);
+    wide[11] = 0.25f;
+    wide[43] = 0.75f;
+    ChannelRecord wide_records[12] = {};
+    for (std::uint16_t i = 0; i < 12u; ++i) {
+        wide_records[i].translation = static_cast<std::uint16_t>(i * 4u);
+        wide_records[i].rotation = static_cast<std::uint16_t>(i * 4u);
+        wide_records[i].scale = static_cast<std::uint16_t>(i * 4u);
+    }
+    CHECK(poses.apply_to_frame(wide, 64u, wide_records, 12u, 4u, now));
+    CHECK(near(wide[8], 0.0f));
+    CHECK(near(wide[9], 0.0f));
+    CHECK(near(wide[10], 0.0f));
+    CHECK(near(wide[11], 0.25f));
+    CHECK(near(wide[40], 8.0f));
+    CHECK(near(wide[41], 1.0f));
+    CHECK(near(wide[42], 0.5f));
+    CHECK(near(wide[43], 0.75f));
+    return true;
+}
+
+bool test_frame_span_ignores_wild_channel_index()
+{
+    CHECK(vise::pose_fk_frame_span(nullptr, 1u, 64u) == 0u);
+    CHECK(vise::pose_fk_frame_span(nullptr, 0u, 64u) == 0u);
+
+    ChannelRecord packed{};
+    packed.translation = 0u;
+    packed.rotation = 4u;
+    packed.scale = 8u;
+    CHECK(vise::pose_fk_frame_span(&packed, 1u, 64u) == 12u);
+    CHECK(vise::pose_fk_frame_span(&packed, 1u, 3u) == 0u);
+
+    ChannelRecord shared = packed;
+    shared.translation = static_cast<std::uint16_t>(0x8000u);
+    shared.rotation = static_cast<std::uint16_t>(0x8000u | 4u);
+    shared.scale = static_cast<std::uint16_t>(0x8000u | 8u);
+    CHECK(vise::pose_fk_frame_span(&shared, 1u, 64u) == 0u);
+
+    // Low 15 bits of 0x7FFF sit far past one bone's 16-float budget. That index
+    // must not become the writable span, even when the pages beyond it are mapped.
+    ChannelRecord wild{};
+    wild.rotation = static_cast<std::uint16_t>(0x7FFFu);
+    wild.translation = static_cast<std::uint16_t>(0x8000u);
+    wild.scale = static_cast<std::uint16_t>(0x8000u);
+    CHECK(vise::pose_fk_frame_span(&wild, 1u, vise::kPoseMaxFrameFloats) == 0u);
+
+    ChannelRecord mixed = wild;
+    mixed.translation = 0u;
+    CHECK(vise::pose_fk_frame_span(&mixed, 1u, 64u) == 4u);
+    return true;
+}
+
 } // namespace
 
 int main()
@@ -393,6 +601,8 @@ int main()
         {"owner_cleanup_and_guards", test_owner_cleanup_and_guards},
         {"ttl_expiry", test_ttl_expiry},
         {"apply_blend_mask_and_bounds", test_apply_blend_mask_and_bounds},
+        {"apply_scale", test_apply_scale},
+        {"frame_span_ignores_wild_channel_index", test_frame_span_ignores_wild_channel_index},
     };
     int failed = 0;
     for (const Test& test : tests) {

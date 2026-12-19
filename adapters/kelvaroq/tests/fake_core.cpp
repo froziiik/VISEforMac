@@ -9,12 +9,32 @@
 #include <windows.h>
 
 #include <cwchar>
+#include <cstdint>
 #include <string>
 
+namespace {
+const void* mapped_base = nullptr;
+std::uint64_t mapped_size = 0;
+}
+#ifndef VISE_FAKE_LEGACY_CORE
+extern "C" __declspec(dllexport) void __cdecl vise_core_set_game_image(const void* base, std::uint64_t size)
+{
+    mapped_base = base;
+    mapped_size = size;
+}
+#endif
 extern "C" __declspec(dllexport) int __cdecl vise_core_bootstrap(const wchar_t* root_dir)
 {
     if (root_dir == nullptr || root_dir[0] == L'\0')
         return 0;
+#ifndef VISE_FAKE_LEGACY_CORE
+    if (mapped_base != reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x140000000ull)) ||
+        mapped_size != 0x1000)
+        return 0;
+#else
+    (void)mapped_base;
+    (void)mapped_size;
+#endif
     std::wstring path = root_dir;
     if (path.back() != L'\\' && path.back() != L'/')
         path.push_back(L'\\');

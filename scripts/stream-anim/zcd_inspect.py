@@ -136,7 +136,7 @@ def _walk_buckets(b, size, base_off, count, what):
     return found
 
 
-def _decode_block(b, size, off):
+def _decode_block(b, size, off, track_count):
     _need(b, off, 0x20, "block header")
     data_len = _u32(b, off + 4)
     frame_off = _u32(b, off + 0x0C)
@@ -161,12 +161,22 @@ def _decode_block(b, size, off):
     counts = list(struct.unpack_from("<11H", data, tail))
     pos = tail + 22
     items = []
+    pads = []
+    sentinel = (track_count & 0x3FFF) << 2
     for kind, count in enumerate(counts):
         padded = count + ((4 - count % 4) % 4)
         if pos + padded * 2 > data_len:
             raise Invalid(f"block at 0x{off:X} kind {kind} items overflow")
         vals = list(struct.unpack_from("<" + "H" * padded, data, pos)) if padded else []
+        pad_vals = vals[count:]
+        for value in pad_vals:
+            if value != sentinel:
+                raise Invalid(
+                    f"block at 0x{off:X} kind {kind} pad 0x{value:04X} is not "
+                    f"track_count<<2 (0x{sentinel:04X})"
+                )
         items.append(vals[:count])
+        pads.append(pad_vals)
         pos += padded * 2
     if pos > data_len:
         raise Invalid(f"block at 0x{off:X} channel tables end at {pos}, data_len is {data_len}")
@@ -181,6 +191,7 @@ def _decode_block(b, size, off):
         "bit_width": bit_width,
         "counts": counts,
         "items": items,
+        "pads": pads,
         "channels": channels,
     }
 
@@ -283,7 +294,7 @@ def _anim(b, size, off):
             bp = _ptr(b, arr + i * 8, size, f"block pointer {i}", 0x20)
             if bp is None:
                 raise Invalid(f"block pointer {i} is null")
-            blocks.append(_decode_block(b, size, bp))
+            blocks.append(_decode_block(b, size, bp, track_count))
     tracks = []
     if track_count:
         tp = _ptr(b, off + 0x60, size, "tracks", 12 * track_count)

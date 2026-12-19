@@ -8,7 +8,13 @@ EXPORTS
     XInputGetKeystroke=vise_proxy_XInputGetKeystroke @8
     XInputGetAudioDeviceIds=vise_proxy_XInputGetAudioDeviceIds @10
     XInputGetStateEx=vise_proxy_XInputGetStateEx @100 NONAME
+    XInputWaitForGuideButton=vise_proxy_XInputWaitForGuideButton @101 NONAME
+    XInputCancelGuideButtonWait=vise_proxy_XInputCancelGuideButtonWait @102 NONAME
+    XInputPowerOffController=vise_proxy_XInputPowerOffController @103 NONAME
+    XInputGetBaseBusInformation=vise_proxy_XInputGetBaseBusInformation @104 NONAME
     XInputGetCapabilitiesEx=vise_proxy_XInputGetCapabilitiesEx @108 NONAME
+    vise_xinput_proxy_marker=vise_proxy_marker
+    vise_xinput_get_chain_state=vise_proxy_get_chain_state
     vise_xinput_set_suppress_mask=vise_proxy_set_suppress_mask
     vise_xinput_get_suppress_mask=vise_proxy_get_suppress_mask
     vise_xinput_get_raw_state=vise_proxy_get_raw_state

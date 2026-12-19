@@ -571,6 +571,43 @@ On `vise_gameui_api_v1` the C calls are `text_set(ctx, hash, text)` and
 `VISE_ERR_NOT_FOUND` when the hash was not served. A later `text_set` reuses
 the same slot. See [C ABI](ui/c-abi.md).
 
+### Renaming the game's own words
+
+`vise.gameui.text_override(hash, text)` is `text_set` for a hash the game has
+words under too: the game shows yours until `text_clear(hash)` or until the
+script unloads, then its own again. Screens read their words when they build,
+so set them before the screen opens and clear them once it is gone. Only
+hash `0` and VISE's own hashes are refused. The C call is
+`text_override(ctx, hash, text)`.
+
+```luau
+-- The phone's Settings rows while a screen of yours is up.
+vise.gameui.text_override(0xBF03BCA5, "Police") -- SETTINGSAPP_WALLPAPER
+-- ...
+vise.gameui.text_clear(0xBF03BCA5) -- "Wallpaper" again
+```
+
+### Taking a stock phone row's presses
+
+`vise.gameui.phone.select_watch(hash, on?)` takes the phone's Select events
+whose parameter is `hash` from the game: the stock row that sends it does
+nothing, and `vise.gameui.phone.select_poll(hash)` returns its presses since
+the last poll. Settings rows send the joaat of their row name:
+`WALLPAPER` `0xE4985CC2`, `RINGTONE`, `PLUGIN_SCANNER` and `PLUGIN_CLONER`.
+A watch is game-wide, so turn it on when your screen opens and off
+(`select_watch(hash, false)`) when it closes; it is let go when the script
+unloads. At most 16 hashes are watched at once. The C calls are
+`phone_select_watch(ctx, hash, on)` and `phone_select_poll(ctx, hash, out_count)`.
+
+```luau
+local WALLPAPER = 0xE4985CC2
+vise.gameui.phone.select_watch(WALLPAPER)
+vise.on_tick(function()
+    local n = vise.gameui.phone.select_poll(WALLPAPER)
+    if type(n) == "number" and n > 0 then vise.log("first row pressed") end
+end)
+```
+
 Custom POIs (default `persist = true`) are saved as JSON under the
 `gameui_map_pois` key in `vise.storage`, at most 128. The script's total storage
 byte limit still applies. If a point appears but the write fails, `map.poi`

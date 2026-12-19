@@ -165,6 +165,8 @@ struct MenuSettings {
     int gamepad_combo = 0;           // 0 = RB/R1 + D-Pad Left, 1 = RB/R1 + A/Cross, 2 = LB/L1 + D-Pad Left, 3 = LB/L1 + D-Pad Right
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
     bool live_hover_previews = true;
+    // Story-save banner only. Does not turn save protection on or off.
+    SaveWarningMode save_warning_mode = SaveWarningMode::Temporary;
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
 };
 
@@ -305,6 +307,8 @@ enum class ScriptTickStatus { Live, Waiting, Stalled };
 struct HudState {
     ScriptTickStatus script_tick_status = ScriptTickStatus::Live;
     SaveWarning save_warning = SaveWarning::none;
+    // Toast lifetime for the banner. 0 hides it. Above the fade window stays solid.
+    double save_warning_opacity_sec = 0.0;
     bool show_speedometer = false;
     bool use_mph = false;
     bool in_vehicle = false;

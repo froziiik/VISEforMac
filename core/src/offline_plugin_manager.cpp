@@ -608,6 +608,16 @@ std::size_t PluginManager::loaded_count() const
     return counts().loaded;
 }
 
+bool PluginManager::has_vicehook_plugins() const
+{
+    const auto lock = lock_dispatch();
+    for (const auto& plugin : plugins_) {
+        if (plugin.vicehook && plugin.generation)
+            return true;
+    }
+    return false;
+}
+
 std::vector<std::string> PluginManager::loaded_names() const
 {
     const auto lock = lock_dispatch();

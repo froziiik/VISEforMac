@@ -73,6 +73,19 @@ Add VISE's generated type definitions to `.vscode/settings.json` for instant Int
 
 ### SDK Helper Library
 
+[`anim_state_machine_demo.luau`](anim_state_machine_demo.luau) demonstrates named
+states, trigger and parameter conditions, priority, exit time, blend durations,
+upper-body playback, and hand pose layering through
+[`anim_graph.luau`](../lib/anim_graph.luau). Compile the smoke dictionary with
+`python scripts/stream-anim/zcd_write.py --smoke --out <runner>/mods/stream`.
+Copy the example and `lib/` into the watched scripts folder. **F8** waves,
+**F9** toggles the layered wave, and **F10** resets. `salute_test` is the second
+smoke clip; `mrf_inspect.py --scaffold` / `--emit-luau` turns a MoVE `.mrf` into
+an `anim_graph` template. Ped replacement/loss and
+unload clear playback and poses. See [custom animations](../../docs/custom-animations.md)
+for the graph contract and offline test command. Shared `lib/*.luau` modules
+are included automatically by the offline package inventory.
+
 | Script | What it provides | Notes |
 | :--- | :--- | :--- |
 | [`../lib/vise_helpers.luau`](../lib/vise_helpers.luau) | Reusable GTA VI `1.0.2.1` Luau helpers: `player_ped()`, `current_vehicle()`, `entity_coords()`, `entity_heading()`, `teleport_entity()`, `set_weather()`, `set_clock()`, `get_clock()`, `make_key_edge()`, `clamp()`, `safe_dt()`, plus exact 64-bit `model_hash64()` (MurmurHash3_x64_128) & documentation. | Copy-paste helpers into standalone sandboxed scripts or use with `luau-lsp`; loads cleanly in offline demo hosts. |

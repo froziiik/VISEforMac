@@ -70,6 +70,14 @@ void Trainer::save_current_garage_vehicle(const std::string& name, bool overwrit
         notify("Could not read current vehicle customization");
         return;
     }
+    bool strip_trackers = true;
+    {
+        std::lock_guard lock(state_mutex_);
+        strip_trackers = vehicle_.remove_trackers_on_spawn;
+    }
+    if (strip_trackers) {
+        std::erase_if(saved.mods, scarlett::is_tracker_mod_hash);
+    }
     if (const auto* model = find_catalog_vehicle_by_hash(saved.model_hash)) {
         saved.model_name = model->model;
     } else {
@@ -118,8 +126,10 @@ void Trainer::start_garage_spawn(const std::string& name) {
         return;
     }
     GarageVehicle saved;
+    bool strip_trackers = true;
     {
         std::lock_guard lock(state_mutex_);
+        strip_trackers = vehicle_.remove_trackers_on_spawn;
         const auto& entries = garage_.entries();
         const auto it = std::ranges::find(entries, name, &GarageVehicle::name);
         if (it != entries.end()) saved = *it;
@@ -127,6 +137,9 @@ void Trainer::start_garage_spawn(const std::string& name) {
     if (saved.model_hash == 0) {
         notify("Garage vehicle no longer exists");
         return;
+    }
+    if (strip_trackers) {
+        std::erase_if(saved.mods, scarlett::is_tracker_mod_hash);
     }
     begin_vehicle_spawn_by_hash(saved.model_hash, saved.model_name, saved.name, std::nullopt, false);
     if (pending_spawn_.phase == SpawnPhase::WaitingModel) {
@@ -136,17 +149,30 @@ void Trainer::start_garage_spawn(const std::string& name) {
 
 bool Trainer::advance_garage_restore(vise::NativeHandle vehicle, double elapsed) {
     auto& restore = *pending_spawn_.garage;
-    const auto& saved = restore.saved;
+    bool strip_trackers = true;
+    bool unlock_spawn = true;
+    {
+        std::lock_guard lock(state_mutex_);
+        strip_trackers = vehicle_.remove_trackers_on_spawn;
+        unlock_spawn = vehicle_.unlock_on_spawn;
+    }
     constexpr std::size_t batch_size = 8;
     if (restore.removal_deadline == 0.0) {
+        if (strip_trackers) {
+            std::erase_if(restore.saved.mods, scarlett::is_tracker_mod_hash);
+        }
         uint32_t style = 0;
         if (scarlett::read_vehicle_mods(vehicle, restore.removals, style)) {
-            std::erase_if(restore.removals, [&](uint32_t hash) { return has_item(saved.mods, hash); });
+            std::erase_if(restore.removals, [&](uint32_t hash) {
+                return has_item(restore.saved.mods, hash) &&
+                       !(strip_trackers && scarlett::is_tracker_mod_hash(hash));
+            });
         } else {
             restore.failed = true;
         }
         restore.removal_deadline = elapsed + 3.0;
     }
+    const auto& saved = restore.saved;
     if (restore.next < restore.removals.size()) {
         const auto end = std::min(restore.next + batch_size, restore.removals.size());
         for (; restore.next < end; ++restore.next) {
@@ -166,6 +192,7 @@ bool Trainer::advance_garage_restore(vise::NativeHandle vehicle, double elapsed)
         const auto end = std::min(restore.next + batch_size, total);
         for (; restore.next < end; ++restore.next) {
             const auto hash = saved.mods[restore.next - restore.removals.size()];
+            if (strip_trackers && scarlett::is_tracker_mod_hash(hash)) continue;
             if (has_mod(inv_, vehicle, hash)) continue;
             if (inv_.call<uint32_t>(natives::hash::GET_VEHICLE_MOD_ITEM_SLOT, hash) == UINT32_MAX) {
                 restore.failed = true;
@@ -212,6 +239,9 @@ bool Trainer::advance_garage_restore(vise::NativeHandle vehicle, double elapsed)
     if (handling_tuning_has_stance(handling.tuning)) {
         const auto stance = handling.stance.apply(vehicle, handling.tuning, scarlett::vehicle_stance_backend_ops());
         restore.failed |= stance != StanceApplyResult::Applied && stance != StanceApplyResult::NoChange;
+    }
+    if (strip_trackers || unlock_spawn) {
+        tracker_strip_queue_.enqueue(vehicle, strip_trackers, unlock_spawn);
     }
     return true;
 }
@@ -270,9 +300,10 @@ void Trainer::reset_garage_handling() {
 MenuPage Trainer::build_garage_page(const std::string& menu_id) {
     MenuPage page{};
     page.id = menu_id;
-    page.subtitle = "MY GARAGE";
     page.searchable = menu_id == "veh_garage";
     std::lock_guard snapshot_lock(state_mutex_);
+    page.subtitle = "SAVED GARAGE (" + std::to_string(garage_.entries().size()) + " / " +
+                    std::to_string(garage_.limit()) + ")";
     if (menu_id.starts_with(kGaragePrefix)) {
         const auto name = menu_id.substr(kGaragePrefix.size());
         const auto& entries = garage_.entries();

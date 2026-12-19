@@ -18,6 +18,7 @@ add_library(vise_offline_core STATIC
     src/game_ui.cpp
     src/map_rows.cpp
     src/game_watchdog.cpp
+    src/frag_breaking.cpp
     src/gps_route.cpp
     src/cash.cpp
     src/clothing_inventory.cpp
@@ -27,6 +28,7 @@ add_library(vise_offline_core STATIC
     src/hook_memory.cpp
     src/interaction_text.cpp
     src/item_give.cpp
+    src/item_catalog.cpp
     src/outfit_collections.cpp
     src/model_outfits.cpp
     src/outfit_items.cpp

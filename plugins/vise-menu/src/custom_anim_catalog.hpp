@@ -776,8 +776,10 @@ public:
     [[nodiscard]] std::size_t network_def_count() const { return count_kind(kKindNetworkDef); }
     [[nodiscard]] std::size_t frame_filter_count() const { return count_kind(kKindFrameFilter); }
 
-    [[nodiscard]] bool refresh_from_vfs_dll() {
+    // `force` re-copies the snapshot even when the VFS generation is unchanged.
+    [[nodiscard]] bool refresh_from_vfs_dll(bool force = false) {
 #if !defined(_WIN32)
+        (void)force;
         return false;
 #else
         HMODULE module = GetModuleHandleA("vise-vfs.asi");
@@ -797,7 +799,7 @@ public:
         const uint64_t generation = api->generation();
         {
             std::lock_guard<std::mutex> lock(mutex_);
-            if (have_vfs_generation_ && generation == vfs_generation_) {
+            if (!force && have_vfs_generation_ && generation == vfs_generation_) {
                 return true;
             }
         }

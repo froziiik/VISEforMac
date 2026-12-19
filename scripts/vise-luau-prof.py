@@ -144,6 +144,11 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x5649534547505331",
         "signature": "i32,u32,u32,v3,h->i32",
     },
+    "VISE::_SET_ENTITY_CAN_BREAK": {
+        "name": "VISE::_SET_ENTITY_CAN_BREAK",
+        "hash": "0x5649534546524731",
+        "signature": "h,b->i32",
+    },
     "VISE::_ADD_CASH": {
         "name": "VISE::_ADD_CASH",
         "hash": "0x5649534543415331",

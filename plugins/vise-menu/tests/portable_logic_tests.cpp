@@ -1,3 +1,4 @@
+#include "addon_index.hpp"
 #include "hid_gamepad.hpp"
 #include "vehicle_spawn_timing.hpp"
 #include "carry_spawner_logic.hpp"
@@ -11,8 +12,11 @@
 #include "leonida_landmarks.hpp"
 #include "loadout_presets.hpp"
 #include "luau_script_manager.hpp"
+#include "menu_banner.hpp"
+#include "menu_chrome.hpp"
 #include "menu_i18n.hpp"
 #include "menu_settings.hpp"
+#include "vise_version.h"
 #include "object_ped_catalog.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
@@ -23,10 +27,12 @@
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
 #include "sdl3_gamepad.hpp"
+#include "title_tls_decode.hpp"
 #include "vehicle_catalog.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_handling.hpp"
 #include "vehicle_hazard_logic.hpp"
+#include "vehicle_tracker_logic.hpp"
 #include "wardrobe_catalog_data.hpp"
 #include "wardrobe_logic.hpp"
 #include "wardrobe_random.hpp"
@@ -45,6 +51,7 @@
 #include <fstream>
 #include <iterator>
 #include <limits>
+#include <sstream>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -786,6 +793,21 @@ void test_first_person_controller() {
         ctrl.tick(true, false, 1.1, ops);
         CHECK(ctrl.faulted && !ctrl.applied && !ctrl.patched && ctrl.component == 0u);
         CHECK(!ctrl.supported(ops));
+    }
+
+    // 6. Arm failure while component == 0 must back off instead of retrying every frame.
+    {
+        FakeFpHarness h{};
+        h.arm_ok = false;
+        const auto ops = h.ops();
+        FirstPersonController ctrl{};
+        ctrl.tick(true, false, 1.0, ops);
+        CHECK(h.arm_calls == 1 && !ctrl.patched && ctrl.component == 0u);
+        ctrl.tick(true, false, 1.016, ops);
+        ctrl.tick(true, false, 10.0, ops);
+        CHECK(h.arm_calls == 1);
+        ctrl.tick(true, false, 1.0 + kFpVerifyRetryBackoffSec + 0.1, ops);
+        CHECK(h.arm_calls == 2);
     }
 }
 
@@ -4010,6 +4032,24 @@ void test_row_key_bindings_portable() {
               RowBindVerdict::Refuse);
         CHECK(check_row_binding(*parse_key_chord("Ctrl+Alt+Shift+Num1"), "page/row3", full, home_ctx).verdict ==
               RowBindVerdict::Ok); // Rebinding an existing row is fine at the cap.
+
+        // Addon keys are never shared, and the refusal names the owner.
+        ReservedChord wallet{};
+        wallet.chord = *parse_key_chord("F6");
+        wallet.owner = " Wallet\n";
+        ctx.reserved.push_back(wallet);
+        const RowBindCheck held = check_row_binding(*parse_key_chord("Ctrl+F6"), "self/godmode", existing, ctx);
+        CHECK(held.verdict == RowBindVerdict::Refuse);
+        CHECK(held.reason.find("Wallet") != std::string::npos);
+        CHECK(held.reason.find("F6") != std::string::npos);
+        CHECK(check_addon_hotkey(0x75, "Wallet", existing, ctx).verdict == RowBindVerdict::Ok);
+        CHECK(check_addon_hotkey(0x75, "Bounties", existing, ctx).verdict == RowBindVerdict::Refuse);
+        CHECK(check_addon_hotkey(0x75, "Bounties", existing, ctx).reason.find("Wallet") != std::string::npos);
+        CHECK(check_addon_hotkey(0x73, "Bounties", existing, ctx).reason.find("opens the menu") != std::string::npos);
+        CHECK(check_addon_hotkey(0x78, "Bounties", existing, ctx).reason.find("Quick Hotkey") != std::string::npos);
+        CHECK(check_addon_hotkey(0x79, "Bounties", existing, ctx).reason.find("Heal") != std::string::npos);
+        CHECK(check_addon_hotkey(0x7A, "  \n", existing, ctx).reason.find("needs a name") != std::string::npos);
+        CHECK(addon_owner_label("  Speedometer\x01  ") == "Speedometer");
     }
 
     // --- Firing -----------------------------------------------------------
@@ -4534,6 +4574,105 @@ void test_vehicle_hazard_reassert_timer() {
     }
 }
 
+void test_forge_addon_index() {
+    const auto hash_id = [](std::string_view id) noexcept -> std::uint64_t {
+        std::uint64_t hash = 14695981039346656037ull;
+        for (const char ch : id) {
+            hash ^= static_cast<std::uint64_t>(static_cast<unsigned char>(ch));
+            hash *= 1099511628211ull;
+        }
+        return hash == 0u ? 1u : hash;
+    };
+    const auto hex_of = [&](std::string_view id) {
+        std::uint64_t hash = hash_id(id);
+        char buf[17]{};
+        for (int i = 15; i >= 0; --i) {
+            buf[i] = "0123456789abcdef"[hash & 0xFu];
+            hash >>= 4u;
+        }
+        return std::string(buf);
+    };
+    const auto line_of = [&](std::string_view id, std::string_view name) {
+        return std::string(id) + "\t" + hex_of(id) + "\t" + std::string(name);
+    };
+
+    // Latest row for a repeated id wins, then names sort case-insensitively.
+    {
+        std::ostringstream text;
+        text << line_of("id_b", "Bravo") << '\n';
+        text << "not a row\n";
+        text << line_of("id_a", "Alpha") << '\n';
+        text << line_of("id_b", "Aaa Latest") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id);
+        CHECK(rows.size() == 2u);
+        CHECK(rows[0].id == "id_b" && rows[0].name == "Aaa Latest");
+        CHECK(rows[1].id == "id_a" && rows[1].name == "Alpha");
+        CHECK(rows[0].hash == hash_id("id_b"));
+    }
+
+    // Equal display names break the tie by id. ASCII case does not change the name order.
+    {
+        std::ostringstream text;
+        text << line_of("id_z", "Amber") << '\n';
+        text << line_of("id_m", "Nimbus") << '\n';
+        text << line_of("id_b", "nimbus") << '\n';
+        text << line_of("id_a", "NIMBUS") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id);
+        CHECK(rows.size() == 4u);
+        CHECK(rows[0].id == "id_z" && rows[0].name == "Amber");
+        CHECK(rows[1].id == "id_a" && rows[1].name == "NIMBUS");
+        CHECK(rows[2].id == "id_b" && rows[2].name == "nimbus");
+        CHECK(rows[3].id == "id_m" && rows[3].name == "Nimbus");
+    }
+
+    // The cap counts unique ids. A later copy of a kept id still replaces that row.
+    {
+        std::ostringstream text;
+        text << "bad\n";
+        text << line_of("id_a", "First") << '\n';
+        text << line_of("id_b", "Second") << '\n';
+        text << line_of("id_c", "Third") << '\n';
+        text << line_of("id_a", "First Updated") << '\n';
+        std::istringstream in(text.str());
+        const auto rows = forge_index::load_addons(in, hash_id, 2u);
+        CHECK(rows.size() == 2u);
+        CHECK(rows[0].id == "id_a" && rows[0].name == "First Updated");
+        CHECK(rows[1].id == "id_b" && rows[1].name == "Second");
+        std::istringstream blocked(line_of("id_a", "First"));
+        CHECK(forge_index::load_addons(blocked, hash_id, 0u).empty());
+    }
+
+    {
+        const std::vector<forge_index::AddonPackage> packages{
+            {"forge_kestrel", "Forge Kestrel", 0xb9b296cd940e3afeull},
+            {"marlin_skiff", "Marlin Skiff", 0x0123456789abcdefull},
+        };
+        const auto ids_of = [](const std::vector<forge_index::AddonPackage>& rows) {
+            std::string out;
+            for (const auto& row : rows) {
+                if (!out.empty()) {
+                    out += ',';
+                }
+                out += row.id;
+            }
+            return out;
+        };
+        CHECK(ids_of(forge_index::filter_addons(packages, "")) == "forge_kestrel,marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, " \t\r\n ")) == "forge_kestrel,marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "kEsTr")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "FORGE")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "marlin_")) == "marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "SKIFF")) == "marlin_skiff");
+        CHECK(ids_of(forge_index::filter_addons(packages, "B9B296CD940E3AFE")) == "forge_kestrel");
+        CHECK(ids_of(forge_index::filter_addons(packages, "89ab")) == "marlin_skiff");
+        CHECK(forge_index::filter_addons(packages, "zzzz-no-such").empty());
+        CHECK(forge_index::filter_addons({}, "kestrel").empty());
+        CHECK(forge_index::filter_addons({}, "  ").empty());
+    }
+}
+
 void test_sony_hid_reports() {
     using namespace vise_menu;
     const auto expect = [](uint16_t pid, std::span<const uint8_t> report, GamepadKind kind) {
@@ -4583,7 +4722,563 @@ void test_sony_hid_reports() {
     CHECK(!decode_sony_hid_report(0x0CE6u, {}, pad));
 }
 
+void test_title_tls_decode() {
+    using vise_menu::tls_decode::decode_title_tls_load;
+    using vise_menu::tls_decode::decode_title_tls_thunk;
+    using vise_menu::tls_decode::kPinTaskOwnerTlsLoadOffset;
+    using vise_menu::tls_decode::kTitleTlsLoadSize;
+    using vise_menu::tls_decode::kTitleTlsThunkSize;
+
+    static_assert(kTitleTlsLoadSize == 9u);
+    static_assert(kTitleTlsThunkSize == 17u);
+    static_assert(kPinTaskOwnerTlsLoadOffset == 0xDCu);
+
+    uintptr_t thunk = 1u;
+    const uint8_t original[kTitleTlsLoadSize]{0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00};
+    CHECK(decode_title_tls_load(original, 0x1000u, thunk) == 0);
+    CHECK(thunk == 0u);
+
+    // call +0x10; nop4 at 0x1000 -> thunk = 0x1000 + 5 + 0x10.
+    const uint8_t forward[kTitleTlsLoadSize]{0xE8, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(forward, 0x1000u, thunk) == 1);
+    CHECK(thunk == 0x1015u);
+
+    // call -16; nop4 at 0x1000 -> thunk = 0x1005 - 16.
+    const uint8_t backward[kTitleTlsLoadSize]{0xE8, 0xF0, 0xFF, 0xFF, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(backward, 0x1000u, thunk) == 1);
+    CHECK(thunk == 0x0FF5u);
+
+    // Bogdy v2.6.0 shape: the thunk sits at base-0x10000, so rel32 is negative
+    // and reaches behind the image. call site is `base` itself here.
+    // rel32 = (base - 0x10000) - (base + 5) = -0x10005 = FB FF FE FF.
+    constexpr uintptr_t base = 0x20000u;
+    const uint8_t behind[kTitleTlsLoadSize]{0xE8, 0xFB, 0xFF, 0xFE, 0xFF, 0x0F, 0x1F, 0x40, 0x00};
+    CHECK(decode_title_tls_load(behind, base, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    // Same displacement from the real pin_task+0xDC site, not from `base`.
+    constexpr uintptr_t pin_load = base + 0x0381A110u + kPinTaskOwnerTlsLoadOffset;
+    const auto pin_rel = static_cast<int32_t>(
+        static_cast<intptr_t>(base - 0x10000u) - static_cast<intptr_t>(pin_load) - 5);
+    uint8_t pin_call[kTitleTlsLoadSize]{0xE8, 0x00, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    pin_call[1] = static_cast<uint8_t>(static_cast<uint32_t>(pin_rel) & 0xFFu);
+    pin_call[2] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 8) & 0xFFu);
+    pin_call[3] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 16) & 0xFFu);
+    pin_call[4] = static_cast<uint8_t>((static_cast<uint32_t>(pin_rel) >> 24) & 0xFFu);
+    CHECK(decode_title_tls_load(pin_call, pin_load, thunk) == 1);
+    CHECK(thunk == base - 0x10000u);
+
+    uint8_t other[kTitleTlsLoadSize]{0x65, 0x48, 0x8B, 0x14, 0x25, 0x58, 0x00, 0x00, 0x00};
+    CHECK(decode_title_tls_load(other, 0x1000u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    uint8_t bad_nop[kTitleTlsLoadSize]{0xE8, 0x10, 0x00, 0x00, 0x00, 0x0F, 0x1F, 0x40, 0x00};
+    for (std::size_t i = 5u; i < kTitleTlsLoadSize; ++i) {
+        const uint8_t saved = bad_nop[i];
+        bad_nop[i] = static_cast<uint8_t>(static_cast<unsigned>(saved) ^ 1u);
+        CHECK(decode_title_tls_load(bad_nop, 0x1000u, thunk) == -1);
+        CHECK(thunk == 0u);
+        bad_nop[i] = saved;
+    }
+    bad_nop[0] = 0xE9; // jmp rel32, not call
+    CHECK(decode_title_tls_load(bad_nop, 0x1000u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    thunk = 1u;
+    CHECK(decode_title_tls_load(nullptr, 0u, thunk) == -1);
+    CHECK(thunk == 0u);
+
+    auto thunk_bytes = [](uint32_t disp, uint8_t tail = 0xC3) {
+        std::array<uint8_t, kTitleTlsThunkSize> code{
+            0x65, 0x48, 0x8B, 0x04, 0x25, 0x58, 0x00, 0x00, 0x00, 0x48, 0x8D, 0x80,
+            0x00, 0x00, 0x00, 0x00, tail};
+        code[12] = static_cast<uint8_t>(disp & 0xFFu);
+        code[13] = static_cast<uint8_t>((disp >> 8) & 0xFFu);
+        code[14] = static_cast<uint8_t>((disp >> 16) & 0xFFu);
+        code[15] = static_cast<uint8_t>((disp >> 24) & 0xFFu);
+        return code;
+    };
+
+    const auto slot0 = thunk_bytes(0u);
+    CHECK(decode_title_tls_thunk(slot0.data()) == 0);
+    const auto slot16 = thunk_bytes(0x80u);
+    CHECK(decode_title_tls_thunk(slot16.data()) == 16);
+    const auto slot127 = thunk_bytes(0x3F8u);
+    CHECK(decode_title_tls_thunk(slot127.data()) == 127);
+    const auto unaligned = thunk_bytes(0x84u);
+    CHECK(decode_title_tls_thunk(unaligned.data()) == -1);
+    const auto out_of_range = thunk_bytes(0x400u);
+    CHECK(decode_title_tls_thunk(out_of_range.data()) == -1);
+    const auto no_ret = thunk_bytes(0x80u, 0x90);
+    CHECK(decode_title_tls_thunk(no_ret.data()) == -1);
+    auto bad_head = thunk_bytes(0x80u);
+    bad_head[0] = 0x90;
+    CHECK(decode_title_tls_thunk(bad_head.data()) == -1);
+    CHECK(decode_title_tls_thunk(nullptr) == -1);
+}
+
+int rgb_dist2(vise_menu::banner::Rgba a, vise_menu::banner::Rgba b) noexcept {
+    const int dr = static_cast<int>(a.r) - static_cast<int>(b.r);
+    const int dg = static_cast<int>(a.g) - static_cast<int>(b.g);
+    const int db = static_cast<int>(a.b) - static_cast<int>(b.b);
+    return dr * dr + dg * dg + db * db;
+}
+
+float rgb_luma(vise_menu::banner::Rgba c) noexcept {
+    return 0.2126f * static_cast<float>(c.r) + 0.7152f * static_cast<float>(c.g) +
+           0.0722f * static_cast<float>(c.b);
+}
+
+bool banner_point_inside(const vise_menu::banner::BannerGeometry& g, vise_menu::banner::Vec2 p) noexcept {
+    return std::isfinite(p.x) && std::isfinite(p.y) && p.x >= g.x - 0.05f && p.x <= g.x + g.w + 0.05f &&
+           p.y >= g.y - 0.05f && p.y <= g.y + g.h + 0.05f;
+}
+
+void test_menu_banner_geometry_and_theme_colors() {
+    using namespace vise_menu::banner;
+    char expected_badge[16]{};
+    std::snprintf(expected_badge, sizeof(expected_badge), "v%d.%d.%d", vise_menu::kViseVersionMajor,
+                  vise_menu::kViseVersionMinor, vise_menu::kViseVersionPatch);
+    const std::string_view badge(vise_menu::kViseVersionText.badge);
+    const std::string_view build(vise_menu::kViseVersionText.build);
+    CHECK(badge == expected_badge);
+    CHECK(badge.size() >= 2u);
+    const bool build_has_version = build.find(expected_badge + 1) != std::string_view::npos;
+    const bool build_has_game = build.find(vise_menu::kViseTargetGameBuild) != std::string_view::npos;
+    CHECK(build.starts_with("vise-menu "));
+    CHECK(build_has_version);
+    CHECK(build_has_game);
+
+    const ThemeSource classic = theme_palette(0);
+    const ThemeSource bogus = theme_palette(99);
+    const ThemeSource negative = theme_palette(-4);
+    CHECK(classic.accent == bogus.accent);
+    CHECK(classic.header_tl == negative.header_tl);
+    CHECK(classic.footer_bg == bogus.footer_bg);
+
+    Rgba accents[kMenuThemeCount]{};
+    Rgba beams[kMenuThemeCount]{};
+    for (int theme = 0; theme < kMenuThemeCount; ++theme) {
+        const ThemeSource src = theme_palette(theme);
+        const BannerColors colors = derive_banner_colors(src);
+        accents[theme] = colors.neon;
+        beams[theme] = colors.beam;
+        CHECK(colors.neon.r == src.accent.r);
+        CHECK(colors.neon.g == src.accent.g);
+        CHECK(colors.neon.b == src.accent.b);
+        CHECK(colors.footer_line.r == src.accent.r);
+        CHECK(colors.footer_line.g == src.accent.g);
+        CHECK(colors.badge_line.b == src.accent.b);
+        CHECK(colors.footer_bot == src.footer_bg);
+        CHECK(colors.beam.a >= 10 && colors.beam.a <= 40);
+        CHECK(colors.beam_soft.a >= 8 && colors.beam_soft.a <= 36);
+        CHECK(colors.grid.a >= 12 && colors.grid.a <= 64);
+        CHECK(colors.skyline.a >= 40 && colors.skyline.a <= 140);
+        const bool darker_skyline = rgb_luma(colors.skyline) < rgb_luma(src.header_bl) * 0.75f;
+        CHECK(darker_skyline);
+        CHECK(rgb_luma(colors.crumb_top) < 42.0f);
+        CHECK(rgb_luma(colors.crumb_bot) < 42.0f);
+        CHECK(colors.title.r == 255 && colors.title.g == 255 && colors.title.b == 255);
+        CHECK(colors.hairline.r > 230 && colors.hairline.g > 230 && colors.hairline.b > 230);
+        const bool beam_not_title = rgb_dist2(colors.beam, colors.title_sub) > 40;
+        const bool beam_not_fill = rgb_dist2(colors.beam, colors.badge_fill) > 40;
+        const bool fill_not_sky = rgb_dist2(colors.badge_fill, colors.sky_l) > 0;
+        const bool fill_not_horizon = rgb_dist2(colors.badge_fill, colors.horizon_l) > 0;
+        const bool fill_not_skyline = rgb_dist2(colors.badge_fill, colors.skyline) > 0;
+        CHECK(beam_not_title);
+        CHECK(beam_not_fill);
+        CHECK(fill_not_sky);
+        CHECK(fill_not_horizon);
+        CHECK(fill_not_skyline);
+        const bool not_shared_purple = !(colors.beam.r == 114 && colors.beam.g == 38 && colors.beam.b == 126);
+        CHECK(not_shared_purple);
+        for (int other_id = 0; other_id < kMenuThemeCount; ++other_id) {
+            if (other_id == theme) {
+                continue;
+            }
+            const bool closer = rgb_dist2(colors.beam, src.accent) < rgb_dist2(colors.beam, theme_palette(other_id).accent);
+            CHECK(closer);
+        }
+    }
+    for (int i = 0; i < kMenuThemeCount; ++i) {
+        for (int j = i + 1; j < kMenuThemeCount; ++j) {
+            const bool accents_differ = rgb_dist2(accents[i], accents[j]) > 800;
+            const bool beams_differ = rgb_dist2(beams[i], beams[j]) > 800;
+            CHECK(accents_differ);
+            CHECK(beams_differ);
+        }
+    }
+
+    const float cases[][4] = {
+        {30.0f, 40.0f, 280.0f, 72.0f},
+        {80.0f, 60.0f, 432.0f, 103.0f},
+        {12.0f, 18.0f, 864.0f, 206.0f},
+        {0.0f, 0.0f, 160.0f, 48.0f},
+    };
+    Vec2 points[kBannerMeshPoints]{};
+    for (const float* cs : {cases[0], cases[1], cases[2], cases[3]}) {
+        const BannerGeometry g = build_banner_geometry(cs[0], cs[1], cs[2], cs[3]);
+        CHECK(std::fabs(g.x - cs[0]) < 0.001f);
+        CHECK(std::fabs(g.w - cs[2]) < 0.001f);
+        CHECK(std::fabs(g.h - cs[3]) < 0.001f);
+        const int count = collect_banner_points(g, points, kBannerMeshPoints);
+        CHECK(count == kBannerMeshPoints);
+        for (int i = 0; i < count; ++i) {
+            const bool in = banner_point_inside(g, points[i]);
+            CHECK(in);
+        }
+        const BannerGeometry again = build_banner_geometry(cs[0], cs[1], cs[2], cs[3]);
+        CHECK(again.badge.x0 == g.badge.x0);
+        CHECK(again.beams[0].p[2].y == g.beams[0].p[2].y);
+
+        if (g.w >= 200.0f && g.h >= 64.0f) {
+            CHECK(g.badge.x0 > g.x + g.w * 0.55f);
+            CHECK(g.badge.x1 <= g.x + g.w + 0.05f);
+            CHECK(g.badge.y1 < g.y + g.h * 0.55f);
+            CHECK(g.badge.x1 - g.badge.x0 >= 40.0f);
+            CHECK(g.hairline.y0 <= g.y + 0.05f);
+            CHECK(g.hairline.y1 < g.y + g.h * 0.20f);
+            CHECK(g.neon_core.y1 <= g.y + g.h + 0.05f);
+            CHECK(g.neon_core.y0 > g.y + g.h * 0.85f);
+            CHECK(g.neon_glow.y1 <= g.neon_core.y0 + 0.05f);
+            for (int i = kPtBeam; i < kPtGridFan; ++i) {
+                const bool in_header = banner_point_inside(g, points[i]);
+                CHECK(in_header);
+            }
+            for (int i = kPtGridFan; i < kPtTrunk; ++i) {
+                const bool low = points[i].y > g.y + g.h * 0.45f;
+                CHECK(low);
+            }
+            for (int i = kPtTrunk; i < kPtTower; ++i) {
+                const bool on_left = points[i].x <= g.x + g.w * 0.32f;
+                CHECK(on_left);
+            }
+            for (int i = kPtTower; i < kPtTick; ++i) {
+                const bool on_right = points[i].x >= g.x + g.w * 0.60f;
+                CHECK(on_right);
+            }
+            for (int i = 0; i < kBannerBeamCount; ++i) {
+                CHECK(quad_area(g.beams[i]) > 40.0f);
+            }
+            CHECK(quad_area(g.palm_trunk) > 10.0f);
+            CHECK(quad_area(g.crown_gem) > 2.0f);
+            for (int i = 0; i < kSkylineTowerCount; ++i) {
+                CHECK(quad_area(g.towers[i]) > 8.0f);
+                const bool below_badge = g.towers[i].p[2].y >= g.badge.y1 - 0.5f;
+                CHECK(below_badge);
+            }
+        }
+    }
+
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float inf = std::numeric_limits<float>::infinity();
+    const BannerGeometry bad = build_banner_geometry(nan, inf, -20.0f, 0.0f);
+    CHECK(std::isfinite(bad.x));
+    CHECK(std::isfinite(bad.y));
+    CHECK(bad.w >= 8.0f);
+    CHECK(bad.h >= 8.0f);
+    const int bad_count = collect_banner_points(bad, points, kBannerMeshPoints);
+    CHECK(bad_count == kBannerMeshPoints);
+    for (int i = 0; i < bad_count; ++i) {
+        const bool in = banner_point_inside(bad, points[i]);
+        CHECK(in);
+    }
+    CHECK(collect_banner_points(bad, nullptr, kBannerMeshPoints) < 0);
+    CHECK(collect_banner_points(bad, points, 4) < 0);
+}
+
+void test_menu_chrome_studio() {
+    using vise_menu::banner::theme_classic;
+    using vise_menu::banner::theme_crimson;
+    using vise_menu::banner::theme_emerald;
+    using vise_menu::banner::theme_midnight;
+    using vise_menu::banner::theme_palette;
+    using vise_menu::banner::theme_vice;
+    using vise_menu::chrome::ChromeStudio;
+    using vise_menu::chrome::derive_menu_chrome;
+
+    const auto channel_sum = [](vise_menu::banner::Rgba c) {
+        return static_cast<int>(c.r) + static_cast<int>(c.g) + static_cast<int>(c.b);
+    };
+
+    const auto classic = derive_menu_chrome(theme_classic());
+    CHECK(classic.row.corner_px == 0.0f);
+    CHECK(classic.banner.corner_px == 0.0f);
+    CHECK(classic.footer.corner_px == 0.0f);
+    CHECK(classic.scrollbar.corner_px == 0.0f);
+    CHECK(classic.row_selected.corner_px == 0.0f);
+    CHECK(classic.row_selected.border.r == theme_classic().accent.r);
+    CHECK(classic.row_selected.border.g == theme_classic().accent.g);
+    CHECK(classic.row_selected.border.b == theme_classic().accent.b);
+    CHECK(classic.row_selected.glow.a == 88);
+    CHECK(classic.row_selected.fill.r != classic.row.fill.r || classic.row_selected.fill.g != classic.row.fill.g ||
+          classic.row_selected.fill.b != classic.row.fill.b);
+
+    const vise_menu::banner::ThemeSource palettes[] = {
+        theme_classic(), theme_vice(), theme_crimson(), theme_emerald(), theme_midnight(),
+    };
+    for (const auto& src : palettes) {
+        const auto chrome = derive_menu_chrome(src);
+        CHECK(chrome.row_selected.border.r == src.accent.r);
+        CHECK(chrome.row_selected.border.g == src.accent.g);
+        CHECK(chrome.row_selected.border.b == src.accent.b);
+        CHECK(chrome.toggle_on.fill.r == src.toggle_on.r);
+        CHECK(chrome.slider_fill.fill.b == src.accent.b);
+    }
+    CHECK(derive_menu_chrome(theme_palette(99)).row_selected.border.r == theme_classic().accent.r);
+
+    vise_menu::chrome::ChromeKnobs lifted{};
+    lifted.accent_lift = 1.0f;
+    const auto bright = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(channel_sum(bright.row_selected.border) > channel_sum(classic.row_selected.border));
+    lifted.accent_lift = -1.0f;
+    const auto dark = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(channel_sum(dark.row_selected.border) < channel_sum(classic.row_selected.border));
+    CHECK(bright.banner.fill.r == classic.banner.fill.r);
+    CHECK(dark.footer.fill.r == classic.footer.fill.r);
+
+    lifted.corner_px = 40.0f;
+    lifted.glow_alpha = 400.0f;
+    lifted.accent_lift = 4.0f;
+    const auto clamped = derive_menu_chrome(theme_classic(), lifted);
+    CHECK(clamped.row.corner_px == 8.0f);
+    CHECK(clamped.row_selected.glow.a == 160);
+    const auto quiet = derive_menu_chrome(theme_classic(), vise_menu::chrome::ChromeKnobs{0.0f, 0.0f, 0.0f});
+    CHECK(quiet.row_selected.glow.a == 0);
+    const auto messy = derive_menu_chrome(
+        theme_classic(), vise_menu::chrome::ChromeKnobs{std::numeric_limits<float>::quiet_NaN(),
+                                                        std::numeric_limits<float>::infinity(),
+                                                        std::numeric_limits<float>::quiet_NaN()});
+    CHECK(messy.row.corner_px == 0.0f);
+    CHECK(messy.row_selected.glow.a == 160);
+    CHECK(messy.row_selected.border.r == classic.row_selected.border.r);
+
+    ChromeStudio studio(theme_crimson());
+    CHECK(!studio.set_corner(0.0f));
+    CHECK(!studio.set_glow(88.0f));
+    CHECK(!studio.set_accent_lift(0.0f));
+    CHECK(!studio.set_corner(std::numeric_limits<float>::quiet_NaN()));
+    CHECK(studio.undo_depth() == 0);
+    CHECK(studio.set_corner(3.5f));
+    CHECK(studio.set_glow(40.0f));
+    CHECK(studio.set_accent_lift(0.5f));
+    CHECK(studio.bake().row.corner_px == 3.5f);
+    CHECK(studio.bake().row_selected.glow.a == 40);
+    CHECK(studio.undo());
+    CHECK(studio.knobs().accent_lift == 0.0f);
+    CHECK(studio.redo());
+    CHECK(studio.knobs().accent_lift == 0.5f);
+    CHECK(studio.set_corner(1.0f));
+    CHECK(studio.redo_depth() == 0);
+    CHECK(!studio.redo());
+    CHECK(studio.undo());
+    CHECK(studio.knobs().corner_px == 3.5f);
+
+    ChromeStudio history(theme_classic());
+    for (int i = 1; i <= 33; ++i) {
+        CHECK(history.set_corner(0.125f * static_cast<float>(i)));
+    }
+    CHECK(history.undo_depth() == vise_menu::chrome::kHistory);
+    CHECK(history.knobs().corner_px == 0.125f * 33.0f);
+    for (int i = 0; i < vise_menu::chrome::kHistory; ++i) {
+        CHECK(history.undo());
+    }
+    CHECK(!history.undo());
+    CHECK(history.knobs().corner_px == 0.125f);
+    CHECK(history.set_corner(12.0f));
+    CHECK(history.knobs().corner_px == 8.0f);
+    CHECK(history.set_accent_lift(-3.0f));
+    CHECK(history.knobs().accent_lift == -1.0f);
+}
+
+void test_vehicle_tracker_strip_logic() {
+    using namespace vise_menu;
+
+    // 1. is_tracker_mod_hash matches all 5 verified tracker tiers and rejects non-tracker hashes.
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kBasicTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier2Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kAdvancedTrackerHash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kTrackerTier4Hash));
+    CHECK(scarlett::is_tracker_mod_hash(scarlett::kMilitaryTrackerHash));
+    CHECK(!scarlett::is_tracker_mod_hash(0u));
+    CHECK(!scarlett::is_tracker_mod_hash(0xFFFFFFFFu));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kTrackerSlotHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousPartHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kNitrousCategoryHash));
+    CHECK(!scarlett::is_tracker_mod_hash(scarlett::kSlotPaint1));
+    CHECK(!scarlett::is_tracker_mod_hash(0x12345678u));
+    for (const auto& part : scarlett::kVerifiedModParts) {
+        CHECK(scarlett::is_tracker_mod_hash(part.hash) == (part.slot_hash == scarlett::kTrackerSlotHash));
+    }
+
+    auto make_handle = [](uint64_t id) -> vise::NativeHandle {
+        return vise::NativeHandle{id, 0x100u + id};
+    };
+
+    // 2. Rejects invalid handle and no-op enqueue.
+    {
+        tracker_logic::TrackerStripQueue q;
+        CHECK(!q.enqueue(vise::NativeHandle{0u, 0u}, true, true));
+        CHECK(!q.enqueue(make_handle(1u), false, false));
+        CHECK(q.empty());
+    }
+
+    // 3. Full 4-stage schedule (+0.15s, +0.50s, +1.20s, +4.50s) with strip + unlock.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(10u);
+        CHECK(q.enqueue(veh, true, true));
+        CHECK(q.size() == 1u);
+
+        struct Event {
+            std::size_t stage;
+            double t;
+            tracker_logic::TrackerStripStageAction action;
+        };
+        std::vector<Event> events;
+        double now = 0.0;
+        const double step = 0.05;
+        for (int i = 0; i < 100; ++i) {
+            now += step;
+            q.tick(step,
+                   [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle h, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(tracker_logic::handles_same(h, veh));
+                       events.push_back({stage, now, act});
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(events.size() == 4u);
+        if (events.size() == 4u) {
+            CHECK(events[0].stage == 0u && events[0].t >= 0.149 && events[0].t <= 0.21);
+            CHECK(events[0].action.strip_trackers && events[0].action.clear_theft_alarm && !events[0].action.reassert_unlock);
+            CHECK(events[1].stage == 1u && events[1].t >= 0.499 && events[1].t <= 0.56);
+            CHECK(events[1].action.strip_trackers && !events[1].action.clear_theft_alarm && !events[1].action.reassert_unlock);
+            CHECK(events[2].stage == 2u && events[2].t >= 1.199 && events[2].t <= 1.26);
+            CHECK(events[2].action.strip_trackers && events[2].action.clear_theft_alarm && events[2].action.reassert_unlock);
+            CHECK(events[3].stage == 3u && events[3].t >= 4.499 && events[3].t <= 4.56);
+            CHECK(events[3].action.strip_trackers && events[3].action.clear_theft_alarm && events[3].action.reassert_unlock);
+        }
+    }
+
+    // 4. Unlock-only mode (remove_trackers=false, unlock=true) fires only at +1.20s and +4.50s.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(20u);
+        CHECK(q.enqueue(veh, false, true));
+        std::vector<std::size_t> stages;
+        int exists_checks = 0;
+        for (int i = 0; i < 100; ++i) {
+            q.tick(0.05,
+                   [&](vise::NativeHandle) { ++exists_checks; return true; },
+                   [&](vise::NativeHandle, std::size_t stage,
+                       const tracker_logic::TrackerStripStageAction& act) {
+                       CHECK(!act.strip_trackers && !act.clear_theft_alarm && act.reassert_unlock);
+                       stages.push_back(stage);
+                   });
+        }
+        CHECK(q.empty());
+        CHECK(exists_checks == 2);
+        CHECK(stages.size() == 2u && stages[0] == 2u && stages[1] == 3u);
+    }
+
+    // 5. Invalidated entity is pruned immediately on due stage without firing callback.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(30u);
+        CHECK(q.enqueue(veh, true, true));
+        bool alive = true;
+        int fired = 0;
+        q.tick(0.15, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.size() == 1u);
+        alive = false;
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        q.tick(0.20, [&](vise::NativeHandle) { return alive; },
+               [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        CHECK(fired == 1 && q.empty());
+    }
+
+    // 6. Bounded capacity (16) + deduplication/refresh + oldest-first eviction.
+    {
+        tracker_logic::TrackerStripQueue q;
+        for (uint64_t id = 1u; id <= 16u; ++id) {
+            CHECK(q.enqueue(make_handle(id), true, true));
+        }
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        // Refresh handle 1 so it moves to the newest slot; handle 2 becomes oldest.
+        q.tick(0.10, [](vise::NativeHandle) { return true; },
+               [](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) {});
+        CHECK(q.enqueue(make_handle(1u), true, false));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().back().vehicle.lo == 1u);
+        CHECK(q.jobs().back().elapsed_sec == 0.0);
+        CHECK(!q.jobs().back().reassert_unlock);
+
+        // Overflow by 2 evicts handles 2 and 3, keeping refreshed handle 1.
+        CHECK(q.enqueue(make_handle(17u), true, true));
+        CHECK(q.enqueue(make_handle(18u), true, true));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs);
+        CHECK(q.jobs().front().vehicle.lo == 4u);
+        CHECK(!q.remove(make_handle(2u)));
+        CHECK(q.remove(make_handle(1u)));
+        CHECK(q.size() == tracker_logic::kMaxTrackerStripJobs - 1u);
+        q.clear();
+        CHECK(q.empty());
+    }
+
+    // 7. Non-finite/negative dt ignored; giant hitch frame clamped to a single stage.
+    {
+        tracker_logic::TrackerStripQueue q;
+        const auto veh = make_handle(40u);
+        CHECK(q.enqueue(veh, true, true));
+        int fired = 0;
+        const double bad_dts[] = {0.0, -0.5, std::numeric_limits<double>::quiet_NaN(),
+                                  std::numeric_limits<double>::infinity()};
+        for (double bad : bad_dts) {
+            q.tick(bad, [](vise::NativeHandle) { return true; },
+                   [&](vise::NativeHandle, std::size_t, const tracker_logic::TrackerStripStageAction&) { ++fired; });
+        }
+        CHECK(fired == 0 && q.size() == 1u && q.jobs()[0].elapsed_sec == 0.0);
+
+        q.tick(10.0, [](vise::NativeHandle) { return true; },
+               [&](vise::NativeHandle, std::size_t stage, const tracker_logic::TrackerStripStageAction&) {
+                   CHECK(stage == 0u);
+                   ++fired;
+               });
+        CHECK(fired == 1 && q.size() == 1u && q.jobs()[0].next_stage == 1u);
+        CHECK(q.jobs()[0].elapsed_sec <= tracker_logic::kMaxTrackerStripTickStepSec + 1e-9);
+    }
+
+    // 8. Simplified Chinese translations exist for the new Spawn Options tracker toggle.
+    {
+        MenuI18n i18n;
+        CHECK(i18n.set_language("zh-CN"));
+        CHECK(i18n.translate("Remove Trackers on Spawn") == "刷车自动拆除追踪器");
+        const auto desc = i18n.translate(
+            "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+        CHECK(desc != "Automatically strips anti-theft trackers and clears stolen/alarm state on spawned vehicles.");
+    }
+}
+
 int main() {
+    {
+        ScopedTempDir fixture("addon_profiles");
+        const auto old = fixture.path / "VehicleSDKStudio";
+        const auto active = fixture.path / "VehicleForge";
+        std::filesystem::create_directories(old);
+        std::filesystem::create_directories(active);
+        std::ofstream(old / "addons.tsv") << "legacy";
+        CHECK(forge_index::open(fixture.path).get() == 'l');
+        std::ofstream(active / "addons.tsv") << "forge_kestrel";
+        CHECK(forge_index::open(fixture.path).get() == 'f');
+        std::ofstream(active / "addons.tsv", std::ios::trunc).close();
+        CHECK(forge_index::open(fixture.path).get() == EOF);
+        CHECK(!forge_index::open(fixture.path / "other").is_open());
+    }
+    test_forge_addon_index();
     test_vehicle_spawn_timing();
     test_vehicle_spawn_task_arguments();
     test_vehicle_hazard_reassert_timer();
@@ -4626,10 +5321,14 @@ int main() {
     test_perf_profiler_rolling_stats();
     test_sdl3_gamepad_and_playstation_logic();
     test_sony_hid_reports();
+    test_title_tls_decode();
     test_criminal_record_logic();
     test_criminal_profile();
     test_relationship_logic();
     test_row_key_bindings_portable();
+    test_menu_banner_geometry_and_theme_colors();
+    test_menu_chrome_studio();
+    test_vehicle_tracker_strip_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

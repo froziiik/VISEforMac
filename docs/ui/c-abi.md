@@ -78,6 +78,12 @@ typedef struct vise_gameui_api_v1 {
     vise_status_t (*phone_screen_state)(void* ctx, vise_gameui_phone_state_v1* out_state);
     vise_status_t (*phone_overlay_set)(void* ctx, uint32_t token, int32_t active,
                                        const char* label);
+
+    /* ... phone_contact_callable_add through phone_contact_callable_choose */
+
+    vise_status_t (*text_override)(void* ctx, uint32_t hash, const char* text);
+    vise_status_t (*phone_select_watch)(void* ctx, uint32_t hash, int32_t on);
+    vise_status_t (*phone_select_poll)(void* ctx, uint32_t hash, uint32_t* out_count);
 } vise_gameui_api_v1;
 ```
 
@@ -128,6 +134,8 @@ After `phone_call_state`, the table contains `map_style_add`, `map_style_remove`
 `map_sprite_swap` follows `picture_rgba` (see [Swapping a title sprite](map.md#swapping-a-title-sprite)).
 `text_set` and `text_clear` follow `map_sprite_swap`.
 `phone_screen_state` and `phone_overlay_set` follow `text_clear`.
+The `phone_contact_callable_*` entries follow `phone_overlay_set`;
+`text_override`, `phone_select_watch` and `phone_select_poll` follow `picture_source` (after the `prompt_show_for`, `prompt_shown` and `picture_key` entries).
 Check that
 `size >= offsetof(field) + sizeof(field)` and the function pointer is non-null
 before calling any of them. The Luau plugin binds older tables and returns
@@ -156,6 +164,25 @@ get a slot per session, then `text_set` returns `VISE_ERR_OUT_OF_MEMORY` for
 new hashes while claimed ones keep working. `text_clear` stops serving a hash
 (`VISE_ERR_NOT_FOUND` if it is not served); a later `text_set` serves it
 again from the same slot. A core restart stops serving every set text.
+
+`text_override` is `text_set` for a hash the title has a text under too: the
+caller's words are served in place of the title's until `text_clear`, which puts
+the title's words back. It shares `text_set`'s slots and limits and still
+refuses hash `0` and VISE's own hashes. A screen reads its words when it
+builds, so set them before the screen opens.
+
+`phone_select_watch(ctx, hash, on)` takes the phone's Select (accept) events
+whose parameter is `hash` from the phone's script, on the phone channel
+`0xC44A10D7`: the event's type is cleared in the script's copy before the script
+reads it, so a stock row that sends that parameter does nothing in the game,
+and each press is counted. A stock Settings row sends the joaat of its row
+name (`WALLPAPER` is `0xE4985CC2`). Watches are held: each `on` needs one
+`off` (`VISE_ERR_NOT_FOUND` when not held); at most 16 hashes
+(`VISE_ERR_OUT_OF_MEMORY`). `phone_select_poll(ctx, hash, out_count)` gives
+the presses since the last poll and resets them (`VISE_ERR_NOT_FOUND` when the
+hash is not watched). Both return `VISE_ERR_NOT_SUPPORTED` when the phone's
+event reader was not found. A watch is game-wide, so hold one only while a
+screen of yours is up.
 
 `phone_screen_state` and `phone_overlay_set` coordinate phone home lifecycle
 and native/Luau overlay occupancy and are safe from both the game's script

@@ -14,6 +14,9 @@
 #include <cstring>
 #include <string>
 #include <thread>
+#include <vector>
+
+#include "../orig_chain.hpp"
 
 namespace {
 
@@ -80,6 +83,8 @@ using SetVirtualPadFn = void(__cdecl*)(const XInputGamepadRaw*, std::int32_t);
 using HasPhysicalPadFn = std::int32_t(__cdecl*)(std::uint32_t);
 using SetVirtualPadModeFn = std::int32_t(__cdecl*)(std::uint32_t);
 using GetVirtualPadModeFn = std::uint32_t(__cdecl*)(void);
+using ProxyMarkerFn = const char*(__cdecl*)(void);
+using GetChainStateFn = std::uint32_t(__cdecl*)(void);
 
 constexpr std::uint32_t kVirtualPadModeFallback = 0u;
 constexpr std::uint32_t kVirtualPadModeMerge = 1u;
@@ -127,6 +132,236 @@ struct ScopedModule {
         return FreeLibrary(h) != 0;
     }
 };
+
+void put_u16(std::vector<std::uint8_t>& image, std::size_t offset, std::uint16_t value)
+{
+    image[offset] = static_cast<std::uint8_t>(value & 0xffu);
+    image[offset + 1u] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
+}
+
+void put_u32(std::vector<std::uint8_t>& image, std::size_t offset, std::uint32_t value)
+{
+    image[offset] = static_cast<std::uint8_t>(value & 0xffu);
+    image[offset + 1u] = static_cast<std::uint8_t>((value >> 8) & 0xffu);
+    image[offset + 2u] = static_cast<std::uint8_t>((value >> 16) & 0xffu);
+    image[offset + 3u] = static_cast<std::uint8_t>((value >> 24) & 0xffu);
+}
+
+void put_u64(std::vector<std::uint8_t>& image, std::size_t offset, std::uint64_t value)
+{
+    put_u32(image, offset, static_cast<std::uint32_t>(value & 0xffffffffu));
+    put_u32(image, offset + 4u, static_cast<std::uint32_t>(value >> 32));
+}
+
+// Loadable x64 DLL: no entry point, one export XInputGetState, a real reloc
+// block so ASLR can place it beside the already-loaded VISE proxy.
+// The stub writes packet 0x4B454C56 and returns 0. System32 cannot do that.
+std::vector<std::uint8_t> build_foreign_xinput_dll()
+{
+    std::vector<std::uint8_t> image(0x800u, 0u);
+    image[0] = 'M';
+    image[1] = 'Z';
+    put_u32(image, 0x3Cu, 0x80u);
+    image[0x80] = 'P';
+    image[0x81] = 'E';
+    put_u16(image, 0x84u, 0x8664u);
+    put_u16(image, 0x86u, 3u);
+    put_u16(image, 0x94u, 240u);
+    put_u16(image, 0x96u, 0x2022u);
+
+    constexpr std::size_t kOpt = 0x98u;
+    put_u16(image, kOpt, 0x020Bu);
+    image[kOpt + 2u] = 14u;
+    put_u32(image, kOpt + 4u, 0x200u);
+    put_u32(image, kOpt + 8u, 0x400u);
+    put_u32(image, kOpt + 16u, 0u);
+    put_u32(image, kOpt + 20u, 0x1000u);
+    put_u64(image, kOpt + 24u, 0x180000000ull);
+    put_u32(image, kOpt + 32u, 0x1000u);
+    put_u32(image, kOpt + 36u, 0x200u);
+    put_u16(image, kOpt + 40u, 6u);
+    put_u16(image, kOpt + 48u, 6u);
+    put_u32(image, kOpt + 56u, 0x4000u);
+    put_u32(image, kOpt + 60u, 0x200u);
+    put_u16(image, kOpt + 68u, 3u);
+    put_u16(image, kOpt + 70u, 0x0160u);
+    put_u64(image, kOpt + 72u, 0x100000ull);
+    put_u64(image, kOpt + 80u, 0x1000ull);
+    put_u64(image, kOpt + 88u, 0x100000ull);
+    put_u64(image, kOpt + 96u, 0x1000ull);
+    put_u32(image, kOpt + 108u, 16u);
+    put_u32(image, kOpt + 112u, 0x2000u);
+    put_u32(image, kOpt + 116u, 0x40u);
+    put_u32(image, kOpt + 152u, 0x3000u);
+    put_u32(image, kOpt + 156u, 12u);
+
+    auto section = [&](std::size_t index, const char* name, std::uint32_t virt_size, std::uint32_t virt_addr,
+                        std::uint32_t raw_ptr, std::uint32_t chars) {
+        const std::size_t at = 0x188u + (index * 40u);
+        std::memcpy(image.data() + at, name, std::strlen(name));
+        put_u32(image, at + 8u, virt_size);
+        put_u32(image, at + 12u, virt_addr);
+        put_u32(image, at + 16u, 0x200u);
+        put_u32(image, at + 20u, raw_ptr);
+        put_u32(image, at + 36u, chars);
+    };
+    section(0u, ".text", 0x20u, 0x1000u, 0x200u, 0x60000020u);
+    section(1u, ".edata", 0x60u, 0x2000u, 0x400u, 0x40000040u);
+    section(2u, ".reloc", 12u, 0x3000u, 0x600u, 0x42000040u);
+
+    const std::uint8_t stub[] = {
+        0x48, 0x85, 0xD2,
+        0x74, 0x09,
+        0xC7, 0x02, 0x56, 0x4C, 0x45, 0x4B,
+        0x33, 0xC0,
+        0xC3,
+        0xB8, 0xA0, 0x00, 0x00, 0x00,
+        0xC3,
+    };
+    std::memcpy(image.data() + 0x200u, stub, sizeof(stub));
+
+    put_u32(image, 0x400u + 16u, 1u);
+    put_u32(image, 0x400u + 20u, 1u);
+    put_u32(image, 0x400u + 24u, 1u);
+    put_u32(image, 0x400u + 28u, 0x2028u);
+    put_u32(image, 0x400u + 32u, 0x202Cu);
+    put_u32(image, 0x400u + 36u, 0x2030u);
+    put_u32(image, 0x428u, 0x1000u);
+    put_u32(image, 0x42Cu, 0x2032u);
+    std::memcpy(image.data() + 0x432u, "XInputGetState", 15u);
+
+    put_u32(image, 0x600u, 0x1000u);
+    put_u32(image, 0x604u, 12u);
+    return image;
+}
+
+struct TempDir {
+    std::wstring path;
+    ~TempDir()
+    {
+        if (path.empty()) {
+            return;
+        }
+        const std::wstring proxy = path + L"\\xinput1_4.dll";
+        const std::wstring orig = path + L"\\xinput1_4_orig.dll";
+        DeleteFileW(proxy.c_str());
+        DeleteFileW(orig.c_str());
+        RemoveDirectoryW(path.c_str());
+    }
+};
+
+bool write_bytes(const std::wstring& path, const std::uint8_t* data, std::size_t size)
+{
+    HANDLE file = CreateFileW(
+        path.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    DWORD written = 0;
+    const BOOL ok = WriteFile(file, data, static_cast<DWORD>(size), &written, nullptr);
+    CloseHandle(file);
+    return ok && written == size;
+}
+
+int check_orig_chain(const std::wstring& dll_path)
+{
+    wchar_t temp_root[MAX_PATH] = {};
+    const DWORD temp_len = GetTempPathW(MAX_PATH, temp_root);
+    if (temp_len == 0u || temp_len >= MAX_PATH) {
+        return fail("GetTempPathW failed");
+    }
+
+    TempDir refused;
+    refused.path = std::wstring(temp_root) + L"vise-xinput-refuse-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(refused.path.c_str(), nullptr)) {
+        return fail("could not create self-chain temp directory");
+    }
+    const std::wstring refused_proxy = refused.path + L"\\xinput1_4.dll";
+    const std::wstring refused_orig = refused.path + L"\\xinput1_4_orig.dll";
+    if (!CopyFileW(dll_path.c_str(), refused_proxy.c_str(), FALSE) ||
+        !CopyFileW(dll_path.c_str(), refused_orig.c_str(), FALSE)) {
+        return fail("could not copy the VISE proxy for the self-chain test");
+    }
+    {
+        ScopedModule chained{LoadLibraryExW(
+            refused_proxy.c_str(),
+            nullptr,
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+        if (chained.handle == nullptr) {
+            return fail("could not load the temp VISE proxy beside a VISE orig");
+        }
+        GetChainStateFn chain_state = nullptr;
+        if (!resolve_export(chained.handle, "vise_xinput_get_chain_state", chain_state)) {
+            return fail("temp VISE proxy is missing vise_xinput_get_chain_state");
+        }
+        if (chain_state() != vise::xinput::kChainRefusedVise) {
+            return fail("a VISE xinput1_4_orig.dll must be refused (no self-chain)");
+        }
+    }
+
+    TempDir foreign;
+    foreign.path = std::wstring(temp_root) + L"vise-xinput-chain-" + std::to_wstring(GetCurrentProcessId()) +
+        L"-" + std::to_wstring(GetTickCount64());
+    if (!CreateDirectoryW(foreign.path.c_str(), nullptr)) {
+        return fail("could not create foreign-chain temp directory");
+    }
+    const std::vector<std::uint8_t> foreign_dll = build_foreign_xinput_dll();
+    const std::wstring foreign_proxy = foreign.path + L"\\xinput1_4.dll";
+    const std::wstring foreign_orig = foreign.path + L"\\xinput1_4_orig.dll";
+    if (!CopyFileW(dll_path.c_str(), foreign_proxy.c_str(), FALSE) ||
+        !write_bytes(foreign_orig, foreign_dll.data(), foreign_dll.size())) {
+        return fail("could not stage the non-VISE xinput1_4_orig.dll");
+    }
+    ScopedModule chained{LoadLibraryExW(
+        foreign_proxy.c_str(),
+        nullptr,
+        LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)};
+    if (chained.handle == nullptr) {
+        std::fprintf(stderr, "foreign chain LoadLibraryExW error %lu\n",
+                     static_cast<unsigned long>(GetLastError()));
+        return fail("could not load the VISE proxy beside a non-VISE orig");
+    }
+    GetChainStateFn chain_state = nullptr;
+    XInputGetStateFn get_state = nullptr;
+    SetVirtualPadFn set_virtual_pad = nullptr;
+    SetVirtualPadModeFn set_mode = nullptr;
+    if (!resolve_export(chained.handle, "vise_xinput_get_chain_state", chain_state) ||
+        !resolve_export(chained.handle, "XInputGetState", get_state) ||
+        !resolve_export(chained.handle, "vise_xinput_set_virtual_pad", set_virtual_pad) ||
+        !resolve_export(chained.handle, "vise_xinput_set_virtual_pad_mode", set_mode)) {
+        return fail("chained proxy is missing chain or virtual-pad exports");
+    }
+    if (chain_state() != vise::xinput::kChainOrig) {
+        return fail("a non-VISE xinput1_4_orig.dll must be chained");
+    }
+    XInputStateRaw state{};
+    if (get_state(0u, &state) != ERROR_SUCCESS) {
+        return fail("chained XInputGetState must return the orig DLL's success code");
+    }
+    constexpr std::uint32_t kForeignPacket = 0x4B454C56u;
+    if (state.dwPacketNumber != kForeignPacket) {
+        return fail("chained XInputGetState did not return the orig DLL packet");
+    }
+    if (set_mode(kVirtualPadModeMerge) != 1) {
+        return fail("virtual pad merge mode must still be set while chaining");
+    }
+    XInputGamepadRaw pad{};
+    pad.wButtons = kBtnA;
+    pad.bLeftTrigger = 40u;
+    set_virtual_pad(&pad, 1);
+    XInputStateRaw merged{};
+    if (get_state(0u, &merged) != ERROR_SUCCESS) {
+        return fail("merged chained XInputGetState must succeed");
+    }
+    if (merged.dwPacketNumber <= kForeignPacket || merged.dwPacketNumber > kForeignPacket + 16u) {
+        return fail("merge must keep the orig packet and add the virtual-pad generation");
+    }
+    if (merged.Gamepad.wButtons != kBtnA || merged.Gamepad.bLeftTrigger != 40u) {
+        return fail("virtual-pad merge must still apply on top of the chained orig");
+    }
+    return 0;
+}
 
 std::wstring utf8_to_wide(const char* s)
 {
@@ -223,6 +458,25 @@ int main(int argc, char** argv)
         GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(static_cast<std::uintptr_t>(108u)))));
     if (get_caps_ex == nullptr) {
         return fail("missing ordinal @108 (XInputGetCapabilitiesEx) export on xinput1_4.dll");
+    }
+    const std::uintptr_t forwarded_ordinals[] = {101u, 102u, 103u, 104u};
+    for (const std::uintptr_t ordinal : forwarded_ordinals) {
+        if (GetProcAddress(proxy.handle, reinterpret_cast<LPCSTR>(ordinal)) == nullptr) {
+            std::fprintf(stderr, "missing ordinal @%lu\n", static_cast<unsigned long>(ordinal));
+            return fail("missing forwarded XInput ordinal 101-104");
+        }
+    }
+    ProxyMarkerFn proxy_marker = nullptr;
+    GetChainStateFn chain_state = nullptr;
+    if (!resolve_export(proxy.handle, "vise_xinput_proxy_marker", proxy_marker) ||
+        !resolve_export(proxy.handle, "vise_xinput_get_chain_state", chain_state)) {
+        return fail("missing vise_xinput_proxy_marker or vise_xinput_get_chain_state");
+    }
+    if (proxy_marker == nullptr || std::strcmp(proxy_marker(), "VISE_XINPUT") != 0) {
+        return fail("vise_xinput_proxy_marker must return VISE_XINPUT");
+    }
+    if (chain_state() != vise::xinput::kChainSystem32) {
+        return fail("with no sibling orig, the proxy must chain to System32");
     }
     {
         unsigned char caps_ex[32]{};
@@ -607,6 +861,10 @@ int main(int argc, char** argv)
     set_suppress_mask(0u);
     if (get_suppress_mask() != 0u)
         return fail("suppress mask reset failed");
+
+    if (const int chain_rc = check_orig_chain(dll_path)) {
+        return chain_rc;
+    }
 
     if (!proxy.unload()) {
         return fail("FreeLibrary(xinput1_4.dll) failed during clean teardown");

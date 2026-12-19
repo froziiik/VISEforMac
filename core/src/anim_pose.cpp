@@ -50,8 +50,10 @@ struct BoneWrite {
     std::uint32_t bone = 0;
     bool write_rotation = false;
     bool write_translation = false;
+    bool write_scale = false;
     PoseQuat rotation{};
     PoseVec3 translation{};
+    PoseVec3 scale{1.0f, 1.0f, 1.0f};
 };
 
 struct PedPose {
@@ -118,7 +120,11 @@ PoseStatus validate(const PoseOverrideDesc& desc) noexcept
     }
     for (std::size_t i = 0; i < desc.bone_count; ++i) {
         const BoneOverride& bone = desc.bones[i];
-        if (!bone.write_rotation && !bone.write_translation) {
+        if (!bone.write_rotation && !bone.write_translation && !bone.write_scale) {
+            return PoseStatus::invalid_argument;
+        }
+        if (bone.write_scale &&
+            (!std::isfinite(bone.scale.x) || !std::isfinite(bone.scale.y) || !std::isfinite(bone.scale.z))) {
             return PoseStatus::invalid_argument;
         }
     }
@@ -169,6 +175,22 @@ void blend_translation(float* frame, std::uint32_t index, PoseVec3 override_p, P
         p[0] += (override_p.x - p[0]) * weight;
         p[1] += (override_p.y - p[1]) * weight;
         p[2] += (override_p.z - p[2]) * weight;
+    }
+}
+
+// XYZ only. FK stores the scale float4 intact, so lane w stays whatever the clip wrote.
+void blend_scale(float* frame, std::uint32_t index, PoseVec3 override_s, PoseBlend blend,
+                 float weight) noexcept
+{
+    float* s = frame + index;
+    if (blend == PoseBlend::additive) {
+        s[0] += override_s.x * weight;
+        s[1] += override_s.y * weight;
+        s[2] += override_s.z * weight;
+    } else {
+        s[0] += (override_s.x - s[0]) * weight;
+        s[1] += (override_s.y - s[1]) * weight;
+        s[2] += (override_s.z - s[2]) * weight;
     }
 }
 
@@ -261,8 +283,10 @@ PoseStatus AnimPoseManager::set_override(const PoseOverrideDesc& desc, Clock::ti
         bone.bone = src.bone;
         bone.write_rotation = src.write_rotation;
         bone.write_translation = src.write_translation;
+        bone.write_scale = src.write_scale;
         bone.rotation = src.write_rotation ? canonicalize(src.rotation) : PoseQuat{};
         bone.translation = src.translation;
+        bone.scale = src.scale;
         incoming.bones.push_back(bone);
     }
 
@@ -414,6 +438,10 @@ bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, con
                 !float4_in_range(channel_index(record.translation), frame_floats)) {
                 return false;
             }
+            if (bone.write_scale && (!skip_shared_standin || (record.scale & 0x8000u) == 0u) &&
+                !float4_in_range(channel_index(record.scale), frame_floats)) {
+                return false;
+            }
         }
     }
 
@@ -436,6 +464,12 @@ bool AnimPoseManager::apply_to_frame(float* frame, std::size_t frame_floats, con
                 const std::uint32_t idx = channel_index(record.translation);
                 if (!skip_shared_standin || !channel_is_sentinel(frame, idx)) {
                     blend_translation(frame, idx, bone.translation, pose.blend, pose.weight);
+                }
+            }
+            if (bone.write_scale && (!skip_shared_standin || (record.scale & 0x8000u) == 0u)) {
+                const std::uint32_t idx = channel_index(record.scale);
+                if (!skip_shared_standin || !channel_is_sentinel(frame, idx)) {
+                    blend_scale(frame, idx, bone.scale, pose.blend, pose.weight);
                 }
             }
         }

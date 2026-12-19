@@ -1,5 +1,6 @@
 #include <vise/inline_hook.hpp>
 
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -23,10 +24,6 @@
 #  define VISE_TEST_WIN64 0
 #endif
 
-namespace {
-
-using vise::core::InlineHook;
-
 #define CHECK(...)                                                                \
     do {                                                                          \
         if (!(__VA_ARGS__)) {                                                     \
@@ -34,6 +31,12 @@ using vise::core::InlineHook;
             return false;                                                         \
         }                                                                         \
     } while (false)
+
+#include "hook_test_page.hpp"
+
+namespace {
+
+using vise::core::InlineHook;
 
 using TargetFn = int64_t (*)(int64_t);
 
@@ -142,7 +145,372 @@ bool test_argument_validation()
     return true;
 }
 
+// A deliberately bounded executable-code reader: every truncated request is
+// refused before the decoder can touch memory outside either buffer.
+struct RelayFixture {
+    static constexpr std::uintptr_t entry_address = 0x10000u;
+    static constexpr std::uintptr_t relay_address = 0x18000u;
+    static constexpr std::uintptr_t detour_address = 0x20000u;
+    std::array<uint8_t, 19> entry{};
+    std::array<uint8_t, 47> relay{};
+    std::size_t entry_size = 0u;
+    std::size_t relay_size = 0u;
+
+    static bool read(std::uintptr_t address, std::span<uint8_t> bytes, void* user) noexcept
+    {
+        const auto& fixture = *static_cast<RelayFixture*>(user);
+        if (address == detour_address && bytes.size() == 1u) {
+            bytes[0] = 0xC3u;
+            return true;
+        }
+        const uint8_t* source = nullptr;
+        if (address == entry_address && bytes.size() <= fixture.entry_size)
+            source = fixture.entry.data();
+        if (address == relay_address && bytes.size() <= fixture.relay_size)
+            source = fixture.relay.data();
+        if (source == nullptr)
+            return false;
+        std::memcpy(bytes.data(), source, bytes.size());
+        return true;
+    }
+
+    explicit RelayFixture(std::span<const uint8_t> expected)
+        : entry_size(expected.size()), relay_size(28u + expected.size())
+    {
+        entry.fill(0xCCu);
+        entry[0] = 0xE9u;
+        const auto displacement = static_cast<int32_t>(
+            static_cast<int64_t>(relay_address) - static_cast<int64_t>(entry_address + 5u));
+        std::memcpy(entry.data() + 1u, &displacement, sizeof(displacement));
+        const std::array<uint8_t, 6> jump{0xFFu, 0x25u, 0u, 0u, 0u, 0u};
+        std::copy(jump.begin(), jump.end(), relay.begin());
+        const uint64_t detour = detour_address;
+        std::memcpy(relay.data() + 6u, &detour, sizeof(detour));
+        std::copy(expected.begin(), expected.end(), relay.begin() + 14);
+        std::copy(jump.begin(), jump.end(), relay.begin() + 14 +
+                    static_cast<std::ptrdiff_t>(expected.size()));
+        const uint64_t resume = entry_address + expected.size();
+        std::memcpy(relay.data() + 20u + expected.size(), &resume, sizeof(resume));
+    }
+};
+
+bool test_portable_lmb_relay_and_patch()
+{
+    constexpr std::array<uint8_t, 16> text = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
+    };
+    constexpr std::array<uint8_t, 19> change = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+        0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
+    };
+    for (const auto expected : {std::span<const uint8_t>(text), std::span<const uint8_t>(change)}) {
+        using vise::core::InlineHookPatch;
+        using vise::core::LmbRelay;
+        using vise::core::decode_lmb_relay;
+        RelayFixture fixture(expected);
+        LmbRelay decoded{};
+        const auto decode = [&]() {
+            return decode_lmb_relay(RelayFixture::entry_address, expected,
+                                     &RelayFixture::read, &fixture, decoded);
+        };
+        CHECK(decode()); // forward rel32
+        CHECK(decoded.address == RelayFixture::relay_address);
+        CHECK(decoded.detour == RelayFixture::detour_address);
+        CHECK(decoded.patch_len == expected.size());
+        CHECK(std::equal(decoded.entry.begin(), decoded.entry.begin() +
+                         static_cast<std::ptrdiff_t>(expected.size()), fixture.entry.begin()));
+        CHECK(decoded.bytes == fixture.relay);
+        const int32_t backwards = -0x8005;
+        std::memcpy(fixture.entry.data() + 1u, &backwards, sizeof(backwards));
+        const auto backward_reader = [](std::uintptr_t address, std::span<uint8_t> bytes,
+                                         void* user) noexcept {
+            return RelayFixture::read(address == 0x8000u ? RelayFixture::relay_address : address,
+                                       bytes, user);
+        };
+        CHECK(decode_lmb_relay(RelayFixture::entry_address, expected, backward_reader,
+                                &fixture, decoded));
+        CHECK(decoded.address == 0x8000u);
+        fixture = RelayFixture(expected);
+
+        // The same patch-image operations are used by native install/uninstall.
+        InlineHookPatch patch;
+        CHECK(patch.prepare(expected, 0x30000u));
+        std::array<uint8_t, 64> code{};
+        std::copy(expected.begin(), expected.end(), code.begin());
+        code[expected.size()] = 0xC3u;
+        const auto stock = code;
+        CHECK(patch.apply(code));
+        CHECK(code[14] == 0x90u && code[expected.size() - 1u] == 0x90u);
+        CHECK(code[expected.size()] == 0xC3u);
+        CHECK(patch.restore(code));
+        CHECK(code == stock);
+        CHECK(!patch.restore(code));
+
+        CHECK(patch.prepare(std::span(fixture.entry).first(expected.size()), 0x30000u, true));
+        std::copy_n(fixture.entry.begin(), expected.size(), code.begin());
+        const auto lmb_entry = code;
+        CHECK(!patch.apply(std::span(code).first(expected.size() - 1u)));
+        CHECK(code == lmb_entry);
+        CHECK(patch.apply(code));
+        CHECK(code[0] == 0xFFu && code[1] == 0x25u);
+        CHECK(code[14] == 0xCCu && code[expected.size() - 1u] == 0xCCu);
+        CHECK(code[expected.size()] == 0xC3u);
+        const auto owned = code;
+        code[6] ^= 1u; // a successor now owns the entry
+        const auto successor = code;
+        CHECK(!patch.restore(code));
+        CHECK(code == successor);
+        code = owned;
+        CHECK(patch.restore(code));
+        CHECK(code == lmb_entry);
+        CHECK(!std::equal(expected.begin(), expected.end(), code.begin()));
+
+        const auto valid = fixture;
+        // Every missing byte in either the entry or relay fails closed.
+        for (std::size_t size = 0u; size < expected.size(); ++size) {
+            fixture.entry_size = size;
+            CHECK(!decode());
+            CHECK(decoded.address == 0u && decoded.detour == 0u);
+        }
+        fixture = valid;
+        for (std::size_t size = 0u; size < valid.relay_size; ++size) {
+            fixture.relay_size = size;
+            CHECK(!decode());
+        }
+        fixture = valid;
+        // A JumpHook leaves stock instruction tails after its five-byte E9.
+        std::copy(expected.begin() + 5, expected.end(), fixture.entry.begin() + 5);
+        CHECK(!decode());
+        fixture = valid;
+        fixture.entry[expected.size() - 1u] = 0x90u;
+        CHECK(!decode());
+        fixture = valid;
+        std::copy(expected.begin(), expected.end(), fixture.entry.begin());
+        CHECK(!decode()); // stock is handled only by strict installation
+        fixture = valid;
+        fixture.entry[0] = 0xFFu;
+        CHECK(!decode());
+        // Corruption of any part of either FF25 or the copied stock bytes fails.
+        for (std::size_t offset = 0u; offset < valid.relay_size; ++offset) {
+            fixture = valid;
+            fixture.relay[offset] ^= 0x80u;
+            CHECK(!decode());
+        }
+        fixture = valid;
+        const int32_t inside_entry = -5;
+        std::memcpy(fixture.entry.data() + 1u, &inside_entry, sizeof(inside_entry));
+        CHECK(!decode());
+        fixture = valid;
+        const int32_t below_zero = std::numeric_limits<int32_t>::min();
+        std::memcpy(fixture.entry.data() + 1u, &below_zero, sizeof(below_zero));
+        CHECK(!decode());
+        fixture = valid;
+        const uint64_t resume_to_entry = RelayFixture::entry_address;
+        std::memcpy(fixture.relay.data() + 20u + expected.size(), &resume_to_entry, sizeof(resume_to_entry));
+        CHECK(!decode());
+        fixture = valid;
+        const uint64_t null_target = 0u;
+        std::memcpy(fixture.relay.data() + 6u, &null_target, sizeof(null_target));
+        CHECK(!decode());
+        CHECK(!decode_lmb_relay(0u, expected, &RelayFixture::read, &fixture, decoded));
+        CHECK(!decode_lmb_relay(std::numeric_limits<std::uintptr_t>::max() - 3u,
+                                 expected, &RelayFixture::read, &fixture, decoded));
+        CHECK(!decode_lmb_relay(RelayFixture::entry_address, expected, nullptr, nullptr, decoded));
+        CHECK(!decode_lmb_relay(RelayFixture::entry_address, expected.first(14u),
+                                 &RelayFixture::read, &fixture, decoded));
+        CHECK(!patch.prepare(expected.first(13u), 0x30000u));
+        CHECK(!patch.apply(code));
+        CHECK(!patch.restore(code));
+    }
+    return true;
+}
+
 #if VISE_TEST_WIN64
+
+TargetFn g_foreign_original = nullptr;
+std::atomic<void*> g_chain_original{nullptr};
+int g_foreign_calls = 0;
+int g_stock_calls = 0;
+
+int64_t foreign_hook(int64_t value)
+{
+    ++g_foreign_calls;
+    if (value == 2)
+        return 1002;
+    ++g_stock_calls;
+    return g_foreign_original(value) + 10;
+}
+
+int64_t chain_hook(int64_t value)
+{
+    if (value == 1)
+        return 2001;
+    const auto original = reinterpret_cast<TargetFn>(g_chain_original.load(std::memory_order_acquire));
+    return original != nullptr ? original(value) + 100 : -1;
+}
+
+hook_test::IatOverride::VirtualProtectFn g_real_protect = nullptr;
+uint8_t* g_mutate_before_commit = nullptr;
+
+BOOL WINAPI mutate_before_commit(LPVOID address, SIZE_T length, DWORD protection, PDWORD previous)
+{
+    const BOOL result = g_real_protect(address, length, protection, previous);
+    // Trampoline protection happens after both snapshots, before suspension.
+    if (result != FALSE && g_mutate_before_commit != nullptr && protection == PAGE_EXECUTE_READ) {
+        auto* const byte = std::exchange(g_mutate_before_commit, nullptr);
+        DWORD old = 0u;
+        if (g_real_protect(byte, 1u, PAGE_READWRITE, &old)) {
+            *byte ^= 1u;
+            DWORD ignored = 0u;
+            (void)g_real_protect(byte, 1u, old, &ignored);
+            (void)FlushInstructionCache(GetCurrentProcess(), byte, 1u);
+        }
+    }
+    return result;
+}
+
+bool test_win64_lmb_chain()
+{
+    constexpr std::array<uint8_t, 19> change = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
+        0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
+    };
+    constexpr std::array<uint8_t, 16> text = {
+        0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+        0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
+    };
+    for (const auto expected : {std::span<const uint8_t>(text), std::span<const uint8_t>(change)}) {
+        hook_test::CodePage page;
+        CHECK(page.allocate());
+        auto* const entry = page.bytes + 0x100u;
+        auto* const relay = page.bytes + 0x1200u;
+        RelayFixture fixture(expected);
+        const int32_t displacement = static_cast<int32_t>(relay - (entry + 5u));
+        std::memcpy(fixture.entry.data() + 1u, &displacement, sizeof(displacement));
+        const auto foreign = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(&foreign_hook));
+        const auto resume = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(entry + expected.size()));
+        std::memcpy(fixture.relay.data() + 6u, &foreign, sizeof(foreign));
+        std::memcpy(fixture.relay.data() + 20u + expected.size(), &resume, sizeof(resume));
+        std::copy_n(fixture.entry.begin(), expected.size(), entry);
+        std::copy_n(fixture.relay.begin(), fixture.relay_size, relay);
+        auto* body = entry + expected.size();
+        constexpr std::array<uint8_t, 4> result = {0x48, 0x8D, 0x41, 0x07};
+        std::copy(result.begin(), result.end(), body);
+        body += result.size();
+        std::copy(expected.begin() + 12, expected.end(), body);
+        body[2] = 0xC4u; // sub rsp, N -> add rsp, N
+        body += expected.size() - 12u;
+        constexpr std::array<uint8_t, 13> pops = {
+            0x5B, 0x5D, 0x5F, 0x5E, 0x41, 0x5C, 0x41, 0x5D,
+            0x41, 0x5E, 0x41, 0x5F, 0xC3,
+        };
+        std::copy(pops.begin(), pops.end(), body);
+        CHECK(page.protect(0u, 2u * hook_test::CodePage::size, PAGE_EXECUTE_READ));
+        g_foreign_original = reinterpret_cast<TargetFn>(relay + 14u);
+        g_chain_original.store(nullptr);
+        g_foreign_calls = 0;
+        g_stock_calls = 0;
+        const auto target = reinterpret_cast<TargetFn>(entry);
+        CHECK(target(3) == 20);
+        CHECK(g_foreign_calls == 1 && g_stock_calls == 1);
+        vise::core::LmbRelay decoded{};
+        CHECK(vise::core::inspect_lmb_relay(entry, expected, decoded));
+        CHECK(decoded.address == reinterpret_cast<std::uintptr_t>(relay));
+        InlineHook hook;
+        std::string error;
+        CHECK(!hook.install(entry, fn_to_void_ptr(&chain_hook), expected, expected.size(), &error));
+        CHECK(std::equal(expected.begin(), expected.end(), relay + 14u));
+        // Both the first instruction and the middle of either code window are unsafe.
+        for (auto* parked_at : {entry, entry + 5u, relay, relay + 14u}) {
+            hook_test::ParkedThread thread;
+            CHECK(thread.park_at(parked_at));
+            CHECK(!hook.install_lmb_relay(entry, fn_to_void_ptr(&chain_hook), expected,
+                                           &error, &g_chain_original));
+            CHECK(g_chain_original.load() == nullptr);
+            CHECK(std::equal(fixture.entry.begin(), fixture.entry.begin() +
+                              static_cast<std::ptrdiff_t>(expected.size()), entry));
+        }
+        // A stale entry snapshot and a stale relay snapshot both abort the write.
+        for (auto* changed_byte : {entry + 5u, relay + 14u}) {
+            const auto saved = *changed_byte;
+            {
+                hook_test::IatOverride imports;
+                CHECK(imports.install("VirtualProtect", &mutate_before_commit, g_real_protect));
+                g_mutate_before_commit = changed_byte;
+                CHECK(!hook.install_lmb_relay(entry, fn_to_void_ptr(&chain_hook), expected,
+                                               &error, &g_chain_original));
+                CHECK(g_mutate_before_commit == nullptr);
+                CHECK(*changed_byte != saved);
+                CHECK(g_chain_original.load() == nullptr);
+                CHECK(!hook.installed());
+            }
+            CHECK(hook_test::write_code_byte(changed_byte, saved));
+        }
+        CHECK(hook.install_lmb_relay(entry, fn_to_void_ptr(&chain_hook), expected,
+                                      &error, &g_chain_original));
+        CHECK(error.empty());
+        CHECK(hook.installed());
+        CHECK(hook.trampoline() == g_chain_original.load());
+        const auto* trampoline = static_cast<const uint8_t*>(hook.trampoline());
+        CHECK(trampoline[0] == 0xFFu && trampoline[1] == 0x25u);
+        uint64_t chained_to = 0u;
+        std::memcpy(&chained_to, trampoline + 6u, sizeof(chained_to));
+        CHECK(chained_to == reinterpret_cast<std::uintptr_t>(relay));
+        CHECK(entry[14] == 0xCCu && entry[expected.size() - 1u] == 0xCCu);
+        g_foreign_calls = 0;
+        g_stock_calls = 0;
+        CHECK(target(1) == 2001);
+        CHECK(g_foreign_calls == 0 && g_stock_calls == 0);
+        CHECK(target(2) == 1102);
+        CHECK(g_foreign_calls == 1 && g_stock_calls == 0);
+        CHECK(target(3) == 120);
+        CHECK(g_foreign_calls == 2 && g_stock_calls == 1);
+        const auto published = g_chain_original.load();
+        CHECK(!hook.install_lmb_relay(entry, fn_to_void_ptr(&chain_hook), expected,
+                                       &error, &g_chain_original));
+        CHECK(g_chain_original.load() == published);
+        const auto owned_byte = entry[6];
+        CHECK(hook_test::write_code_byte(entry + 6u, static_cast<uint8_t>(owned_byte ^ 1u)));
+        CHECK(!hook.uninstall());
+        CHECK(hook.installed() && g_chain_original.load() == published);
+        CHECK(chain_hook(3) == 120); // a successor can still forward through VISE
+        CHECK(hook_test::write_code_byte(entry + 6u, owned_byte));
+        {
+            hook_test::ParkedThread thread;
+            CHECK(thread.park_at(relay + 14u));
+            CHECK(!hook.uninstall());
+            CHECK(g_chain_original.load() == published);
+        }
+        CHECK(hook.uninstall());
+        CHECK(std::equal(fixture.entry.begin(), fixture.entry.begin() +
+                          static_cast<std::ptrdiff_t>(expected.size()), entry));
+        CHECK(g_chain_original.load() == published);
+        CHECK(target(2) == 1002 && target(3) == 20);
+        CHECK(reinterpret_cast<TargetFn>(published)(3) == 20);
+        InlineHook restarted;
+        CHECK(!restarted.install_lmb_relay(entry, fn_to_void_ptr(&chain_hook), expected,
+                                            &error, &g_chain_original));
+        CHECK(g_chain_original.load() == published);
+        // A non-executable or truncated relay is never accepted by the live reader.
+        CHECK(page.protect(hook_test::CodePage::size, hook_test::CodePage::size, PAGE_READWRITE));
+        CHECK(!vise::core::inspect_lmb_relay(entry, expected, decoded));
+        CHECK(page.protect(hook_test::CodePage::size, hook_test::CodePage::size,
+                            PAGE_EXECUTE_READ | PAGE_GUARD));
+        CHECK(!vise::core::inspect_lmb_relay(entry, expected, decoded));
+        CHECK(page.protect(hook_test::CodePage::size, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+        const int32_t outside = static_cast<int32_t>(hook_test::CodePage::size * 2u -
+                                                    0x100u - 5u - 8u);
+        DWORD old_protection = 0u;
+        CHECK(VirtualProtect(entry, expected.size(), PAGE_READWRITE, &old_protection));
+        std::memcpy(entry + 1u, &outside, sizeof(outside));
+        CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
+        CHECK(!vise::core::inspect_lmb_relay(entry, expected, decoded));
+        g_chain_original.store(nullptr);
+        g_foreign_original = nullptr;
+    }
+    return true;
+}
 
 bool test_win64_inline_hook_lifecycle()
 {
@@ -359,10 +727,10 @@ bool test_win64_inline_hook_lifecycle()
 
 int main()
 {
-    if (!test_argument_validation())
+    if (!test_argument_validation() || !test_portable_lmb_relay_and_patch())
         return 1;
 #if VISE_TEST_WIN64
-    if (!test_win64_inline_hook_lifecycle())
+    if (!test_win64_inline_hook_lifecycle() || !test_win64_lmb_chain())
         return 1;
 #endif
 

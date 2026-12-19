@@ -64,7 +64,7 @@ inline constexpr const char* text_label_get_native_name = "VISE::_GET_TEXT_LABEL
 inline constexpr uint32_t text_label_set_native_args = 2u;
 inline constexpr uint32_t text_label_clear_native_args = 1u;
 inline constexpr uint32_t text_label_get_native_args = 3u;
-inline constexpr std::size_t text_label_max = 255u;              // bytes, without the NUL
+inline constexpr std::size_t text_label_max = 511u;              // bytes, without the NUL
 inline constexpr std::size_t text_label_max_overrides = text_label_default_overrides;
 inline constexpr std::size_t text_label_store_cap = text_label_default_store_kib * 1024u;
 inline constexpr std::chrono::milliseconds text_label_keep_every{1000};

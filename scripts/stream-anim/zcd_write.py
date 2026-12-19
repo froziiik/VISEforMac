@@ -166,7 +166,7 @@ class _Chan:
         self.payload = payload  # kind0 tuple, kind2 float, kind4 (bits, q, off, ints)
 
 
-def _build_channels(tracks, frames, bits):
+def _build_channels(tracks, frames, bits, root_space="native"):
     # Stock .#cd files sort tracks ascending by bone hash inside each kind group.
     keyed = []
     for tr in tracks:
@@ -185,6 +185,15 @@ def _build_channels(tracks, frames, bits):
         if not keys:
             raise SystemExit(f"track {ti} has no keyframes")
         series = _resample(keys, frames)
+        if kind_name == "boneRotation" and bone in (0, joaat("skel_root")) and root_space == "relative":
+            # CTaskScriptedAnimation (0x04A4E870) starts task+0x8D0 with
+            # B = (0, 0, 1, 0), a 180-degree Z rotation, NOT identity.
+            # For a desired heading-relative Q, store B^-1 * Q so that
+            # B * (B^-1 * Q) = Q. B^-1 = (0, 0, -1, 0); quaternion signs
+            # are equivalent, so canonicalization still permits w >= 0.
+            # task+0x8C0 = (0, 1, 0, 0) is a different basis, not a pelvis
+            # rotation; do not apply either correction to child bones.
+            series = [_canonicalize_quat(_qmul((0, 0, -1, 0), q)) for q in series]
         built_tracks.append((bone, kind_hash, fmt))
         if kind_name == "boneRotation" and all(_nearly_equal(s, series[0]) for s in series):
             channels.append(_Chan(0, ti, 0, series[0][:3]))
@@ -202,8 +211,14 @@ def _build_channels(tracks, frames, bits):
     return built_tracks, channels
 
 
-def _block_bytes(channels, frame_slice):
-    """frame_slice is a list of animation-frame indices included in this block."""
+def _block_bytes(channels, frame_slice, track_count):
+    """frame_slice is a list of animation-frame indices included in this block.
+
+    Each channel-list is padded to a multiple of 4 with `track_count << 2`.
+    That value is one past the last track (slot 0). A zero pad is track 0
+    slot 0; the game still walks it, and a kind-7 hit rereads track 0's
+    quaternion as (w, x, y, z).
+    """
     grouped = {k: [] for k in range(11)}
     for ch in channels:
         grouped[ch.kind].append(ch)
@@ -240,7 +255,10 @@ def _block_bytes(channels, frame_slice):
         for ch in items:
             tail += struct.pack("<H", ((ch.track & 0x3FFF) << 2) | (ch.slot & 3))
         pad = (4 - (len(items) % 4)) % 4
-        tail += b"\x00\x00" * pad
+        # One past the last track. Never 0: that aliases track 0, slot 0.
+        sentinel = (track_count & 0x3FFF) << 2
+        if pad:
+            tail += struct.pack("<" + "H" * pad, *([sentinel] * pad))
     data = bytes(params) + frame_blob + bytes(tail)
     header = struct.pack(
         "<5I5H2B",
@@ -327,7 +345,16 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
         fps = float(clip.get("fps") or 30)
         if fps <= 0:
             raise SystemExit(f"{name}: fps must be above 0")
-        raw_tracks = clip.get("tracks") or []
+        raw_tracks = list(clip.get("tracks") or [])
+        root_space = clip.get("root_space", "relative")
+        if root_space not in ("relative", "native"):
+            raise SystemExit(f"{name}: root_space must be relative or native")
+        if root_space == "relative" and not any(
+            tr.get("kind") == "boneRotation" and _bone_hash(tr["bone"]) in (0, joaat("skel_root"))
+            for tr in raw_tracks
+        ):
+            # Missing root channels otherwise leave the task's half-turn intact.
+            raw_tracks.append({"bone": "skel_root", "kind": "boneRotation", "keyframes": [[0, 0, 0, 1]]})
         if "frames" in clip and clip["frames"] is not None:
             frames = int(clip["frames"])
         else:
@@ -336,12 +363,12 @@ def compile_clips(dict_name, clips, bucket_count=11, bits=DEFAULT_BITS, max_bloc
                 frames = max(frames, len(tr.get("keyframes") or []))
         if frames < 1:
             raise SystemExit(f"{name}: frame count must be at least 1")
-        built_tracks, channels = _build_channels(raw_tracks, frames, int(clip.get("bits") or bits))
+        built_tracks, channels = _build_channels(raw_tracks, frames, int(clip.get("bits") or bits), root_space)
         spans = _split_spans(frames, clip.get("max_block_frames", max_block_frames))
         blocks = []
         for start, count in spans:
             indices = list(range(start, start + count))
-            blob, data_len = _block_bytes(channels, indices)
+            blob, data_len = _block_bytes(channels, indices, len(built_tracks))
             blocks.append((blob, data_len, count))
         block_frames = sum(c for _, _, c in blocks)
         if block_frames != frames + len(blocks) - 1:
@@ -580,6 +607,29 @@ def _qmul(a, b):
     )
 
 
+def _axis_quat(axis, degrees):
+    """Unit quaternion for a right-handed rotation of `degrees` around `axis`."""
+    half = math.radians(degrees) * 0.5
+    scale = math.sqrt(sum(c * c for c in axis))
+    ax = tuple(c / scale for c in axis) if scale > 0.0 else (0.0, 0.0, 1.0)
+    s = math.sin(half)
+    return (ax[0] * s, ax[1] * s, ax[2] * s, math.cos(half))
+
+
+def _qrot(q, v):
+    """Rotate vector v by quaternion q (xyzw). q and -q are the same rotation."""
+    x, y, z, w = _canonicalize_quat(q)
+    vx, vy, vz = v
+    tx = 2.0 * (y * vz - z * vy)
+    ty = 2.0 * (z * vx - x * vz)
+    tz = 2.0 * (x * vy - y * vx)
+    return (
+        vx + w * tx + (y * tz - z * ty),
+        vy + w * ty + (z * tx - x * tz),
+        vz + w * tz + (x * ty - y * tx),
+    )
+
+
 def wave_rotation(amplitude, frames, phase=0.0, base=(0.0, 0.0, 0.0, 1.0), axis=(0.0, 0.0, 1.0)):
     """Oscillate smoothly around a verified GTA VI bone-local base pose (packs as kind 4)."""
     scale = math.sqrt(sum(c * c for c in axis))
@@ -595,8 +645,78 @@ def wave_rotation(amplitude, frames, phase=0.0, base=(0.0, 0.0, 0.0, 1.0), axis=
     return keys
 
 
+# Bone length is local +X. World axes are +X right, +Y forward, +Z up.
+# Identity on skel_r_upperarm is a T-pose (arm straight out to the right).
+# A positive Y rotation lowers that arm; negative Y lifts it. Elbow flexion
+# that brings the hand up beside the head is a negative Z hinge once the arm
+# is raised forward. A -90 degree hand roll around local +X turns the palm
+# toward +Y (the person being greeted) without twisting the wrist off the forearm.
+# Clavicle rest is the decoded male pose; identity there drives the shoulder
+# into the head. Root heading is compensated later by the relative-root pass.
+_CLAVICLE_REST = (0.17, 0.69, -0.24, 0.65)
+_WAVE_UPPER = _qmul(_axis_quat((0.0, 1.0, 0.0), -75.0), _axis_quat((0.0, 0.0, 1.0), 50.0))
+# A few degrees of X on the elbow keeps the hinge from sitting on a pure Z
+# quaternion (every component then animates) and gives the forearm a slight
+# natural carry angle. The bend itself stays the negative Z hinge.
+_WAVE_FORE = _qmul(_axis_quat((1.0, 0.0, 0.0), 8.0), _axis_quat((0.0, 0.0, 1.0), -50.0))
+_WAVE_HAND = _axis_quat((1.0, 0.0, 0.0), -90.0)
+_SALUTE_UPPER = _qmul(_axis_quat((0.0, 1.0, 0.0), -75.0), _axis_quat((0.0, 0.0, 1.0), 10.0))
+_SALUTE_FORE = _axis_quat((0.0, 0.0, 1.0), 65.0)
+_SALUTE_HAND = _axis_quat((1.0, 0.0, 0.0), -105.0)
+
+
+def arm_pose_metrics(upper, fore, hand):
+    """Shoulder-local chain: upper 0.28, forearm 0.25, length along local +X.
+
+    `bend` is the angle in degrees between the forearm direction and the hand
+    direction. A broken wrist is a large bend. `palm` is local +Z of the hand.
+    """
+    u = _canonicalize_quat(upper)
+    f = _canonicalize_quat(fore)
+    h = _canonicalize_quat(hand)
+    upper_dir = _qrot(u, (1.0, 0.0, 0.0))
+    fore_q = _qmul(u, f)
+    fore_dir = _qrot(fore_q, (1.0, 0.0, 0.0))
+    hand_q = _qmul(fore_q, h)
+    hand_dir = _qrot(hand_q, (1.0, 0.0, 0.0))
+    palm = _qrot(hand_q, (0.0, 0.0, 1.0))
+    elbow = tuple(0.28 * c for c in upper_dir)
+    wrist = tuple(elbow[i] + 0.25 * fore_dir[i] for i in range(3))
+    dot = max(-1.0, min(1.0, sum(a * b for a, b in zip(fore_dir, hand_dir))))
+    bend = math.degrees(math.acos(dot))
+    return {
+        "upper": upper_dir,
+        "fore": fore_dir,
+        "wrist": wrist,
+        "palm": palm,
+        "bend": bend,
+    }
+
+
+def _gesture_tracks(frames, clavicle, upper, fore, hand, amps):
+    tracks = []
+    poses = (
+        ("skel_r_clavicle", clavicle, (0.0, 1.0, 0.0), amps[0], 0.0),
+        ("skel_r_upperarm", upper, (0.0, 1.0, 0.15), amps[1], 0.15),
+        ("skel_r_forearm", fore, (0.0, 0.0, 1.0), amps[2], 0.35),
+        ("skel_r_hand", hand, (0.0, 0.0, 1.0), amps[3], 0.55),
+    )
+    for bone, base, axis, amp, phase in poses:
+        tracks.append({
+            "bone": bone,
+            "kind": "boneRotation",
+            "keyframes": wave_rotation(amp, frames, phase, base=base, axis=axis),
+        })
+    return tracks
+
+
 def smoke_clips():
-    """static_pose (kind 0 identity) and wave_test (natural GTA VI male right-arm wave)."""
+    """Heading-relative static pose, a forward palm wave, and a palm-down salute.
+
+    Both gestures keep the right hand above the shoulder and in front of the
+    chest. The wave shows the palm. The salute holds the hand at the brow with
+    the palm down. Neither rolls the wrist off the forearm or turns the body.
+    """
     static = {
         "name": "static_pose",
         "fps": 30,
@@ -607,33 +727,25 @@ def smoke_clips():
             "keyframes": [[0, 0, 0, 1], [0, 0, 0, 1]],
         }],
     }
-    # Verified GTA VI 1.0.2.1 male right-arm bone-local poses decoded from
-    # standard_poses@human@gen_male.#cd:
-    # - skel_r_clavicle rest is ~(0.17, 0.69, -0.24, 0.65); overwriting it with
-    #   identity shoves the shoulder into the head.
-    # - skel_r_upperarm lowering is +Y (~+0.51 at side); negative Y lifts the arm out/up.
-    # - skel_r_forearm elbow flex is a pure +Z hinge (+0.44 = 52 deg, +0.78 = 102 deg).
-    # - skel_r_hand palm/wrist wave oscillates gently around local Z/Y.
-    frames = 60
-    wave_tracks = []
-    # Rotate skel_r_upperarm around local +X (+90 deg) from the raised-outward pose so the
-    # pure +Z elbow hinge bends the forearm UP into the air instead of downward.
-    upperarm_raised = _canonicalize_quat(
-        _qmul((-0.08, -0.22, 0.22, 0.946), (0.7071, 0.0, 0.0, 0.7071))
-    )
-    for bone, base_q, axis, amp, phase in (
-        ("skel_r_clavicle", (0.10, 0.62, -0.26, 0.73), (0.15, 1.0, 0.15), 0.04, 0.0),
-        ("skel_r_upperarm", upperarm_raised, (0.15, 0.95, 0.25), 0.08, 0.0),
-        ("skel_r_forearm", (0.0, 0.0, 0.68, 0.733), (0.05, 0.05, 1.0), 0.32, 0.2),
-        ("skel_r_hand", (0.0, 0.0, 0.05, 0.998), (0.10, 0.30, 0.95), 0.26, 0.5),
-    ):
-        wave_tracks.append({
-            "bone": bone,
-            "kind": "boneRotation",
-            "keyframes": wave_rotation(amp, frames, phase, base=base_q, axis=axis),
-        })
-    wave = {"name": "wave_test", "fps": 30, "frames": frames, "tracks": wave_tracks}
-    return [static, wave]
+    wave = {
+        "name": "wave_test",
+        "fps": 30,
+        "frames": 60,
+        "tracks": _gesture_tracks(
+            60, _CLAVICLE_REST, _WAVE_UPPER, _WAVE_FORE, _WAVE_HAND,
+            (0.02, 0.05, 0.22, 0.18),
+        ),
+    }
+    salute = {
+        "name": "salute_test",
+        "fps": 30,
+        "frames": 40,
+        "tracks": _gesture_tracks(
+            40, _CLAVICLE_REST, _SALUTE_UPPER, _SALUTE_FORE, _SALUTE_HAND,
+            (0.015, 0.03, 0.04, 0.03),
+        ),
+    }
+    return [static, wave, salute]
 
 
 def luau_script(dict_name, clip_names):
@@ -641,13 +753,22 @@ def luau_script(dict_name, clip_names):
         return s.replace("\\", "\\\\").replace('"', '\\"')
     lines = [
         "-- Plays the compiled clip dictionary once vise-vfs has registered it.",
+        "local ready = false",
         "vise.events.on(\"vise.vfs.anim_registered\", function(name)",
-        f"    if name ~= \"{esc(dict_name)}\" then",
+        f"    if name == \"{esc(dict_name)}\" then ready = true end",
+        "end)",
+        "vise.on_tick(function()",
+        "    if not ready or not vise.native.available() then",
         "        return",
         "    end",
+        "    local ped = vise.native.call(\"PLAYER::PLAYER_PED_ID\", \"->h\")",
+        "    if not vise.native.handle_valid(ped) then",
+        "        return",
+        "    end",
+        "    ready = false",
     ]
     for clip in clip_names:
-        lines.append(f"    vise.anim.play(\"{esc(dict_name)}\", \"{esc(clip)}\")")
+        lines.append(f"    vise.anim.play(ped, \"{esc(dict_name)}\", \"{esc(clip)}\")")
     lines.append("end)")
     lines.append("")
     return "\n".join(lines)
@@ -662,7 +783,7 @@ def _write(path, data):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--smoke", action="store_true", help="write addon/vise_anim_smoke.zcd (static_pose + wave_test)")
+    ap.add_argument("--smoke", action="store_true", help="write addon/vise_anim_smoke.zcd (static_pose, wave_test, salute_test)")
     ap.add_argument("--spec", help="VISE .vanim.json clip spec")
     ap.add_argument("--out", help="stream folder; files land in <out>/addon/")
     ap.add_argument("--buckets", type=int, default=11, choices=(1, 11), help="clip/anim hash buckets (default 11)")
@@ -674,8 +795,9 @@ def main(argv=None):
         raise SystemExit("--out is required")
     if args.smoke:
         dict_name = "vise_anim_smoke"
-        blob = compile_clips(dict_name, smoke_clips(), args.buckets)
-        names = ["static_pose", "wave_test"]
+        clips = smoke_clips()
+        blob = compile_clips(dict_name, clips, args.buckets)
+        names = [clip["name"] for clip in clips]
     else:
         with open(args.spec, "r", encoding="utf-8-sig") as f:
             spec = json.load(f)

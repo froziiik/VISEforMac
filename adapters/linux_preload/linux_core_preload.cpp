@@ -5,6 +5,7 @@
 #include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
+#include "linux_worker_boot.hpp"
 #include "proc_maps_parser.hpp"
 
 #include <vise/core_config.hpp>
@@ -42,7 +43,13 @@
 
 #if defined(__linux__)
 #  include <cerrno>
+#  include <cstdio>
 #  include <dlfcn.h>
+#  include <errno.h>
+#  include <fcntl.h>
+#  include <link.h>
+#  include <pthread.h>
+#  include <sched.h>
 #  include <sys/syscall.h>
 #  include <sys/uio.h>
 #  include <unistd.h>
@@ -55,6 +62,75 @@ static_assert(offsetof(vise_core_status_info_t, tick_count) == VISE_CORE_STATUS_
 static_assert(sizeof(vise_core_status_info_t) == 40u);
 static_assert(vise::core::NativeCallContext::max_native_args == VISE_NATIVE_MAX_ARGS);
 static_assert(VISE_NATIVE_MAX_ARGS == 32u);
+
+#if defined(__GNUC__) || defined(__clang__)
+#  define VISE_INTERPOSE __attribute__((visibility("default"), used))
+#else
+#  define VISE_INTERPOSE
+#endif
+
+#if defined(__linux__)
+// dl_iterate_phdr takes a C function pointer. A C++-linkage callback is a
+// pedantic error, and extern "C" inside an anonymous namespace is ill-formed.
+// Keep this callback at global scope. Do not cast the function pointer.
+struct ViseLinuxRuntimeLibs {
+    char asan[4096];
+    char libc[4096];
+    char pthread[4096];
+};
+
+static void vise_linux_copy_runtime_path(char* dest, std::size_t dest_size, const char* src) noexcept
+{
+    if (dest == nullptr || dest_size == 0)
+        return;
+    if (dest[0] != '\0')
+        return;
+    std::size_t i = 0;
+    if (src != nullptr) {
+        for (; i + 1 < dest_size && src[i] != '\0'; ++i)
+            dest[i] = src[i];
+    }
+    dest[i] = '\0';
+}
+
+static bool vise_linux_starts_with(const char* text, const char* prefix) noexcept
+{
+    if (text == nullptr || prefix == nullptr)
+        return false;
+    for (std::size_t i = 0; prefix[i] != '\0'; ++i) {
+        if (text[i] != prefix[i])
+            return false;
+    }
+    return true;
+}
+
+extern "C" __attribute__((visibility("hidden"))) int vise_linux_note_runtime_lib(
+    struct dl_phdr_info* info,
+    size_t,
+    void* raw)
+{
+    if (info == nullptr || raw == nullptr || info->dlpi_name == nullptr || info->dlpi_name[0] == '\0')
+        return 0;
+    auto* libs = static_cast<ViseLinuxRuntimeLibs*>(raw);
+    const char* path = info->dlpi_name;
+    const char* base = path;
+    for (const char* p = path; *p != '\0'; ++p) {
+        if (*p == '/')
+            base = p + 1;
+    }
+    if (vise_linux_starts_with(base, "libasan.so") || vise_linux_starts_with(base, "libclang_rt.asan"))
+        vise_linux_copy_runtime_path(libs->asan, sizeof(libs->asan), path);
+    else if (vise_linux_starts_with(base, "libc.so") || vise_linux_starts_with(base, "libc.musl-"))
+        vise_linux_copy_runtime_path(libs->libc, sizeof(libs->libc), path);
+    else if (vise_linux_starts_with(base, "libpthread.so"))
+        vise_linux_copy_runtime_path(libs->pthread, sizeof(libs->pthread), path);
+    return 0;
+}
+
+// pthread_atfork's child handler is a C function. The body is defined after
+// the anonymous namespace so it can see the passthrough flag.
+extern "C" __attribute__((visibility("hidden"))) void vise_linux_atfork_child_passthrough();
+#endif
 
 namespace {
 
@@ -689,6 +765,16 @@ std::optional<std::filesystem::path> self_shared_object_directory()
 // Linux LD_PRELOAD Core Runtime
 // -----------------------------------------------------------------------------
 
+// Armed only when the constructor defers the worker. Explicit bootstrap and
+// the deferred trigger both disarm it under the lifecycle lock.
+vise::linux_preload::DeferredWorkerGate g_worker_gate{};
+
+#if defined(__linux__)
+// Defined with the interposers below. bootstrap calls this before std::thread
+// so a dlopen'd libvise_core.so can find libc pthread_create without RTLD_NEXT.
+void cache_libc_interpose_targets(bool allow_module_lookup) noexcept;
+#endif
+
 class LinuxCoreRuntime {
 public:
     LinuxCoreRuntime() = default;
@@ -704,7 +790,34 @@ public:
 
     int bootstrap(std::string_view root_override)
     {
+        // Raise the reentrancy depth before any pthread_create. std::thread
+        // below calls pthread_create, and that interposer must not re-enter
+        // bootstrap on this thread (lifecycle_mutex_ is not recursive).
+        struct WorkerBootstrapDepth {
+            bool pushed = false;
+            WorkerBootstrapDepth() noexcept
+            {
+                if (!g_worker_gate.in_bootstrap()) {
+                    g_worker_gate.enter_bootstrap();
+                    pushed = true;
+                }
+            }
+            ~WorkerBootstrapDepth()
+            {
+                if (pushed)
+                    g_worker_gate.leave_bootstrap();
+            }
+        } depth_guard;
+
+#if defined(__linux__)
+        // Resolve the real pthread_create before std::thread runs. Inside this
+        // DSO Clang binds pthread_create to our interposer, and dlsym(RTLD_NEXT)
+        // is NULL when the host dlopen'd us after libc.
+        cache_libc_interpose_targets(true);
+#endif
+
         std::lock_guard<std::mutex> lock(lifecycle_mutex_);
+        g_worker_gate.disarm();
         if (active_)
             return 1;
 
@@ -1331,12 +1444,471 @@ void log_runtime_fault(std::string_view prefix,
     }
 }
 
+#if defined(__linux__)
+using UnshareFn = int (*)(int);
+using PthreadCreateFn = int (*)(pthread_t*, const pthread_attr_t*, void* (*)(void*), void*);
+
+std::atomic<UnshareFn> g_real_unshare{nullptr};
+std::atomic<PthreadCreateFn> g_real_pthread_create{nullptr};
+std::atomic<bool> g_passthrough_after_fork{false};
+std::atomic<bool> g_reported_resolve_failure{false};
+
+// >0 while the dynamic linker is still inside our constructor. dlopen from
+// there deadlocks on the loader lock. >0 also while we are resolving, so a
+// nested pthread_create cannot re-enter dlopen.
+thread_local int g_loader_depth = 0;
+thread_local int g_resolving = 0;
+thread_local int g_block_worker = 0;
+
+template <typename Fn>
+Fn fn_from_raw(void* raw) noexcept
+{
+    Fn fn = nullptr;
+    if (raw == nullptr)
+        return nullptr;
+    static_assert(sizeof(fn) == sizeof(raw), "function pointer must match void*");
+    std::memcpy(&fn, &raw, sizeof(fn));
+    return fn;
+}
+
+// Identify this DSO's load base via a local static object (object pointer,
+// never a function-to-object cast, and immune to GOT symbol preemption).
+// Under dlopen(RTLD_LOCAL), &pthread_create inside this DSO can resolve via
+// GOT to libc's pthread_create, which would falsely match dlsym(libc, ...)
+// if we compared pointer bytes against &pthread_create. Comparing dladdr
+// dli_fbase against our own DSO base rejects only our own interposers.
+void* self_dso_base() noexcept
+{
+    static const char kSelfAnchor = 0;
+    Dl_info info{};
+    if (::dladdr(&kSelfAnchor, &info) != 0)
+        return info.dli_fbase;
+    return nullptr;
+}
+
+template <typename Fn, typename Self>
+Fn reject_self(Fn fn, Self self) noexcept
+{
+    if (fn == nullptr)
+        return nullptr;
+    if (void* const self_base = self_dso_base(); self_base != nullptr) {
+        Dl_info cand_info{};
+        if (::dladdr(fn_to_ptr(fn), &cand_info) != 0 && cand_info.dli_fbase != nullptr) {
+            if (cand_info.dli_fbase == self_base)
+                return nullptr;
+            return fn;
+        }
+    }
+    static_assert(sizeof(Fn) == sizeof(Self), "function pointer size mismatch");
+    unsigned char fn_bytes[sizeof(Fn)] = {};
+    unsigned char self_bytes[sizeof(Self)] = {};
+    std::memcpy(fn_bytes, &fn, sizeof(fn_bytes));
+    std::memcpy(self_bytes, &self, sizeof(self_bytes));
+    if (std::memcmp(fn_bytes, self_bytes, sizeof(fn_bytes)) == 0)
+        return nullptr;
+    return fn;
+}
+
+// RTLD_NEXT is correct while we are earlier than libc (LD_PRELOAD). It is
+// NULL when this DSO was dlopen'd after libc. RTLD_DEFAULT is not a fallback:
+// from inside unshare/pthread_create it returns our own symbol.
+template <typename Fn>
+Fn lookup_next(const char* name, Fn self) noexcept
+{
+    dlerror();
+    return reject_self(fn_from_raw<Fn>(dlsym(RTLD_NEXT, name)), self);
+}
+
+void* noload_symbol(const char* so_name, const char* symbol) noexcept
+{
+    if (so_name == nullptr || so_name[0] == '\0' || symbol == nullptr)
+        return nullptr;
+    // RTLD_NOLOAD only bumps a library that is already mapped. Loading a
+    // second libc is not a fallback.
+    void* handle = ::dlopen(so_name, RTLD_LAZY | RTLD_NOLOAD);
+    if (handle == nullptr)
+        return nullptr;
+    dlerror();
+    return ::dlsym(handle, symbol);
+}
+
+void note_loaded_runtimes(ViseLinuxRuntimeLibs& libs) noexcept
+{
+    libs = ViseLinuxRuntimeLibs{};
+    ::dl_iterate_phdr(&vise_linux_note_runtime_lib, &libs);
+}
+
+template <typename Fn>
+Fn first_noload(const char* const* names, Fn self, const char* symbol) noexcept
+{
+    if (names == nullptr)
+        return nullptr;
+    for (std::size_t i = 0; names[i] != nullptr; ++i) {
+        if (Fn fn = reject_self(fn_from_raw<Fn>(noload_symbol(names[i], symbol)), self))
+            return fn;
+    }
+    return nullptr;
+}
+
+int unshare_via_syscall(int flags) noexcept
+{
+#if defined(SYS_unshare)
+    return static_cast<int>(::syscall(SYS_unshare, flags));
+#else
+    (void)flags;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+PthreadCreateFn resolve_pthread_from_modules() noexcept
+{
+    // Prefer the sanitizer interceptor when this DSO was loaded after it.
+    // Calling libc pthread_create directly skips ASan's thread start wrapper
+    // and the worker then faults in instrumented code. The interceptor's
+    // RTLD_NEXT does not see us when we were opened RTLD_LOCAL.
+    static const char* const asan_names[] = {
+        "libasan.so.8",
+        "libasan.so.6",
+        "libasan.so.5",
+        "libasan.so",
+        "libclang_rt.asan-x86_64.so",
+        "libclang_rt.asan-aarch64.so",
+        "libclang_rt.asan-i386.so",
+        nullptr,
+    };
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(asan_names, &pthread_create, "pthread_create"))
+        return fn;
+
+    static const char* const libc_names[] = {
+        "libpthread.so.0",
+        "libc.so.6",
+        "libc.musl-x86_64.so.1",
+        "libc.musl-aarch64.so.1",
+        "libc.musl-i386.so.1",
+        "libc.musl-arm.so.1",
+        "libc.musl-armhf.so.1",
+        "libc.musl-riscv64.so.1",
+        "libc.musl-powerpc64.so.1",
+        nullptr,
+    };
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(libc_names, &pthread_create, "pthread_create"))
+        return fn;
+
+    ViseLinuxRuntimeLibs libs{};
+    note_loaded_runtimes(libs);
+    const char* paths[] = {libs.asan, libs.pthread, libs.libc, nullptr};
+    if (PthreadCreateFn fn = first_noload<PthreadCreateFn>(paths, &pthread_create, "pthread_create"))
+        return fn;
+
+    Dl_info info{};
+    if (::dladdr(fn_to_ptr(::getpid), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+        if (PthreadCreateFn fn = reject_self(
+                fn_from_raw<PthreadCreateFn>(noload_symbol(info.dli_fname, "pthread_create")),
+                &pthread_create)) {
+            return fn;
+        }
+    }
+    // Under dlopen(RTLD_LOCAL), our interposer is not in the global scope, so
+    // RTLD_DEFAULT resolves directly to libc/sanitizer; reject_self still
+    // guards against recursion via dli_fbase != self_dso_base().
+    dlerror();
+    if (PthreadCreateFn fn = reject_self(
+            fn_from_raw<PthreadCreateFn>(::dlsym(RTLD_DEFAULT, "pthread_create")),
+            &pthread_create)) {
+        return fn;
+    }
+    return nullptr;
+}
+
+UnshareFn resolve_unshare_from_modules() noexcept
+{
+    static const char* const libc_names[] = {
+        "libc.so.6",
+        "libc.musl-x86_64.so.1",
+        "libc.musl-aarch64.so.1",
+        "libc.musl-i386.so.1",
+        "libc.musl-arm.so.1",
+        "libc.musl-armhf.so.1",
+        "libc.musl-riscv64.so.1",
+        "libc.musl-powerpc64.so.1",
+        nullptr,
+    };
+    if (UnshareFn fn = first_noload<UnshareFn>(libc_names, &unshare, "unshare"))
+        return fn;
+
+    ViseLinuxRuntimeLibs libs{};
+    note_loaded_runtimes(libs);
+    if (libs.libc[0] != '\0') {
+        if (UnshareFn fn = reject_self(fn_from_raw<UnshareFn>(noload_symbol(libs.libc, "unshare")), &unshare))
+            return fn;
+    }
+    Dl_info info{};
+    if (::dladdr(fn_to_ptr(::getpid), &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] != '\0') {
+        if (UnshareFn fn = reject_self(fn_from_raw<UnshareFn>(noload_symbol(info.dli_fname, "unshare")), &unshare))
+            return fn;
+    }
+    return nullptr;
+}
+
+void cache_libc_interpose_targets(bool allow_module_lookup) noexcept
+{
+    if (g_resolving != 0)
+        return;
+    ++g_resolving;
+    struct ResolvingGuard {
+        ~ResolvingGuard()
+        {
+            if (g_resolving > 0)
+                --g_resolving;
+        }
+    } resolving_guard;
+
+    if (g_real_unshare.load(std::memory_order_relaxed) == nullptr) {
+        if (UnshareFn fn = lookup_next<UnshareFn>("unshare", &unshare))
+            g_real_unshare.store(fn, std::memory_order_release);
+    }
+    if (g_real_pthread_create.load(std::memory_order_relaxed) == nullptr) {
+        if (PthreadCreateFn fn = lookup_next<PthreadCreateFn>("pthread_create", &pthread_create))
+            g_real_pthread_create.store(fn, std::memory_order_release);
+    }
+
+    // Module lookup takes the loader lock. Skip it while our constructor is
+    // still on that lock, and never recurse if dlopen calls pthread_create.
+    if (allow_module_lookup && g_loader_depth == 0) {
+        if (g_real_pthread_create.load(std::memory_order_relaxed) == nullptr) {
+            if (PthreadCreateFn fn = resolve_pthread_from_modules())
+                g_real_pthread_create.store(fn, std::memory_order_release);
+        }
+        if (g_real_unshare.load(std::memory_order_relaxed) == nullptr) {
+            if (UnshareFn fn = resolve_unshare_from_modules())
+                g_real_unshare.store(fn, std::memory_order_release);
+        }
+    }
+
+    // syscall(SYS_unshare) does not recurse into our interposer. It is the
+    // last resort when RTLD_NEXT is NULL (dlopen) on both glibc and musl.
+    if (g_real_unshare.load(std::memory_order_relaxed) == nullptr)
+        g_real_unshare.store(&unshare_via_syscall, std::memory_order_release);
+
+    (void)resolving_guard;
+}
+
+// Basenames copied into caller-owned buffers. string_view into those buffers
+// is only formed after the struct is in its final stack slot (a returned
+// self-referential view would dangle).
+struct ProcessNames {
+    char comm[256]{};
+    char exe[4096]{};
+    char argv0[4096]{};
+    char invoke_short[256]{};
+    char invoke_full[4096]{};
+    std::size_t comm_len = 0;
+    std::size_t exe_len = 0;
+    std::size_t argv0_len = 0;
+    std::size_t invoke_short_len = 0;
+    std::size_t invoke_full_len = 0;
+};
+
+void store_basename(char* dest, std::size_t dest_size, std::size_t& out_len, std::string_view text) noexcept
+{
+    out_len = 0;
+    if (dest == nullptr || dest_size == 0)
+        return;
+    dest[0] = '\0';
+    while (!text.empty() && (text.back() == '\0' || text.back() == '\n' || text.back() == '\r'))
+        text.remove_suffix(1);
+    if (text.empty())
+        return;
+    const std::string_view base = vise::linux_preload::path_basename(text);
+    std::size_t n = base.size();
+    if (n >= dest_size)
+        n = dest_size - 1u;
+    if (n > 0u)
+        std::memcpy(dest, base.data(), n);
+    dest[n] = '\0';
+    out_len = n;
+}
+
+void read_proc_basename(const char* path, bool cmdline_argv0, char* dest, std::size_t dest_size, std::size_t& out_len) noexcept
+{
+    out_len = 0;
+    if (dest == nullptr || dest_size == 0)
+        return;
+    dest[0] = '\0';
+    const int fd = ::open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    char buf[4096];
+    const ssize_t nread = ::read(fd, buf, sizeof(buf));
+    ::close(fd);
+    if (nread <= 0)
+        return;
+    std::size_t len = static_cast<std::size_t>(nread);
+    if (cmdline_argv0) {
+        std::size_t i = 0u;
+        while (i < len && buf[i] != '\0')
+            ++i;
+        len = i;
+    }
+    store_basename(dest, dest_size, out_len, std::string_view(buf, len));
+}
+
+ProcessNames current_process_names() noexcept
+{
+    ProcessNames names{};
+    read_proc_basename("/proc/self/comm", false, names.comm, sizeof(names.comm), names.comm_len);
+    read_proc_basename("/proc/self/cmdline", true, names.argv0, sizeof(names.argv0), names.argv0_len);
+    char exe_path[4096];
+    const ssize_t nread = ::readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1u);
+    if (nread > 0) {
+        exe_path[static_cast<std::size_t>(nread)] = '\0';
+        store_basename(names.exe, sizeof(names.exe), names.exe_len,
+                       std::string_view(exe_path, static_cast<std::size_t>(nread)));
+    }
+    if (program_invocation_short_name != nullptr && program_invocation_short_name[0] != '\0') {
+        store_basename(names.invoke_short, sizeof(names.invoke_short), names.invoke_short_len,
+                       std::string_view(program_invocation_short_name));
+    }
+    if (program_invocation_name != nullptr && program_invocation_name[0] != '\0') {
+        store_basename(names.invoke_full, sizeof(names.invoke_full), names.invoke_full_len,
+                       std::string_view(program_invocation_name));
+    }
+    return names;
+}
+
+std::string_view name_at(const char* buf, std::size_t len) noexcept
+{
+    return std::string_view(buf, len);
+}
+
+bool any_name_has_pengvin(const ProcessNames& names) noexcept
+{
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (vise::linux_preload::name_has_pengvin(name))
+            return true;
+    }
+    return false;
+}
+
+bool any_name_is_helper(const ProcessNames& names) noexcept
+{
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (vise::linux_preload::name_is_preload_helper(name))
+            return true;
+    }
+    return false;
+}
+
+// VISE_LINUX_TARGET_COMM is a comma-separated basename allow-list. Unset
+// means every non-helper process may attach. A set list keeps inherited
+// LD_PRELOAD dormant in bwrap, sh, and the launcher GUI.
+bool target_comm_rejects(const ProcessNames& names) noexcept
+{
+    const char* filter = std::getenv("VISE_LINUX_TARGET_COMM");
+    if (filter == nullptr || filter[0] == '\0')
+        return false;
+    const std::string_view list(filter);
+    const std::string_view views[] = {
+        name_at(names.comm, names.comm_len),
+        name_at(names.exe, names.exe_len),
+        name_at(names.argv0, names.argv0_len),
+        name_at(names.invoke_short, names.invoke_short_len),
+        name_at(names.invoke_full, names.invoke_full_len),
+    };
+    for (const std::string_view name : views) {
+        if (!name.empty() && vise::linux_preload::comm_list_allows(list, name))
+            return false;
+    }
+    return true;
+}
+
+void ensure_worker_started() noexcept
+{
+    if (g_block_worker != 0 || g_resolving != 0)
+        return;
+    if (g_passthrough_after_fork.load(std::memory_order_relaxed))
+        return;
+    if (!g_worker_gate.try_claim())
+        return;
+    try {
+        (void)runtime().bootstrap({});
+    } catch (...) {
+    }
+}
+
+#endif
+
 __attribute__((constructor, used)) void vise_linux_preload_init()
 {
+#if defined(__linux__)
+    // No other .init in this DSO starts a thread. offline_core and the Luau
+    // host headers only spawn from explicit calls, and libvise-luau.so is
+    // dlopen'd by the worker after unshare returns. The constructor itself
+    // stays single-threaded unless VISE_LINUX_EAGER_* is set on a non-helper.
+    struct LoaderDepth {
+        LoaderDepth() noexcept
+        {
+            ++g_loader_depth;
+        }
+        ~LoaderDepth()
+        {
+            if (g_loader_depth > 0)
+                --g_loader_depth;
+        }
+    } loader_depth;
+
+    // RTLD_NEXT only. dlopen here would deadlock inside the loader lock.
+    // A host that dlopen'd us resolves libc later, from bootstrap.
+    cache_libc_interpose_targets(false);
+
+    using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::PreloadBootInput;
+    using vise::linux_preload::decide_preload_boot;
+    using vise::linux_preload::env_flag_one;
+
+    const ProcessNames names = current_process_names();
+    const PreloadBootInput boot{
+        env_flag_one(std::getenv("VISE_LINUX_DISABLE")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_INIT")),
+        env_flag_one(std::getenv("VISE_LINUX_EAGER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_WORKER")),
+        env_flag_one(std::getenv("VISE_LINUX_DEFER_UNSHARE")),
+        any_name_has_pengvin(names),
+        any_name_is_helper(names),
+        target_comm_rejects(names),
+    };
+    const PreloadBoot mode = decide_preload_boot(boot);
+    ++g_block_worker;
+    (void)::pthread_atfork(nullptr, nullptr, &vise_linux_atfork_child_passthrough);
+    --g_block_worker;
+    if (mode == PreloadBoot::Disabled)
+        return;
+    if (mode == PreloadBoot::Deferred) {
+        g_worker_gate.arm();
+        return;
+    }
+    (void)loader_depth;
+#else
     if (const char* disabled = std::getenv("VISE_LINUX_DISABLE");
         disabled != nullptr && std::string_view(disabled) == "1") {
         return;
     }
+#endif
     try {
         (void)runtime().bootstrap({});
     } catch (...) {
@@ -1353,7 +1925,62 @@ __attribute__((destructor, used)) void vise_linux_preload_fini()
 
 } // namespace
 
+#if defined(__linux__)
+// fork keeps one thread. The worker does not survive, and locks it held must
+// not be taken before exec. Atomic store only: this runs in the child.
+extern "C" __attribute__((visibility("hidden"))) void vise_linux_atfork_child_passthrough()
+{
+    g_passthrough_after_fork.store(true, std::memory_order_relaxed);
+}
+#endif
+
 extern "C" {
+
+#if defined(__linux__)
+// Chain to libc, then start the deferred worker. dlopen is intentionally not
+// a trigger: NSS and libgcc can dlopen before main, which would spawn the
+// worker before pengvin's unshare(CLONE_NEWUSER).
+VISE_INTERPOSE int unshare(int flags) noexcept
+{
+    cache_libc_interpose_targets(true);
+    UnshareFn real = g_real_unshare.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        errno = ENOSYS;
+        return -1;
+    }
+    const int rc = real(flags);
+    const int saved_errno = errno;
+    if (!g_passthrough_after_fork.load(std::memory_order_relaxed) &&
+        vise::linux_preload::unshare_triggers_deferred_worker(rc)) {
+        ensure_worker_started();
+    }
+    errno = saved_errno;
+    return rc;
+}
+
+VISE_INTERPOSE int pthread_create(pthread_t* thread,
+                                  const pthread_attr_t* attr,
+                                  void* (*start_routine)(void*),
+                                  void* arg) noexcept
+{
+    cache_libc_interpose_targets(true);
+    PthreadCreateFn real = g_real_pthread_create.load(std::memory_order_acquire);
+    if (real == nullptr) {
+        if (!g_reported_resolve_failure.exchange(true, std::memory_order_relaxed)) {
+            std::fprintf(stderr, "libvise_core.so: failed to resolve unshare or pthread_create\n");
+        }
+        return ENOSYS;
+    }
+    const int saved_errno = errno;
+    // Before the host thread exists, so a runner that never calls unshare
+    // still gets a worker. The depth guard covers our own std::thread.
+    // A fork child only forwards: the worker thread did not survive fork.
+    if (!g_passthrough_after_fork.load(std::memory_order_relaxed))
+        ensure_worker_started();
+    errno = saved_errno;
+    return real(thread, attr, start_routine, arg);
+}
+#endif
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap_utf8(const char* root_dir)
 {

@@ -24,6 +24,14 @@
 
 namespace vise::compat {
 
+// file_path is an existing font file, or null when family_utf8 names an installed family.
+// Family weight 0 is 400. File weight 0 keeps the face's own weight. Id >= 64, or -1.
+int vicehook_create_font(const wchar_t* file_path, const char* family_utf8, int weight, bool italic) noexcept;
+
+// Still pictures: frames = 1, duration_ms = 0. False when the file cannot be read.
+bool vicehook_image_info(const std::string& utf8_path, int& width, int& height, int& frames,
+                         int& duration_ms) noexcept;
+
 class ViceHookRaster {
 public:
     using Command = CompatOverlayState::DrawCommand;
@@ -59,9 +67,10 @@ public:
     // Paints commands synchronously into a w x h straight-alpha RGBA8 picture (tests).
     static bool paint_once(const std::vector<Command>& commands, uint32_t width, uint32_t height,
                            std::vector<uint8_t>& out_rgba);
-    // Measures drawText (font 0) width as a fraction of viewport_w, trailing spaces included.
+    // Width as a fraction of viewport_w, trailing spaces included.
+    // font 0 is drawText. Built-ins are 0..5. Custom ids start at 64. Any other id measures as font 0.
     static float measure_text_width(std::string_view utf8, float size,
-                                    float viewport_w, float viewport_h) noexcept;
+                                    float viewport_w, float viewport_h, int font = 0) noexcept;
 
     struct Impl;
 

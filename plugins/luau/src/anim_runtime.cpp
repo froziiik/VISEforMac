@@ -22,6 +22,8 @@ namespace {
 constexpr std::size_t kMaxJsonBytes = 1u << 20;
 constexpr std::size_t kMaxStringBytes = 1024u;
 constexpr std::size_t kMaxClips = 512u;
+// Above any definition table that still fits in kMaxJsonBytes.
+constexpr std::size_t kMaxSignals = 65536u;
 constexpr std::size_t kMaxAssets = 1024u;
 constexpr int kMaxDepth = 8;
 
@@ -331,6 +333,51 @@ struct Parser {
         }
     }
 
+    [[nodiscard]] bool parse_u32_field(uint32_t& out)
+    {
+        double number = 0.0;
+        bool integral = false;
+        uint64_t bits = 0u;
+        if (!parse_number(number, integral, bits) || !integral || number < 0.0 || bits > 0xFFFFFFFFull)
+            return false;
+        out = static_cast<uint32_t>(bits);
+        return true;
+    }
+
+    [[nodiscard]] bool parse_signal(AnimGraphSignal& sig)
+    {
+        if (!eat('{'))
+            return false;
+        bool saw = false;
+        while (true) {
+            skip_ws();
+            if (i < in.size() && in[i] == '}') {
+                ++i;
+                return sig.has_hash;
+            }
+            if (saw && !eat(','))
+                return false;
+            saw = true;
+            std::string key;
+            if (!parse_string(key) || !eat(':'))
+                return false;
+            if (key == "hash") {
+                if (!parse_u32_field(sig.hash))
+                    return false;
+                sig.has_hash = true;
+            } else if (key == "kind") {
+                if (!parse_string(sig.kind))
+                    return false;
+                sig.has_kind = true;
+            } else if (key == "name") {
+                if (!parse_string(sig.name))
+                    return false;
+            } else if (!skip_value()) {
+                return false;
+            }
+        }
+    }
+
     [[nodiscard]] bool parse_asset(CustomAnimAsset& asset)
     {
         if (depth >= kMaxDepth)
@@ -377,6 +424,48 @@ struct Parser {
             } else if (key == "addon") {
                 if (!parse_bool(asset.addon))
                     return false;
+            } else if (key == "name_hash") {
+                if (!parse_u32_field(asset.name_hash))
+                    return false;
+                asset.has_name_hash = true;
+            } else if (key == "version") {
+                if (!parse_u32_field(asset.version))
+                    return false;
+                asset.has_version = true;
+            } else if (key == "state_count") {
+                if (!parse_u32_field(asset.state_count))
+                    return false;
+                asset.has_state_count = true;
+            } else if (key == "signal_count") {
+                if (!parse_u32_field(asset.signal_count))
+                    return false;
+                asset.has_signal_count = true;
+            } else if (key == "signals") {
+                if (!eat('['))
+                    return false;
+                asset.signals.clear();
+                asset.has_signals = true;
+                bool any = false;
+                while (true) {
+                    skip_ws();
+                    if (i < in.size() && in[i] == ']') {
+                        ++i;
+                        break;
+                    }
+                    if (any && !eat(','))
+                        return false;
+                    any = true;
+                    if (asset.signals.size() >= kMaxSignals)
+                        return false;
+                    AnimGraphSignal sig;
+                    if (!parse_signal(sig))
+                        return false;
+                    try {
+                        asset.signals.push_back(std::move(sig));
+                    } catch (...) {
+                        return false;
+                    }
+                }
             } else if (key == "clips") {
                 if (!eat('['))
                     return false;
@@ -730,6 +819,25 @@ bool has_network_def(uint32_t hash, std::string_view name, bool match_name)
                 return true;
             if (match_name && ascii_iequals(asset.name, name))
                 return true;
+        }
+    } catch (...) {
+        return false;
+    }
+    return false;
+}
+
+bool find_network_def(uint32_t hash, std::string_view name, bool match_name, CustomAnimAsset& out)
+{
+    try {
+        const std::vector<CustomAnimAsset> defs = list_network_defs();
+        for (const auto& asset : defs) {
+            const bool hash_hit = asset.hash32 == hash || (asset.has_name_hash && asset.name_hash == hash);
+            const bool name_hit = match_name && ascii_iequals(asset.name, name);
+            if (!hash_hit && !name_hit)
+                continue;
+            CustomAnimAsset copy = asset;
+            out = std::move(copy);
+            return true;
         }
     } catch (...) {
         return false;

@@ -10,9 +10,11 @@
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 #include <limits>
 #include <new>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -1084,6 +1086,293 @@ void test_native_mnk_runner_auto_standby() {
     EXPECT(keep_valid.enabled == false);
 }
 
+[[nodiscard]] bool reason_is(const char* reason, const char* expected) {
+    return reason != nullptr && expected != nullptr && std::string_view(reason) == expected;
+}
+
+void test_modern_native_runners_and_standby_hooks() {
+    using vise_mnk::NativeMnkRunnerProbe;
+
+    const char* reason = nullptr;
+    for (const char* exe : {"kelvaroq.exe", "kelvaroq-engine.exe", "KELVAROQ-ENGINE.EXE"}) {
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+            false, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason_is(reason, "kelvaroq"));
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            true, NativeMnkRunnerProbe{exe, false, false}));
+    }
+
+    // VictoryBogdy: hyphenated exe, compound exe, and the short name.
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"victory-amd.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victory"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"VIctoryBogdy.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"bogdy.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"BogdyMenu.asi", false, false}, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+
+    // Tequila, NERR, PengVIn, including version and case variants.
+    for (const char* exe : {"tequila.exe", "Tequila-2.exe", "tequila_v3.exe",
+                            "nerr.exe", "NERR_v3.exe", "nerr2.exe",
+                            "PengVIn.exe", "pengvin-linux", "PENGVIN.EXE"}) {
+        EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+            false, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason != nullptr);
+    }
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"tequila.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"nerr.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"PengVIn.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "pengvin"));
+
+    // Renamed executable: directory components and loaded modules still match.
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"D:\\Games\\VIctoryBogdy\\bin\\renamed.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"/opt/Tequila/bin/custom", false, false}, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\NERR\\game.exe", false, false}, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"/home/games/PengVIn/target/release/custom", false, false}, &reason));
+    EXPECT(reason_is(reason, "pengvin"));
+
+    NativeMnkRunnerProbe mod_probe{};
+    mod_probe.exe_name = "renamed.exe";
+    mod_probe.module_names = "kernel32.dll\nBogdyMenu.asi\nuser32.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "bogdy"));
+
+    mod_probe.module_names = "tequila.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "tequila"));
+
+    mod_probe.module_names = "nerr_proxy.dll";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "nerr"));
+
+    mod_probe.module_names = {};
+    mod_probe.directory_hints = "bin\nVIctoryBogdy\nGames";
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, mod_probe, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+
+    const auto synthetic = std::filesystem::path("Games") / "VIctoryBogdy" / "bin" / "renamed.exe";
+    const std::string walked = vise_mnk::native_mnk_directory_hints(synthetic);
+    EXPECT(walked.find("VIctoryBogdy") != std::string::npos);
+    NativeMnkRunnerProbe walked_probe{};
+    walked_probe.exe_name = "renamed.exe";
+    walked_probe.directory_hints = walked;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, walked_probe, &reason));
+    EXPECT(reason_is(reason, "victorybogdy"));
+
+    // bindings.ini (VictoryBogdy / CNF) and other native MnK markers, even if the exe was renamed.
+    NativeMnkRunnerProbe marker_probe{};
+    marker_probe.exe_name = "gta6_host.exe";
+    marker_probe.has_bindings_ini = true;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, marker_probe, &reason));
+    EXPECT(reason_is(reason, "bindings.ini"));
+
+    marker_probe.has_bindings_ini = false;
+    marker_probe.has_native_mnk_marker = true;
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, marker_probe, &reason));
+    EXPECT(reason_is(reason, "runner-native MnK marker"));
+
+    // Names that merely contain a fragment must stay active (ReVIctory, nerrick, minerrun).
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\Games\\ReVIctory\\revictory.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"C:\\Users\\nerrick\\Games\\vesper\\vesper.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"minerrun.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        false, NativeMnkRunnerProbe{"runner.exe", false, false}, &reason));
+    EXPECT(reason == nullptr);
+
+    // `enabled = 1` and `force_enable = 1` both opt out of auto-standby.
+    for (const char* exe : {"victory-amd.exe", "VIctoryBogdy.exe", "bogdy.exe",
+                            "tequila.exe", "nerr.exe", "PengVIn.exe"}) {
+        bool enabled_explicit = false;
+        const auto enabled_cfg = vise_mnk::parse_config_text(
+            "[vise-mnk]\nenabled = 1\n", &enabled_explicit);
+        EXPECT(enabled_cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            enabled_explicit && enabled_cfg.enabled, NativeMnkRunnerProbe{exe, false, false}, &reason));
+        EXPECT(reason != nullptr);
+
+        enabled_explicit = false;
+        const auto forced_cfg = vise_mnk::parse_config_text(
+            "[vise-mnk]\nforce_enable = 1\n", &enabled_explicit);
+        EXPECT(forced_cfg.enabled && enabled_explicit);
+        EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+            enabled_explicit && forced_cfg.enabled, NativeMnkRunnerProbe{exe, false, false}));
+    }
+
+    // force_enable wins over enabled = 0, in either order. force_enable = 0 does not opt in.
+    bool explicit_flag = false;
+    const auto force_after_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nenabled = 0\nforce_enable = 1\n", &explicit_flag);
+    EXPECT(explicit_flag && force_after_off.enabled);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && force_after_off.enabled, NativeMnkRunnerProbe{"bogdy.exe", false, false}));
+
+    explicit_flag = false;
+    const auto force_before_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nforce_enable = 1\nenabled = 0\n", &explicit_flag);
+    EXPECT(explicit_flag && force_before_off.enabled);
+
+    explicit_flag = true;
+    const auto force_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nforce_enable = 0\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+    EXPECT(vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && force_off.enabled, NativeMnkRunnerProbe{"tequila.exe", false, false}));
+
+    explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[vise-mnk]\nforce_enable = maybe\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    explicit_flag = true;
+    (void)vise_mnk::parse_config_text("[other]\nforce_enable = 1\n", &explicit_flag);
+    EXPECT(!explicit_flag);
+
+    explicit_flag = false;
+    const auto enabled_then_force_off = vise_mnk::parse_config_text(
+        "[vise-mnk]\nenabled = 1\nforce_enable = 0\n", &explicit_flag);
+    EXPECT(explicit_flag && enabled_then_force_off.enabled);
+    EXPECT(!vise_mnk::should_auto_standby_for_native_runner(
+        explicit_flag && enabled_then_force_off.enabled,
+        NativeMnkRunnerProbe{"nerr.exe", false, false}));
+
+    // Marker files on disk: bindings.ini, truekeys.ini, controls.example.ini.
+    std::error_code ec;
+    const auto tmp_root = std::filesystem::temp_directory_path(ec);
+    if (!ec) {
+        const auto dir = tmp_root / "vise_mnk_marker_scan";
+        std::filesystem::remove_all(dir, ec);
+        ec.clear();
+        std::filesystem::create_directories(dir / "no_markers", ec);
+        std::filesystem::create_directories(dir / "truekeys", ec);
+        std::filesystem::create_directories(dir / "controls", ec);
+        if (!ec) {
+            {
+                std::ofstream out(dir / "bindings.ini", std::ios::binary | std::ios::trunc);
+                out << "MouseSensitivity = 1\n";
+            }
+            {
+                std::ofstream out(dir / "truekeys" / "truekeys.ini", std::ios::binary | std::ios::trunc);
+                out << "[mouse]\n";
+            }
+            {
+                std::ofstream out(dir / "controls" / "controls.example.ini", std::ios::binary | std::ios::trunc);
+                out << "[controls]\n";
+            }
+
+            const auto bindings = vise_mnk::scan_native_mnk_markers(dir);
+            EXPECT(bindings.has_bindings_ini);
+            EXPECT(!bindings.has_controls_ini);
+            EXPECT(!bindings.has_native_mnk_marker);
+
+            const auto none = vise_mnk::scan_native_mnk_markers(dir / "no_markers");
+            EXPECT(!none.has_bindings_ini);
+            EXPECT(!none.has_controls_ini);
+            EXPECT(!none.has_native_mnk_marker);
+
+            const auto keys = vise_mnk::scan_native_mnk_markers(dir / "truekeys");
+            EXPECT(keys.has_native_mnk_marker);
+            EXPECT(!keys.has_bindings_ini);
+
+            const auto controls = vise_mnk::scan_native_mnk_markers(dir / "controls");
+            EXPECT(controls.has_controls_ini);
+            EXPECT(!controls.has_bindings_ini);
+
+            NativeMnkRunnerProbe scanned{};
+            scanned.exe_name = "renamed.exe";
+            scanned.has_bindings_ini = bindings.has_bindings_ini;
+            EXPECT(vise_mnk::should_auto_standby_for_native_runner(false, scanned, &reason));
+            EXPECT(reason_is(reason, "bindings.ini"));
+
+            bool opted_in = false;
+            const auto opt = vise_mnk::parse_config_text(
+                "[vise-mnk]\nforce_enable = yes\n", &opted_in);
+            EXPECT(opt.enabled && opted_in);
+            EXPECT(!vise_mnk::should_auto_standby_for_native_runner(opted_in && opt.enabled, scanned));
+        }
+        std::filesystem::remove_all(dir, ec);
+    }
+
+    // Standby / disabled installs no raw-input hook, never shows the cursor, never
+    // clips, and never touches F6. A clip is released only when this plugin owns it.
+    for (int mask = 0; mask < 32; ++mask) {
+        const bool plugin_enabled = (mask & 1) != 0;
+        const bool native_standby = (mask & 2) != 0;
+        const bool focus_wants_raw = (mask & 4) != 0;
+        const bool focus_wants_clip = (mask & 8) != 0;
+        const bool we_own_clip = (mask & 16) != 0;
+        const auto policy = vise_mnk::decide_mouse_hook_policy(
+            plugin_enabled, native_standby, focus_wants_raw, focus_wants_clip, we_own_clip);
+        EXPECT(!policy.show_cursor);
+        EXPECT(!policy.touch_f6_cursor_lock);
+        if (!plugin_enabled || native_standby) {
+            EXPECT(!policy.register_raw_mouse);
+            EXPECT(!policy.clip_cursor);
+            EXPECT(policy.release_our_clip == we_own_clip);
+        } else {
+            EXPECT(policy.register_raw_mouse == focus_wants_raw);
+            EXPECT(policy.clip_cursor == focus_wants_clip);
+            EXPECT(policy.release_our_clip == (we_own_clip && !focus_wants_clip));
+        }
+    }
+
+    vise_mnk::FocusGateInput gate_in{};
+    gate_in.enabled = false;
+    gate_in.focused = true;
+    gate_in.mouse_look_desired = true;
+    const auto disabled_gate = vise_mnk::decide_focus_gate(gate_in);
+    const auto startup_standby = vise_mnk::decide_mouse_hook_policy(
+        false, true, disabled_gate.raw_mouse_capture, disabled_gate.clip_cursor, false);
+    EXPECT(!disabled_gate.clip_cursor);
+    EXPECT(!disabled_gate.raw_mouse_capture);
+    EXPECT(disabled_gate.raw_mouse_flags == 0u);
+    EXPECT(!startup_standby.register_raw_mouse);
+    EXPECT(!startup_standby.clip_cursor);
+    EXPECT(!startup_standby.show_cursor);
+    EXPECT(!startup_standby.release_our_clip);
+    EXPECT(!startup_standby.touch_f6_cursor_lock);
+
+    // Even a stale "focus wants hooks" input cannot arm capture during standby.
+    const auto forced_wants = vise_mnk::decide_mouse_hook_policy(false, true, true, true, false);
+    EXPECT(!forced_wants.register_raw_mouse);
+    EXPECT(!forced_wants.clip_cursor);
+    EXPECT(!forced_wants.show_cursor);
+    EXPECT(!forced_wants.release_our_clip);
+    EXPECT(!forced_wants.touch_f6_cursor_lock);
+
+    gate_in.enabled = true;
+    const auto opted_gate = vise_mnk::decide_focus_gate(gate_in);
+    const auto opted_hooks = vise_mnk::decide_mouse_hook_policy(
+        true, false, opted_gate.raw_mouse_capture, opted_gate.clip_cursor, false);
+    EXPECT(opted_gate.clip_cursor);
+    EXPECT(opted_gate.raw_mouse_capture);
+    EXPECT(opted_hooks.register_raw_mouse);
+    EXPECT(opted_hooks.clip_cursor);
+    EXPECT(!opted_hooks.show_cursor);
+    EXPECT(!opted_hooks.touch_f6_cursor_lock);
+}
+
 void test_negative_zero_and_config_io_guards() {
     // Negative zero parses and clamps to positive +0.0f (never "-0.00" in logs).
     {
@@ -1568,6 +1857,7 @@ int main() {
     test_sdl3_version_formatting();
     test_ini_bom_sections_overflow_and_paths();
     test_native_mnk_runner_auto_standby();
+    test_modern_native_runners_and_standby_hooks();
     test_idle_virtual_pad_stays_plugged_in_at_rest();
     test_menu_ext_reports_vise_menu_open_state();
     test_menu_ext_attach_keeps_the_query_when_registration_fails();

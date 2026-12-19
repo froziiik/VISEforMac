@@ -168,6 +168,17 @@ struct AnimClipInfo {
     double duration = 0.0;
 };
 
+// One row of the MoVE definition table. `hash` is the JOAAT32 the catalog stores.
+// `kind` is bool, float, int, hash, request, or type_<n>. `name` is set only when
+// the payload carried one; a mounted .mrf does not.
+struct AnimGraphSignal {
+    uint32_t hash = 0u;
+    bool has_hash = false;
+    std::string kind;
+    bool has_kind = false;
+    std::string name;
+};
+
 struct CustomAnimAsset {
     std::string kind;
     std::string name;
@@ -176,6 +187,16 @@ struct CustomAnimAsset {
     uint32_t str_index = 0u;
     bool addon = false;
     std::vector<AnimClipInfo> clips;
+    bool has_name_hash = false;
+    uint32_t name_hash = 0u;
+    bool has_version = false;
+    uint32_t version = 0u;
+    bool has_state_count = false;
+    uint32_t state_count = 0u;
+    bool has_signal_count = false;
+    uint32_t signal_count = 0u;
+    bool has_signals = false;
+    std::vector<AnimGraphSignal> signals;
 };
 
 enum class HashParseKind { ok, empty, invalid };
@@ -308,6 +329,11 @@ void clear_custom_catalog() noexcept;
 // `match_name` compares `name` to the asset name, ASCII case-insensitive.
 // A hash match on hash32 always counts, including hash 0.
 [[nodiscard]] bool has_network_def(uint32_t hash, std::string_view name, bool match_name);
+// First mounted network_def whose hash32 or published name_hash equals `hash`,
+// or whose name matches when `match_name` is set. The mounted set is capped,
+// so this is a direct scan of that set. A miss leaves `out` unchanged.
+[[nodiscard]] bool find_network_def(uint32_t hash, std::string_view name, bool match_name,
+                                    CustomAnimAsset& out);
 
 void pump_pending_plays(vise::Host& host, AnimScriptResources& resources, double dt) noexcept;
 void release_script_anims(vise::Host& host, AnimScriptResources& resources) noexcept;

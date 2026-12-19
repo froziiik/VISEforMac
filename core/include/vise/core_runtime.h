@@ -54,6 +54,13 @@ typedef struct vise_core_status_info {
  * started or already running, 0 on error. */
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir);
 
+/* Optional Windows loader handoff, before bootstrap or while waiting for an
+ * image. The worker validates the hint against loaded profiles before use.
+ * NULL/zero clears the hint. The loader keeps the mapping alive. */
+#ifdef _WIN32
+VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, uint64_t image_size);
+#endif
+
 /* UTF-8 variant of vise_core_bootstrap(). Starts the core runtime
  * asynchronously using a non-empty UTF-8 root_dir directly. When root_dir is
  * NULL or empty, Windows uses the directory of vise_core.dll, whereas the

@@ -85,6 +85,7 @@ void write_vehicle(std::ostream& out, const GarageVehicle& v) {
 } // namespace
 
 GarageStore::GarageStore()
-    : Store(L"vise-menu-garage.json", "vehicles", read_vehicle, write_vehicle) {}
+    : Store(L"vise-menu-garage.json", "vehicles", read_vehicle, write_vehicle,
+            saved_entities::kMaxEntries) {}
 
 } // namespace vise_menu

@@ -1,0 +1,4 @@
+LIBRARY xinput1_4_orig
+EXPORTS
+    XInputGetCapabilities=test_get_capabilities
+    test_reentry_result

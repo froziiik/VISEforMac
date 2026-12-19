@@ -815,9 +815,18 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     if (!available)
         return VISE_ERR_OUT_OF_MEMORY;
 
+    const bool has_icon = desc.size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE;
+    const uint32_t icon_kind = has_icon ? desc.icon_kind :
+        static_cast<uint32_t>(VISE_PAUSE_ICON_DEFAULT);
+    const uint32_t icon_index = icon_kind == VISE_PAUSE_ICON_STOCK ? desc.icon_index : 5u;
     uint32_t row_id = 0u;
-    if (pause_backend_.add_row) {
-        const vise_status_t status = pause_backend_.add_row(pause_backend_.user, label, &row_id);
+    if (pause_backend_.add_row_ex || pause_backend_.add_row) {
+        if (!pause_backend_.add_row_ex && icon_kind == VISE_PAUSE_ICON_STOCK && icon_index != 5u)
+            return VISE_ERR_NOT_SUPPORTED;
+        const vise_status_t status = pause_backend_.add_row_ex
+            ? pause_backend_.add_row_ex(pause_backend_.user, label, icon_kind, icon_index,
+                                        has_icon ? desc.icon_key : 0u, &row_id)
+            : pause_backend_.add_row(pause_backend_.user, label, &row_id);
         if (status != VISE_OK)
             return status;
         if (row_id == 0u)
@@ -836,6 +845,8 @@ vise_status_t Core::add_pause_entry(Plugin& owner, const vise_pause_entry_desc_v
     available->user = desc.user;
     available->generation = generation;
     available->backend_row_id = row_id;
+    available->icon_kind = icon_kind;
+    available->icon_index = icon_index;
     available->page_active = false;
     std::memcpy(available->label.data(), label.data(), label.size());
     available->label_len = label.size();
@@ -1736,7 +1747,8 @@ vise_status_t Core::dispatch_ui(UiTabObserver observer, void* observer_context) 
     return VISE_OK;
 }
 
-vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
+vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw,
+                                  const HudCallbackScope* scope) noexcept
 {
     if (!overlay_enabled_)
         return VISE_ERR_NOT_SUPPORTED;
@@ -1771,8 +1783,12 @@ vise_status_t Core::dispatch_hud(const vise_draw_api_v1* draw) noexcept
 
         {
             const AsyncFrameGuard frame(owner);
+            const bool use_scope = scope != nullptr && scope->save != nullptr && scope->restore != nullptr;
+            const uint64_t saved_clip = use_scope ? scope->save(scope->context) : 0u;
             HudInvokeContext invoke_ctx{callback, user, draw};
             const auto report = vise::core::invoke_guarded(invoke_hud_thunk, &invoke_ctx);
+            if (use_scope)
+                scope->restore(scope->context, saved_clip);
             if (report.faulted) {
                 {
                     std::scoped_lock lock(hud_mutex_);
@@ -2531,9 +2547,16 @@ vise_status_t VISE_CALL Core::Plugin::register_pause_entry(
         *out = {};
     if (!ctx || !desc || !out)
         return VISE_ERR_INVALID_ARG;
-    if (desc->size < sizeof(vise_pause_entry_desc_v1) || desc->flags != 0u ||
+    if (desc->size < VISE_PAUSE_ENTRY_DESC_V15_SIZE || desc->flags != 0u ||
         !desc->on_select || !valid_pause_label(desc->label))
         return VISE_ERR_INVALID_ARG;
+    if (desc->size >= VISE_PAUSE_ENTRY_DESC_ICON_SIZE) {
+        if (desc->icon_kind > VISE_PAUSE_ICON_KEY ||
+            (desc->icon_kind == VISE_PAUSE_ICON_STOCK && desc->icon_index > 5u))
+            return VISE_ERR_INVALID_ARG;
+        if (desc->icon_kind == VISE_PAUSE_ICON_NONE || desc->icon_kind == VISE_PAUSE_ICON_KEY)
+            return VISE_ERR_NOT_SUPPORTED;
+    }
 
     auto& plugin = *static_cast<Plugin*>(ctx);
     const auto st = plugin.state_.load(std::memory_order_acquire);

@@ -8,6 +8,7 @@
 
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
+#include <vise_startup_vfs.h>
 
 #include <cstdio>
 #include <string_view>
@@ -74,6 +75,20 @@ int main(int argc, char** argv) {
         return fail("missing vise_plugin_init or vise_plugin_shutdown export");
     }
 
+    auto ready = reinterpret_cast<vise_vfs_filesystem_ready_fn>(
+        GetProcAddress(mod, "vise_vfs_on_filesystem_ready_v1"));
+    auto query = reinterpret_cast<vise_vfs_startup_query_fn>(
+        GetProcAddress(mod, VISE_VFS_STARTUP_QUERY_V1));
+    if (vise_vfs_discover_startup_v1(nullptr) != nullptr ||
+        vise_vfs_discover_startup_v1(query) != ready) {
+        FreeLibrary(mod);
+        return fail("startup ABI discovery or legacy compatibility");
+    }
+    if (ready == nullptr || ready() != VISE_VFS_NO_RUNTIME) {
+        FreeLibrary(mod);
+        return fail("early notification before plugin startup");
+    }
+
     SmokeLogState logs{};
     {
         vise::offline::Core core(&smoke_log, &logs, false);
@@ -87,6 +102,14 @@ int main(int argc, char** argv) {
             session.stop();
             FreeLibrary(mod);
             return fail("unexpected plugin metadata name");
+        }
+
+        const auto result = ready();
+        if ((result != VISE_VFS_NO_OVERRIDES && result != VISE_VFS_UNAVAILABLE) ||
+            ready() != result) {
+            session.stop();
+            FreeLibrary(mod);
+            return fail("unexpected offline filesystem ready result");
         }
 
         for (int i = 0; i < 65; ++i) {
@@ -103,6 +126,10 @@ int main(int argc, char** argv) {
         }
 
         session.stop();
+        if (ready() != VISE_VFS_NO_RUNTIME) {
+            FreeLibrary(mod);
+            return fail("notification after shutdown");
+        }
     }
 
     FreeLibrary(mod);

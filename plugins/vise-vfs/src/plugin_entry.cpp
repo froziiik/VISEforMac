@@ -6,6 +6,7 @@
 #include "vfs_index.hpp"
 
 #include <vise.hpp>
+#include <vise_startup_vfs.h>
 #include <vise_vfs_anim.h>
 
 static vise_vfs::AnimStreamCatalog g_anim_catalog{};
@@ -42,6 +43,8 @@ extern "C" VISE_PLUGIN_EXPORT const vise_vfs_anim_catalog_v1* VISE_CALL vise_vfs
 #    define NOMINMAX
 #  endif
 #  include <Windows.h>
+#  include "native_probe_1021.hpp"
+#  include <fstream>
 #endif
 
 #include <atomic>
@@ -136,6 +139,8 @@ struct VfsRuntime {
     std::atomic<bool> status_dump_requested{false};
     std::atomic<bool> stream_sync_needed{false};
     std::atomic<uint64_t> tick_counter{0u};
+    const std::chrono::steady_clock::time_point startup = std::chrono::steady_clock::now();
+    std::string last_readiness{};
     // Atomic: written by the early-attach watcher thread, read by the tick/menu thread.
     std::atomic<bool> hook_permanently_failed{false};
     std::atomic<bool> stream_hook_permanently_failed{false};
@@ -166,6 +171,8 @@ struct VfsRuntime {
     std::string last_l2_stats_label{};
     std::atomic<bool> menu_stats_dirty{false};
     uint64_t last_anim_catalog_gen = 0u;
+    // Title thread only. One headroom line after the stream hook is live.
+    bool streaming_pool_headroom_logged = false;
 
     VfsRuntime() = default;
     VfsRuntime(const VfsRuntime&) = delete;
@@ -175,6 +182,7 @@ struct VfsRuntime {
 // The host invokes explicit shutdown. Process exit reclaims an active runtime
 // without running a static destructor while its watcher can still use it.
 VfsRuntime* g_rt = nullptr;
+std::mutex lifecycle_mutex;
 
 void log_msg(const vise_host_api_v1* host, vise_log_level_t level, std::string_view msg) noexcept {
     if (host == nullptr) {
@@ -417,6 +425,24 @@ void format_stream_scan_summary(VfsRuntime& rt, const vise_vfs::StreamScanStats&
         for (const auto& note : st.stem_collisions) {
             log_msg(rt.host, VISE_LOG_WARN, "[vise-vfs] stem collision: " + note);
         }
+    }
+}
+
+void log_streaming_pool_headroom_once(VfsRuntime& rt) noexcept {
+    if (rt.streaming_pool_headroom_logged || !rt.stream_hook.installed()) {
+        return;
+    }
+    rt.streaming_pool_headroom_logged = true;
+    try {
+        const std::vector<vise_vfs::StreamingPoolEntry> pools = vise_vfs::snapshot_streaming_pools_1021();
+        const std::string summary = vise_vfs::format_addon_pool_headroom_summary(pools);
+        if (summary.empty()) {
+            return;
+        }
+        const bool low = summary.find("[LOW]") != std::string::npos;
+        log_msg(rt.host, low ? VISE_LOG_WARN : VISE_LOG_INFO,
+                std::string("[vise-vfs] streaming pool headroom: ") + summary);
+    } catch (...) {
     }
 }
 
@@ -818,6 +844,16 @@ void try_install_hook(VfsRuntime& rt, bool is_init) {
     }
     std::string detail;
     const auto res = rt.hook.install(&rt.index, &on_redirect_hit, &rt, &detail);
+    const std::string readiness = std::string(vise_vfs::hook_result_name(res)) + ": " + detail;
+    if (rt.last_readiness != readiness) {
+        rt.last_readiness = readiness;
+        const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                            std::chrono::steady_clock::now() - rt.startup)
+                            .count();
+        log_msg(rt.host, VISE_LOG_INFO,
+                "[vise-vfs] startup_ms=" + std::to_string(ms) +
+                    " tick=" + std::to_string(rt.tick_counter.load()) + " device check " + readiness);
+    }
     if (res == vise_vfs::HookInstallResult::Installed) {
         rt.menu_stats_dirty.store(true, std::memory_order_release);
         log_msg(rt.host, VISE_LOG_INFO, "[vise-vfs] " + detail);
@@ -961,12 +997,136 @@ void try_install_stream_hook(VfsRuntime& rt, bool is_init) {
     }
 }
 
+#ifdef _WIN32
+// Private mount / settings probes. A matching control file consumes tick 1 so
+// the title thread can publish the relative device before later retries.
+bool consume_private_startup_controls(VfsRuntime& rt, uint64_t tick) {
+    if (tick != 1u) {
+        return false;
+    }
+    wchar_t source[1024]{};
+    auto n = GetEnvironmentVariableW(L"VISE_PRIVATE_XML_CONTROL", source, 1024);
+    const bool shared = n != 0;
+    if (!shared) {
+        n = GetEnvironmentVariableW(L"VISE_PRIVATE_MOUNT_CONTROL", source, 1024);
+    }
+    if (n > 0u && n < 1024u) {
+        using namespace vise_vfs;
+        try {
+            std::ifstream input(std::filesystem::path(source), std::ios::binary);
+            char bytes[1896]{};
+            input.read(bytes, sizeof bytes);
+            auto image = verified_title_base();
+            ProviderSession guard;
+            if (image && input.eof() && input.gcount() == (shared ? 1895 : 48) &&
+                guard.begin_publication()) {
+                NativeProbe1021 backend(image, nullptr);
+                Phase2Probe<NativeProbe1021> probe{
+                    guard, backend, std::string(bytes, static_cast<std::size_t>(input.gcount()))};
+                log_msg(rt.host, VISE_LOG_INFO,
+                        "mount control script tick, constructing relative device");
+                auto error = backend.publish_control(shared);
+                guard.finish_publication(error == nullptr);
+                auto result = error != nullptr ? ProbeResult::unavailable
+                                                : (shared ? probe.xml_control() : probe.published_control());
+                if (shared && result == ProbeResult::passed) {
+                    auto lease = guard.acquire();
+                    const auto root = std::filesystem::path(source).parent_path().parent_path();
+                    for (const char* name : {"forge_kestrel.zft", "forge_kestrel_hi.zft", "forge_kestrel_mid.zft"}) {
+                        const auto ref = root / "sdk_example" / name;
+                        const auto path = std::string("common:/sdk_example/") + name;
+                        std::ifstream input_zft(ref, std::ios::binary);
+                        char header[16]{};
+                        std::error_code ec;
+                        const auto size = std::filesystem::file_size(ref, ec);
+                        const bool match = lease && !ec && input_zft.read(header, sizeof header) &&
+                                           backend.resource_matches(path.c_str(), header,
+                                                                    static_cast<std::uint64_t>(size));
+                        const auto msg = path + (match ? " native descriptor matches " : " descriptor failed ") +
+                                         std::to_string(size);
+                        log_msg(rt.host, match ? VISE_LOG_INFO : VISE_LOG_WARN, msg);
+                    }
+                }
+                guard.stop_acquisitions();
+                char line[180]{};
+                std::snprintf(line, sizeof line,
+                              "%s mount=%s device=%p thread=%lu result=%d expected=%d drained=%d",
+                              shared ? "common XML" : "visetest",
+                              error != nullptr ? error : "published", backend.provider(),
+                              static_cast<unsigned long>(GetCurrentThreadId()),
+                              static_cast<int>(result), static_cast<int>(input.gcount()),
+                              static_cast<int>(guard.adapter_drained()));
+                log_msg(rt.host, VISE_LOG_INFO, line);
+            } else {
+                log_msg(rt.host, VISE_LOG_WARN,
+                        "mount control requires verified image and matching reference size");
+            }
+        } catch (...) {
+            log_msg(rt.host, VISE_LOG_WARN, "visetest control failed");
+        }
+        return true;
+    }
+
+    // Borrow the title-owned settings mount only during a live script tick.
+    n = GetEnvironmentVariableW(L"VISE_SETTINGS_CONTROL", source, 1024);
+    if (n > 0u && n < 1024u) {
+        try {
+            using namespace vise_vfs;
+            std::ifstream input(std::filesystem::path(source), std::ios::binary);
+            char bytes[129]{};
+            input.read(bytes, sizeof bytes);
+            const auto count = input.gcount();
+            auto image = verified_title_base();
+            ProviderSession guard;
+            if (image && input.eof() && count > 0 && guard.begin_publication()) {
+                NativeProbe1021 backend(image, reinterpret_cast<void*>(image + 0x74533e0u));
+                Phase2Probe<NativeProbe1021> probe{
+                    guard, backend, std::string(bytes, static_cast<std::size_t>(count))};
+                guard.finish_publication(true);
+                auto result = probe.settings_control();
+                if (result == ProbeResult::passed) {
+                    auto lease = guard.acquire();
+                    auto ref = std::filesystem::path(source).parent_path() / "forge_kestrel.zft";
+                    std::ifstream zft(ref, std::ios::binary);
+                    char header[16]{};
+                    if (lease && zft.read(header, 16)) {
+                        std::error_code ec;
+                        const auto size = std::filesystem::file_size(ref, ec);
+                        log_msg(rt.host, VISE_LOG_INFO,
+                                !ec && backend.settings_resource(header, static_cast<std::uint64_t>(size))
+                                    ? "settings ZFT header/version/length match"
+                                    : "settings ZFT mismatch");
+                    }
+                }
+                guard.stop_acquisitions();
+                char msg[128]{};
+                std::snprintf(msg, sizeof msg, "settings control result=%d expected=%d drained=%d",
+                              static_cast<int>(result), static_cast<int>(count),
+                              static_cast<int>(guard.adapter_drained()));
+                log_msg(rt.host, VISE_LOG_INFO, msg);
+            } else {
+                log_msg(rt.host, VISE_LOG_WARN, "settings control unavailable");
+            }
+        } catch (...) {
+            log_msg(rt.host, VISE_LOG_WARN, "settings control failed");
+        }
+    }
+    return false;
+}
+#endif
+
 void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     auto* rt = static_cast<VfsRuntime*>(user);
     if (rt == nullptr) {
         return;
     }
     const uint64_t tick = rt->tick_counter.fetch_add(1u, std::memory_order_relaxed) + 1u;
+
+#ifdef _WIN32
+    if (consume_private_startup_controls(*rt, tick)) {
+        return;
+    }
+#endif
 
     // Retry deferred Layer 1 hook attachment only when loose overrides exist (zero hook overhead when empty).
     // The early-attach watcher owns attachment while it runs; after it stops this keeps retrying
@@ -1050,6 +1210,7 @@ void VISE_CALL on_tick(void* user, double /*dt_seconds*/) {
     if (rt->status_dump_requested.exchange(false, std::memory_order_acq_rel)) {
         log_status_snapshot(*rt);
     }
+    log_streaming_pool_headroom_once(*rt);
     publish_anim_catalog(*rt);
 }
 
@@ -1084,8 +1245,11 @@ bool stop_runtime(std::unique_ptr<VfsRuntime> rt, const vise_host_api_v1* host,
 VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
     std::unique_ptr<VfsRuntime> rt;
     try {
-        if (g_rt != nullptr) {
-            return VISE_ERR_ALREADY_REGISTERED;
+        {
+            std::lock_guard lifetime(lifecycle_mutex);
+            if (g_rt != nullptr) {
+                return VISE_ERR_ALREADY_REGISTERED;
+            }
         }
         vise::Host api(host);
         if (const auto st = api.check(); st != VISE_OK) {
@@ -1146,8 +1310,15 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             return tick_status;
         }
 
-        g_rt = rt.release();
-        start_attach_watcher(*g_rt);
+        {
+            std::lock_guard lifetime(lifecycle_mutex);
+            if (g_rt != nullptr) {
+                (void)stop_runtime(std::move(rt), host);
+                return VISE_ERR_ALREADY_REGISTERED;
+            }
+            g_rt = rt.release();
+            start_attach_watcher(*g_rt);
+        }
         return VISE_OK;
     } catch (...) {
         (void)stop_runtime(std::move(rt), host);
@@ -1157,12 +1328,19 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
 
 VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
     try {
-        if (g_rt == nullptr) {
-            return;
+        std::unique_ptr<VfsRuntime> rt;
+        const vise_host_api_v1* active_host = host;
+        {
+            std::lock_guard lifetime(lifecycle_mutex);
+            if (g_rt == nullptr) {
+                return;
+            }
+            if (active_host == nullptr) {
+                active_host = g_rt->host;
+            }
+            rt.reset(std::exchange(g_rt, nullptr));
         }
-        const vise_host_api_v1* active_host = host != nullptr ? host : g_rt->host;
-        const bool freed = stop_runtime(std::unique_ptr<VfsRuntime>(std::exchange(g_rt, nullptr)),
-                                        active_host, true);
+        const bool freed = stop_runtime(std::move(rt), active_host, true);
         if (freed) {
             log_msg(active_host, VISE_LOG_INFO, "[vise-vfs] unloaded cleanly");
         } else {
@@ -1171,4 +1349,48 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         }
     } catch (...) {
     }
+}
+
+// Private 1.0.2.1 development entry. Independent of the public v1 global
+// resolver barrier. Called under the core startup lease, before script ticks.
+// No override installation, file readback, script callbacks or VISE logging.
+extern "C" VISE_PLUGIN_EXPORT int VISE_CALL
+vise_vfs_private_mount_1021(std::uintptr_t image) noexcept {
+    if (image == 0u) {
+        return 0;
+    }
+    vise_vfs::NativeProbe1021 native(image, nullptr);
+    if (native.publish_control(true) != nullptr) {
+        return 0;
+    }
+    wchar_t opt[2]{};
+    if (GetEnvironmentVariableW(L"VISE_PRIVATE_EARLY_FRAGMENTS", opt, 2) == 1 && opt[0] == L'1') {
+        const bool registered = vise_vfs::register_startup_fragments_1021(image, native.provider());
+        std::fprintf(stderr, "VISE_EARLY_FRAGMENTS complete=%d\n", static_cast<int>(registered));
+    }
+    return 1;
+}
+
+extern "C" VISE_PLUGIN_EXPORT vise_vfs_startup_result VISE_CALL
+vise_vfs_on_filesystem_ready_v1(void) {
+    try {
+        std::lock_guard lifetime(lifecycle_mutex);
+        if (g_rt == nullptr) {
+            return VISE_VFS_NO_RUNTIME;
+        }
+        if (!g_rt->index.has_active_overrides()) {
+            return VISE_VFS_NO_OVERRIDES;
+        }
+        try_install_hook(*g_rt, false);
+        return g_rt->hook.installed() ? VISE_VFS_ACTIVE : VISE_VFS_UNAVAILABLE;
+    } catch (...) {
+        return VISE_VFS_UNAVAILABLE;
+    }
+}
+
+extern "C" VISE_PLUGIN_EXPORT const vise_vfs_startup_api_v1* VISE_CALL
+vise_vfs_query_startup_v1(void) {
+    static const vise_vfs_startup_api_v1 api{
+        sizeof(vise_vfs_startup_api_v1), 1u, &vise_vfs_on_filesystem_ready_v1};
+    return &api;
 }

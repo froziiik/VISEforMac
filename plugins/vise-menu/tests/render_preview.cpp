@@ -117,14 +117,15 @@ std::wstring utf8_to_wide(const std::string& s) {
     return out;
 }
 
-ImFont* load_font(ImGuiIO& io, const char* const* paths, std::size_t count, float px) {
+ImFont* load_font(ImGuiIO& io, const char* const* paths, std::size_t count, float px,
+                  const ImWchar* glyph_ranges = nullptr, bool crisp_title = false) {
     ImFontConfig cfg{};
     cfg.OversampleH = 2;
-    cfg.OversampleV = 1;
-    cfg.PixelSnapH = true;
+    cfg.OversampleV = crisp_title ? 2 : 1;
+    cfg.PixelSnapH = !crisp_title;
     for (std::size_t i = 0; i < count; ++i) {
         if (file_exists(paths[i])) {
-            if (ImFont* f = io.Fonts->AddFontFromFileTTF(paths[i], px, &cfg)) {
+            if (ImFont* f = io.Fonts->AddFontFromFileTTF(paths[i], px, &cfg, glyph_ranges)) {
                 return f;
             }
         }
@@ -502,7 +503,8 @@ int main(int argc, char** argv) {
 
     ImFont* body_font = load_font(io, kBodyFonts, 2, 17.0f);
     ImFont* bold_font = load_font(io, kBoldFonts, 2, 17.0f);
-    ImFont* title_font = load_font(io, kTitleFonts, 3, 30.0f);
+    static constexpr ImWchar kTitleAsciiRanges[] = {0x0020, 0x007E, 0};
+    ImFont* title_font = load_font(io, kTitleFonts, 3, 72.0f, kTitleAsciiRanges, true);
     if (!body_font) {
         body_font = io.Fonts->AddFontDefault();
     }

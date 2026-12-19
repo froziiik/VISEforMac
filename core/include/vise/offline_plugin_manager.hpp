@@ -65,6 +65,7 @@ public:
     };
     Counts counts() const;
     std::size_t loaded_count() const;
+    bool has_vicehook_plugins() const;
     std::vector<std::string> plain_names() const;
     std::vector<std::string> loaded_names() const;
 

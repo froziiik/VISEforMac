@@ -2,6 +2,9 @@
 
 #include <vise.h>
 
+#include <vise/frame_gen_compat.hpp>
+#include <vise/overlay_boot_gate.hpp>
+
 #include <cstdint>
 #include <filesystem>
 #include <string>
@@ -34,7 +37,26 @@ struct CoreConfig {
     vise_log_level_t min_log_level = VISE_LOG_INFO;
     bool enable_luau_watch = true;
     bool enable_plugin_watch = false;
+    // `enable_overlay` or the alias `overlay_enabled`. When false, vise_core
+    // never creates a dummy D3D12 device. vise-menu's own D3D11 window is separate.
     bool enable_overlay = true;
+    // Default true. The DX12/D3D11 dummy device waits until the matched game
+    // image is active and the first script tick has run, then
+    // `overlay_init_delay_ms`. VODKA 0.7.7 + NVIDIA driver 621.x deadlocks in
+    // nvwgf2umx (PipelineMake / PipelineWait) if D3D12CreateDevice runs while
+    // boot shaders are compiling. That window is "D3D12Core loaded + a visible
+    // window", which is exactly when VISE 0.8.0 started probing. VISE 0.7.1
+    // did not. Set false only to restore that early probe.
+    bool overlay_defer_until_ready = true;
+    // Milliseconds after the first script tick before the dummy device probe.
+    // 0 probes on the tick itself. Range [0, 120000].
+    uint32_t overlay_init_delay_ms = overlay_init_delay_default_ms;
+    // `frame_gen_compat` = auto | safe | off. See FrameGenCompatMode.
+    // auto is the default. Frame generation stays enableable when nothing needs
+    // the in-process DX12 overlay (VISE Menu draws on the external D3D11
+    // overlay). A loaded ViceHook overlay plugin keeps the shared hook instead,
+    // so Kerosene does not go invisible on Bogdy or VODKA.
+    FrameGenCompatMode frame_gen_compat = FrameGenCompatMode::automatic;
     // Set false in vise.ini to disable hooking xgameruntime.dll story-save blobs
     // (workaround for runners whose save subsystem rejects external runtime hooks).
     bool enable_save_blob = true;

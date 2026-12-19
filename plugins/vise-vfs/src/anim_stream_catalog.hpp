@@ -425,6 +425,7 @@ struct MoveSignal {
 struct MoveNetworkInfo {
     bool ok = false;
     const char* reason = "mrf: rejected";
+    uint32_t version = 0u;
     uint32_t name_hash = 0u;
     bool has_state_machine = false;
     uint32_t state_count = 0u;
@@ -713,6 +714,7 @@ inline void count_move_states(const uint8_t* data, std::size_t begin, std::size_
     }
 
     MoveNetworkInfo out{};
+    out.version = version;
     out.name_hash = name_hash;
     out.signals.reserve(count_c);
     for (uint32_t i = 0u; i < count_c; ++i) {
@@ -877,6 +879,7 @@ struct AnimCatalogEntry {
     std::string path;
     std::vector<AnimClipRecord> clips;
     bool network_parsed = false;
+    uint32_t version = 0u;
     uint32_t name_hash = 0u;
     bool has_state_machine = false;
     uint32_t state_count = 0u;
@@ -933,6 +936,8 @@ inline void append_catalog_entry_json(std::string& out, const AnimCatalogEntry& 
     out += ",\"path\":";
     append_json_string(out, entry.path);
     if (entry.file_type_id == kNetworkDefFileTypeId && entry.network_parsed) {
+        out += ",\"version\":";
+        out += std::to_string(entry.version);
         out += ",\"name_hash\":";
         out += std::to_string(entry.name_hash);
         out += ",\"signal_count\":";
@@ -1057,6 +1062,7 @@ public:
                 const MoveNetworkInfo parsed = parse_move_network(file.bytes.data(), file.bytes.size());
                 if (parsed.ok) {
                     item.network_parsed = true;
+                    item.version = parsed.version;
                     item.name_hash = parsed.name_hash;
                     item.has_state_machine = parsed.has_state_machine;
                     item.state_count = parsed.state_count;

@@ -1,5 +1,6 @@
 #pragma once
 
+#include "addon_index.hpp"
 #include "anim_player.hpp"
 #include "custom_anim_catalog.hpp"
 #include "criminal_profile.hpp"
@@ -30,6 +31,7 @@
 #include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
 #include "vehicle_spawn_timing.hpp"
+#include "vehicle_tracker_logic.hpp"
 #include "vehicle_handling.hpp"
 #include "hover_preview.hpp"
 #include "wardrobe_catalog_data.hpp"
@@ -53,9 +55,9 @@
 
 namespace vise_menu {
 
-// Vehicle Cannon launch pose. Spawn is always in front of the ped along the
-// gameplay-camera yaw, never on the camera ray between an over-the-shoulder
-// camera and the ped's back.
+// Vehicle Cannon launch pose. Spawn sits ahead of the ped along the camera
+// yaw. A ray hit pulls the shell back so it does not embed in a wall, and a
+// blocked muzzle lifts it instead of stacking hulls on Jason.
 struct VehicleCannonLaunch {
     vise::Vec3 spawn_pos{};
     vise::Vec3 launch_dir{};
@@ -63,10 +65,14 @@ struct VehicleCannonLaunch {
 };
 
 [[nodiscard]] inline VehicleCannonLaunch compute_vehicle_cannon_launch(
-    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad) noexcept {
-    constexpr float kAheadOfPed = 8.0f;
-    constexpr float kPastPedOnCamRay = 7.5f;
-    constexpr float kLift = 0.6f;
+    vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad,
+    float obstacle_dist = -1.0f) noexcept {
+    constexpr float kAheadOfPed = 14.0f;
+    constexpr float kPastPedOnCamRay = 12.0f;
+    constexpr float kLift = 1.35f;
+    constexpr float kHullClear = 4.5f;
+    constexpr float kMinAhead = 6.0f;
+    constexpr float kClearanceLift = 3.5f;
 
     const float yaw = std::isfinite(cam_rot_rad.z) ? cam_rot_rad.z : 0.0f;
     const float hx = -std::sin(yaw);
@@ -121,6 +127,45 @@ struct VehicleCannonLaunch {
     }
     out.launch_dir = aim;
     out.heading_rad = std::atan2(-hx, hy);
+
+    // obstacle_dist is metres from the camera along the aim. Pull the spawn
+    // back to hull-clear of that hit. If that point is still on the ped, lift
+    // over them and clip XY so the shell stays in front of the wall.
+    if (std::isfinite(obstacle_dist) && obstacle_dist > 1.0f) {
+        const float safe_along = std::max(0.75f, obstacle_dist - kHullClear);
+        const auto along_from_cam = [&](vise::Vec3 p) noexcept {
+            return (p.x - cam_pos.x) * aim.x +
+                   (p.y - cam_pos.y) * aim.y +
+                   (p.z - cam_pos.z) * aim.z;
+        };
+        if (along_from_cam(out.spawn_pos) > safe_along) {
+            const vise::Vec3 pulled{
+                cam_pos.x + aim.x * safe_along,
+                cam_pos.y + aim.y * safe_along,
+                cam_pos.z + aim.z * safe_along,
+            };
+            const float pulled_ahead =
+                (pulled.x - ped_pos.x) * hx + (pulled.y - ped_pos.y) * hy;
+            if (pulled_ahead >= kMinAhead) {
+                out.spawn_pos = pulled;
+            } else {
+                const vise::Vec3 high{
+                    ped_pos.x + hx * kMinAhead,
+                    ped_pos.y + hy * kMinAhead,
+                    ped_pos.z + kClearanceLift,
+                };
+                if (along_from_cam(high) > safe_along) {
+                    out.spawn_pos = {
+                        cam_pos.x + aim.x * safe_along,
+                        cam_pos.y + aim.y * safe_along,
+                        high.z,
+                    };
+                } else {
+                    out.spawn_pos = high;
+                }
+            }
+        }
+    }
     return out;
 }
 
@@ -785,6 +830,7 @@ private:
     struct VehicleState {
         bool spawn_inside = true;
         bool unlock_on_spawn = true;
+        bool remove_trackers_on_spawn = false;
         bool delete_previous_spawn = true;
         bool spawn_upgraded = false;
         bool spawn_godmode = false;
@@ -989,6 +1035,7 @@ private:
     };
 
     struct AsyncVehicleSpawn {
+        std::optional<bool> addon_seat;
         SpawnPhase phase = SpawnPhase::Idle;
         std::string model_name;
         std::string display_name;
@@ -1003,7 +1050,7 @@ private:
         bool waiting_for_task_token = false;
         std::optional<VehiclePreset> preset_to_apply;
         uint32_t factory_preset = 0u;
-        int factory_preset_wait_ticks = 0;
+        int modkit_wait_ticks = 0;
         std::optional<GarageRestore> garage;
     };
 
@@ -1180,20 +1227,22 @@ private:
     enum class CannonVehiclePhase {
         Idle,
         WaitingModel,
+        WaitingTask,
         WaitingSettle,
-        WaitingPoolResult,
     };
 
+    // The async task holder is cannon_spawn_task_, not a field here.
+    // `pending = {}` would drop a pinned holder without unpinning it.
     struct AsyncCannonVehicle {
         CannonVehiclePhase phase = CannonVehiclePhase::Idle;
         uint64_t model_hash = 0u;
         vise::Vec3 spawn_pos{};
         vise::Vec3 launch_dir{};
         float spawn_heading = 0.0f;
-        scarlett::VehiclePoolSnapshot pool_before{};
+        vise::NativeHandle vehicle{};
+        bool made_room = false;
         double elapsed_sec = 0.0;
-        double poll_timer_sec = 0.0;
-        double settle_sec = 0.0;
+        double retry_sec = 0.0;
     };
 
     struct QueuedCannonShot {
@@ -1205,7 +1254,6 @@ private:
     struct CannonImpulse {
         vise::NativeHandle veh{};
         vise::Vec3 velocity{};
-        float heading_rad = 0.0f;
         int ticks_left = 0;
     };
 
@@ -1280,6 +1328,7 @@ private:
     void configure_bodyguard(vise::NativeHandle player_ped, vise::NativeHandle guard_ped);
     void advance_bodyguard_spawn(vise::NativeHandle ped, double dt);
     void advance_vehicle_spawn(vise::NativeHandle ped, double dt);
+    void advance_tracker_strip_jobs(double dt);
     void advance_weapon_acquire(vise::NativeHandle ped, double dt);
     [[nodiscard]] bool release_pending_weapon();
     void park_live_async_tasks() noexcept;
@@ -1336,7 +1385,8 @@ private:
     void begin_vehicle_spawn_by_hash(uint64_t model_hash, const std::string& model_name,
                                      const std::string& display_name,
                                      std::optional<VehiclePreset> preset = std::nullopt,
-                                     bool spawn_beside = false, uint32_t factory_preset = 0u);
+                                     bool spawn_beside = false, uint32_t factory_preset = 0u,
+                                     std::optional<bool> addon_seat = std::nullopt);
     void begin_weapon_acquire(vise::NativeHandle ped, uint32_t weapon_key,
                               const std::string& display_name, uint32_t ammo_qty);
     void begin_weapon_kit(vise::NativeHandle ped, std::size_t kit_index);
@@ -1383,6 +1433,8 @@ private:
     MenuPage build_vehicle_handling_page();
     MenuPage build_garage_page(const std::string& menu_id);
     MenuPage build_prop_sets_page(const std::string& menu_id);
+    void ensure_installed_addons_loaded();
+    void reload_installed_addons();
     MenuPage build_vehicle_spawner_page();
     MenuPage build_vehicle_versions_page(const std::string& id);
     MenuPage build_vehicle_favorites_page();
@@ -1408,6 +1460,7 @@ private:
     MenuPage build_self_animations_page();
     MenuPage build_self_anim_custom_page();
     MenuPage build_self_anim_zcd_page(const std::string& menu_id);
+    void append_streamed_pack_controls(MenuPage& page);
     MenuPage build_self_anim_favorites_page();
     MenuPage build_self_anim_all_page();
     MenuPage build_self_anim_category_page(const std::string& category_id);
@@ -1427,7 +1480,7 @@ private:
     void advance_story_flow_status();
     [[nodiscard]] bool story_flow_pending() const;
     void add_save_protection_rows(MenuPage& page);
-    void advance_save_protection(vise::NativeHandle ped);
+    void advance_save_protection(vise::NativeHandle ped, double dt_sec);
     [[nodiscard]] bool model_change_blocked_by_save() const;
     MenuPage build_world_missions_list_page(bool verified_only);
     MenuPage build_mission_detail_page(std::size_t mission_idx);
@@ -1584,6 +1637,9 @@ private:
     vise::Vec3 last_pre_swap_pos_{};
     float last_pre_swap_hdg_ = 0.0f;
     VehicleSearchFilter vehicle_search_{};
+    // Vehicle Forge index. Read on the overlay thread; Refresh reloads it.
+    std::vector<forge_index::AddonPackage> installed_addons_;
+    bool installed_addons_loaded_ = false;
     std::string last_spawned_model_;
     std::vector<uint32_t> cached_weather_hashes_;
     uint32_t cached_protagonist_hash_ = 0u;
@@ -1678,6 +1734,8 @@ private:
     double super_jump_cooldown_ = 0.0;
     float prev_ped_vel_z_ = 0.0f;
     double special_ammo_cooldown_ = 0.0;
+    // Vehicle Cannon only. Other fun guns keep special_ammo_cooldown_.
+    double cannon_shot_cooldown_sec_ = 0.0;
     double veh_repair_timer_ = 0.0;
     double veh_flip_timer_ = 0.0;
     double veh_burnout_timer_ = 0.0;
@@ -1727,6 +1785,7 @@ private:
     bool freecam_lock_has_tid_ = false;
     int32_t freecam_lock_tid_ = 0;
     TrainerPerfProfiler perf_profiler_{};
+    double last_fps_native_sample_sec_ = -1.0;
 
     int32_t fp_cam_handle_ = -1;
     bool prev_first_person_ = false;
@@ -1748,6 +1807,10 @@ private:
     double next_law_pursuers_poll_ = 0.0;
 
     AsyncVehicleSpawn pending_spawn_{};
+    tracker_logic::TrackerStripQueue tracker_strip_queue_{};
+    vise::NativeHandle addon_handle_{};
+    uint64_t addon_hash_{};
+    double addon_delete_until_{};
     scarlett::AsyncEntityTask vehicle_spawn_task_{};
     AsyncWeaponAcquire pending_weapon_{};
     std::deque<QueuedWeaponAcquire> pending_weapon_kit_queue_;
@@ -1779,6 +1842,8 @@ private:
         std::chrono::steady_clock::now().time_since_epoch().count())};
     uint32_t live_dressed_protag_ = 0u;
     AsyncCannonVehicle pending_cannon_veh_{};
+    // Separate from pending_cannon_veh_ so clearing the shot cannot leak a pin.
+    scarlett::AsyncEntityTask cannon_spawn_task_{};
     QueuedCannonShot queued_cannon_shot_{};
     std::vector<CannonImpulse> cannon_impulses_;
     uint64_t cannon_preloaded_model_ = 0u;
@@ -1788,6 +1853,7 @@ private:
     SaveProtection save_protection_{};
     bool save_protection_enabled_ = true;
     SaveWarning save_warning_ = SaveWarning::none;
+    SaveWarningBannerClock save_warning_banner_{};
     uint32_t watched_story_node_ = 0;
     bool watched_story_is_pass_ = false;
     std::chrono::steady_clock::time_point next_story_active_poll_{};

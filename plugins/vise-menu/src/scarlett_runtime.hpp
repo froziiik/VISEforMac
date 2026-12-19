@@ -137,6 +137,17 @@ struct VehiclePoolSnapshot {
     std::vector<uint32_t> states;
 };
 
+// Counts raw vehicle-pool walks (snapshot, spawned-vehicle diff, nearby scan).
+// Vehicle Cannon must not touch this. Tests reset it to catch a regression.
+[[nodiscard]] inline std::uint64_t& vehicle_pool_scan_count() noexcept {
+    static std::uint64_t count = 0u;
+    return count;
+}
+
+inline void note_vehicle_pool_scan() noexcept {
+    ++vehicle_pool_scan_count();
+}
+
 [[nodiscard]] bool vehicle_spawner_ready() noexcept;
 [[nodiscard]] bool snapshot_vehicle_pool(VehiclePoolSnapshot& out) noexcept;
 
@@ -157,10 +168,15 @@ struct VehiclePoolSnapshot {
                                        vise::NativeHandle& out_vehicle) noexcept;
 
 // Finds the closest empty vehicle within max_distance meters of player_pos.
+// The raw pool can omit a Vehicle Forge add-on, so `tracked` (the last add-on
+// spawn, model `tracked_model`) is considered before the pool walk. Pass a
+// default handle and 0 to ignore it. The pool walk itself is unchanged.
 [[nodiscard]] bool find_nearest_empty_vehicle(const natives::Invoker& inv,
                                               vise::Vec3 player_pos,
                                               float max_distance,
-                                              vise::NativeHandle& out_vehicle) noexcept;
+                                              vise::NativeHandle& out_vehicle,
+                                              vise::NativeHandle tracked = {},
+                                              uint64_t tracked_model = 0u) noexcept;
 
 // SEH-guarded walk of g_RawVehiclePool (0x0ABBE8C8) returning vehicles within max_distance
 // meters of center (excluding exclude_vehicle). Offline-safe (returns empty when image not mapped).
@@ -180,6 +196,19 @@ struct VehiclePoolSnapshot {
 // Unlocks doors (lock state = 1) and clears hotwire state flags on a vehicle.
 void unlock_and_clear_hotwire(const natives::Invoker& inv,
                               vise::NativeHandle vehicle) noexcept;
+
+// Probes TRACKER slot (native + CVehicleModComponent) and installed mod list, then strips
+// any detected tracker items, all 5 verified tracker tier hashes, and the TRACKER slot hash
+// via VEHICLE::_REMOVE_MOD_ITEM_FROM_VEHICLE (0xBAF45734DD937C4E).
+// Returns the count of distinct tracker hashes detected before removal (0 if none detected).
+int remove_vehicle_trackers(const natives::Invoker& inv,
+                            vise::NativeHandle vehicle,
+                            uint32_t* out_detected_hash = nullptr) noexcept;
+
+// Clears vehicle theft/wanted/alarm flags and marks the vehicle as player-owned using the
+// gentle 1.0.2.1 ownership & alarm natives (without disabling global law/crime response).
+void clear_vehicle_theft_and_alarm_state(const natives::Invoker& inv,
+                                         vise::NativeHandle vehicle) noexcept;
 
 // ---------------------------------------------------------------------------
 // Single-Weapon Inventory Acquisition (GTA VI 1.0.2.1 inventory transaction)
@@ -318,6 +347,23 @@ inline constexpr uint32_t kTrackerTier2Hash    = 0x3A402C7Eu; // binary-verified
 inline constexpr uint32_t kAdvancedTrackerHash = 0xBCD8A25Fu; // joaat32("ADVANCED_TRACKER")
 inline constexpr uint32_t kTrackerTier4Hash    = 0x2147F71Cu; // binary-verified TRACKER tier 4
 inline constexpr uint32_t kMilitaryTrackerHash = 0x6CFDDD3Eu; // joaat32("MILITARY_TRACKER")
+
+inline constexpr std::array<uint32_t, 5> kTrackerModHashes = {
+    kBasicTrackerHash,
+    kTrackerTier2Hash,
+    kAdvancedTrackerHash,
+    kTrackerTier4Hash,
+    kMilitaryTrackerHash,
+};
+
+[[nodiscard]] constexpr bool is_tracker_mod_hash(uint32_t hash) noexcept {
+    for (const uint32_t tracker : kTrackerModHashes) {
+        if (hash == tracker) {
+            return true;
+        }
+    }
+    return false;
+}
 
 struct VerifiedModPart {
     uint32_t hash;

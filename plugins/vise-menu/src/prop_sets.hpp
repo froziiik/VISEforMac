@@ -28,6 +28,10 @@ struct PropSet {
     std::vector<PropPlacement> props;
 };
 
+// Saved layouts stay at the original 64-entry cap. The shared file and node
+// budgets grew for the 256-slot garage; prop sets did not.
+inline constexpr std::size_t kMaxPropSets = 64;
+
 class PropSetStore : public saved_entities::Store<PropSet> {
 public:
     PropSetStore();

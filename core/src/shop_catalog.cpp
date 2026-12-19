@@ -18,6 +18,8 @@ bool item_matches_filter(uint32_t filter_mask_match, uint32_t filter_tag_mask) n
 
 bool hash_present_in(const uint32_t* hashes, std::size_t count, uint32_t target) noexcept
 {
+    if (hashes == nullptr || count == 0u)
+        return false;
     for (std::size_t i = 0u; i < count; ++i) {
         if (hashes[i] == target) {
             return true;
@@ -82,7 +84,12 @@ ShopCatalogManager::ShopCatalogManager() noexcept
     api_table_.clear_owner = &ShopCatalogManager::api_clear_owner;
     api_table_.is_available = &ShopCatalogManager::api_is_available;
     api_table_.get_observed_count = &ShopCatalogManager::api_get_observed_count;
+    api_table_.observed_collections = &ShopCatalogManager::api_observed_collections;
 }
+
+static_assert(VISE_SHOP_OBSERVED_FILTER_BYTES == kItemDbFilterBytesSize);
+static_assert(VISE_SHOP_OBSERVED_MAX == ShopCatalogManager::max_observed_collections);
+static_assert(VISE_SHOP_OBSERVED_SAMPLE_MAX == ShopCatalogManager::max_sample_hashes);
 
 ShopCatalogManager::~ShopCatalogManager() noexcept = default;
 
@@ -308,19 +315,98 @@ bool ShopCatalogManager::is_force_unlocked(uint32_t item_hash) const noexcept
     return false;
 }
 
-int32_t ShopCatalogManager::get_price_override(uint32_t item_hash) const noexcept
+bool ShopCatalogManager::lookup_price_override(uint32_t item_hash, int32_t& out_price) const noexcept
 {
     if (item_hash == 0u) {
-        return -1;
+        return false;
     }
 
     std::lock_guard<std::mutex> lock(mutex_);
     for (auto it = items_.rbegin(); it != items_.rend(); ++it) {
         if (it->item_hash == item_hash && it->price_override >= 0) {
-            return it->price_override;
+            out_price = it->price_override;
+            return true;
         }
     }
-    return -1;
+    return false;
+}
+
+int32_t ShopCatalogManager::get_price_override(uint32_t item_hash) const noexcept
+{
+    int32_t price = -1;
+    if (!lookup_price_override(item_hash, price)) {
+        return -1;
+    }
+    return price;
+}
+
+namespace {
+
+void write_observed_record(vise_shop_observed_collection_v1& dst,
+                           const ObservedShopCollection& src) noexcept
+{
+    dst.collection_id = src.slot_index;
+    dst.filter_hash = src.filter_tag_mask;
+    dst.item_count = src.stock_count;
+    dst.sample_count = src.sample_count;
+    dst.reserved0 = 0u;
+    dst.sequence = src.sequence;
+    std::memcpy(dst.filter_bytes, src.filter_bytes.data(), sizeof(dst.filter_bytes));
+    std::memcpy(dst.sample_hashes, src.sample_hashes.data(), sizeof(dst.sample_hashes));
+}
+
+} // namespace
+
+vise_status_t ShopCatalogManager::copy_observed_collections(
+    vise_shop_observed_collection_v1* out,
+    uint32_t cap,
+    uint32_t* out_count) const noexcept
+{
+    if (out_count == nullptr) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    if (cap > 0u && out == nullptr) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    if (cap == 0u) {
+        *out_count = 0u;
+        return VISE_OK;
+    }
+
+    const uint32_t limit = cap < static_cast<uint32_t>(max_observed_collections)
+                               ? cap
+                               : static_cast<uint32_t>(max_observed_collections);
+    std::array<ObservedShopCollection, max_observed_collections> local{};
+    std::size_t copied = 0u;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (observed_count_ == 0u) {
+            *out_count = 0u;
+            return VISE_OK;
+        }
+        const std::size_t available = observed_count_;
+        copied = static_cast<std::size_t>(limit) < available ? static_cast<std::size_t>(limit)
+                                                             : available;
+        const std::size_t skip = available - copied;
+        const std::size_t oldest =
+            (observed_count_ == max_observed_collections) ? observed_head_ : 0u;
+        for (std::size_t i = 0u; i < copied; ++i) {
+            const std::size_t pos = (oldest + skip + i) % max_observed_collections;
+            local[i] = observed_[pos];
+        }
+    }
+
+    const auto record_size = static_cast<uint32_t>(sizeof(vise_shop_observed_collection_v1));
+    for (std::size_t i = 0u; i < copied; ++i) {
+        if (out[i].size < record_size) {
+            return VISE_ERR_ABI_MISMATCH;
+        }
+    }
+    for (std::size_t i = 0u; i < copied; ++i) {
+        write_observed_record(out[i], local[i]);
+    }
+    *out_count = static_cast<uint32_t>(copied);
+    return VISE_OK;
 }
 
 void ShopCatalogManager::record_observed_collection(std::size_t slot_index,
@@ -494,6 +580,18 @@ uint32_t VISE_CALL ShopCatalogManager::api_get_observed_count(void* ctx) noexcep
         return 0u;
     }
     return static_cast<uint32_t>(static_cast<ShopCatalogManager*>(ctx)->observed_count());
+}
+
+vise_status_t VISE_CALL ShopCatalogManager::api_observed_collections(
+    void* ctx,
+    vise_shop_observed_collection_v1* out,
+    uint32_t cap,
+    uint32_t* out_count) noexcept
+{
+    if (ctx == nullptr) {
+        return VISE_ERR_INVALID_ARG;
+    }
+    return static_cast<const ShopCatalogManager*>(ctx)->copy_observed_collections(out, cap, out_count);
 }
 
 } // namespace vise::core

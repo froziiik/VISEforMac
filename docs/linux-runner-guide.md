@@ -27,10 +27,13 @@ VISE is MIT-licensed and never patches or redistributes runner binaries or title
 ```text
 LD_PRELOAD=./libvise_core.so ./xmem ...
   └─ ld-linux-x86-64.so.2 runs vise_linux_preload_init() constructor
+       ├─ Stays single-threaded (PengVIn calls unshare before it creates threads)
+       ├─ Starts the worker after unshare() returns 0, or on the first pthread_create
+       │    (VISE_LINUX_EAGER_WORKER=1 or VISE_LINUX_EAGER_INIT=1 spawns it here instead)
        ├─ Resolves VISE root directory (VISE_ROOT_DIR or dladdr() directory of libvise_core.so)
        ├─ Opens <root>/vise.log and parses optional <root>/vise.ini
        ├─ Loads <root>/profiles/*.json (build profiles + natives*.json catalogs)
-       └─ Spawns background bootstrap thread:
+       └─ Worker thread:
             ├─ Polls /proc/self/maps until target PE64 image matches
             │    (SizeOfImage, COFF TimeDateStamp, executable code region, script_tick prologue)
             ├─ Verifies named native RVAs and discovers all 6,829 .pdata natives
@@ -59,6 +62,7 @@ The archive `VISE-Linux-Runner-Bundle-0.5.0-linux-x64.tar.gz` extracts to one di
 ```text
 VISE-Linux-Runner-Bundle-0.5.0-linux-x64/
 |-- Install-VISE.sh
+|-- README-LINUX.txt
 |-- libvise_core.so
 |-- vise.ini
 |-- vise-bundle.json
@@ -101,6 +105,8 @@ VISE-Linux-Runner-Bundle-0.5.0-linux-x64/
 ```
 
 The packager includes `plugins/libvise-luau.so` by default, `plugins/.disabled/hello.so` if built and enabled for packaging, and `licenses/Luau.txt` if found in the Luau build dependency. The `ui_kit_examples/` directory is included when it contains PNGs. The runtime creates `vise.log` after launch.
+
+`README-LINUX.txt` is the short warning that ships in the tarball. `libvise_core.so` and `plugins/libvise-luau.so` are an `LD_PRELOAD` runtime. They are not PengVIn launcher plugins. Importing either `.so` in the PengVIn launcher plugin UI uses a different ABI and reports `Built for an old PengVIn`. Install with `./Install-VISE.sh`, then start the runner with the generated `run-with-vise.sh` (that script is not inside the tarball; the installer writes it next to the runner).
 
 ## 3. Building on Linux
 
@@ -200,18 +206,29 @@ If your PengVIn build produces a native Linux x86_64 ELF binary (`pengvin` or `p
    cd VISE-Linux-Runner-Bundle-0.5.0-linux-x64
    ./Install-VISE.sh --install /path/to/PengVIn
    ./Install-VISE.sh --doctor /path/to/PengVIn
+   ./Install-VISE.sh --pengvin /path/to/PengVIn
    ```
 
-2. Launch with an absolute `LD_PRELOAD` path pointing to `libvise_core.so`:
+   `--game-dir` and `--runner-dir` are aliases of `--target`.
+
+2. Launch with the generated wrapper, or with an absolute `LD_PRELOAD` path pointing to `libvise_core.so`:
 
    ```bash
    cd /path/to/PengVIn
-   LD_PRELOAD="$PWD/libvise_core.so" ./pengvin
+   ./run-with-vise.sh
+   # same attach, written out:
+   LD_PRELOAD="$PWD/libvise_core.so" VISE_ROOT_DIR="$PWD" ./pengvin
    ```
 
-   If a wrapper script spawns helper utilities before exec'ing the native runner, set `LD_PRELOAD` only on the final `exec` line (or export `VISE_LINUX_DISABLE=1` for helper subshells).
+   PengVIn calls `unshare(CLONE_NEWUSER | CLONE_NEWNET)` before it creates any thread. `libvise_core.so` does not spawn its worker from the constructor, so that `unshare` still sees a single-threaded process. The worker starts after `unshare` returns 0, or on the runner's first `pthread_create` when the process never calls `unshare`. No extra environment variable is required for that deferral. A process whose name contains `pengvin` (`pengvin`, `pengvin-linux`) takes the same path. Shells, `bwrap`, `steam-runtime`, and the PengVIn launcher GUI stay dormant even when they inherit `LD_PRELOAD`. `run-with-vise.sh` also exports `VISE_LINUX_TARGET_COMM` set to the runner basename, so a helper whose name is not that binary does not start the worker. After `fork`, the child only forwards `unshare` and `pthread_create` until `exec` loads a fresh image. `exec` of `bwrap`, `sh`, or `steam-runtime` loads the library again and applies the same helper rule. Set `VISE_LINUX_EAGER_WORKER=1` (or `VISE_LINUX_EAGER_INIT=1`) only if you need the historical constructor spawn on the game process itself.
 
-> **Auto-detection tip:** `Install-VISE.sh` and `vise-manage.sh` automatically scan `~/PengVIn`, `~/Games/PengVIn`, `~/opt/`, `~/.local/share/`, and `/opt/` when `--target` is omitted. Set `PENGVIN_DIR=/path/to/PengVIn` (or `VISE_LINUX_RUNNERS_DIR`) to point directly at a custom location.
+   Steam launch options, when the shortcut already starts `pengvin`:
+
+   ```text
+   LD_PRELOAD="/absolute/path/to/PengVIn/libvise_core.so" VISE_ROOT_DIR="/absolute/path/to/PengVIn" VISE_LINUX_TARGET_COMM="pengvin" %command%
+   ```
+
+> **Auto-detection tip:** `Install-VISE.sh` and `vise-manage.sh` scan `~/pengvin`, `~/PengVIn`, `~/Games/PengVIn`, `~/opt/`, `~/.local/share/pengvin`, `launcher/versions/<version>/bin`, `nightly/`, and `/opt/` when `--target` is omitted. Set `PENGVIN_DIR=/path/to/PengVIn` (or `VISE_LINUX_RUNNERS_DIR`) to point directly at a custom location.
 
 ### Native Linux or SteamOS runner (`xmem` / Linux Vesper)
 
@@ -273,7 +290,10 @@ Pass `--dry-run` to `install` to preview file changes. After launch, inspect `vi
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `VISE_ROOT_DIR` | Directory of `libvise_core.so` (via `dladdr`) | Root directory for `vise.ini`, `vise.log`, `profiles/`, `plugins/`, and `scripts/` |
-| `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to keep `libvise_core.so` dormant (useful when wrapping shell launchers that spawn helper processes before `xmem`) |
+| `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to keep `libvise_core.so` dormant (useful when wrapping shell launchers that spawn helper processes before `xmem`). `unshare` / `pthread_create` do not start the worker while this is set |
+| `VISE_LINUX_EAGER_WORKER` | unset | Set to `1` to spawn the worker inside the constructor. `VISE_LINUX_EAGER_INIT=1` is the same switch. Use this for a single-threaded host that never calls `unshare` or `pthread_create` |
+| `VISE_LINUX_DEFER_WORKER` | deferred already | Set to `1` to force the deferred worker (also `VISE_LINUX_DEFER_UNSHARE=1`). The constructor already defers unless an eager switch above is set |
+| `VISE_LINUX_TARGET_COMM` | unset (no allow-list) | Comma-separated basenames. `run-with-vise.sh` sets this to the runner name. A helper that inherits `LD_PRELOAD` stays dormant when its name is not in the list. `pengvin` also matches `pengvin-linux`. An empty value does not filter |
 | `VISE_LINUX_SKIP_TLS_CHECK` | unset (`0`) | Set to `1` to bypass the `ARCH_GET_GS` / TEB `[gs:0x58][0]+0x1454` script-thread probe on experimental runners with custom TLS layouts |
 | `PENGVIN_DIR` | unset | Explicit PengVIn directory used by `Install-VISE.sh` and `vise-manage` when `--target` is omitted |
 | `VISE_LINUX_RUNNERS_DIR` | unset | Extra directory (or `:`-separated list) searched by `Install-VISE.sh` and `vise-manage` for Linux/PengVIn runners |

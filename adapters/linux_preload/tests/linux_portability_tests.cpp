@@ -1,6 +1,7 @@
 #include "linux_frame_tick.hpp"
 #include "linux_inline_hook.hpp"
 #include "linux_pdata_scanner.hpp"
+#include "linux_worker_boot.hpp"
 #include "proc_maps_parser.hpp"
 
 #include <vise/profile.hpp>
@@ -1611,6 +1612,143 @@ void test_frame_tick_once_per_frame()
     EXPECT(st.frame_known && st.last_frame == 0xFFFFFFFFu);
 }
 
+vise::linux_preload::PreloadBoot boot_of(bool disable,
+                                         bool eager_init,
+                                         bool eager_worker,
+                                         bool defer_worker,
+                                         bool defer_unshare,
+                                         bool pengvin,
+                                         bool helper = false,
+                                         bool comm_mismatch = false)
+{
+    vise::linux_preload::PreloadBootInput in;
+    in.disable = disable;
+    in.eager_init = eager_init;
+    in.eager_worker = eager_worker;
+    in.defer_worker = defer_worker;
+    in.defer_unshare = defer_unshare;
+    in.process_is_pengvin = pengvin;
+    in.process_is_helper = helper;
+    in.target_comm_mismatch = comm_mismatch;
+    return vise::linux_preload::decide_preload_boot(in);
+}
+
+void test_deferred_worker_boot_policy()
+{
+    using vise::linux_preload::DeferredWorkerGate;
+    using vise::linux_preload::PreloadBoot;
+    using vise::linux_preload::comm_list_allows;
+    using vise::linux_preload::comm_token_matches;
+    using vise::linux_preload::env_flag_one;
+    using vise::linux_preload::name_has_pengvin;
+    using vise::linux_preload::name_is_preload_helper;
+    using vise::linux_preload::path_basename;
+    using vise::linux_preload::unshare_triggers_deferred_worker;
+
+    EXPECT(env_flag_one("1"));
+    EXPECT(!env_flag_one(nullptr));
+    EXPECT(!env_flag_one(""));
+    EXPECT(!env_flag_one("0"));
+    EXPECT(!env_flag_one("12"));
+    EXPECT(!env_flag_one("true"));
+
+    EXPECT(name_has_pengvin("pengvin"));
+    EXPECT(name_has_pengvin("pengvin-linux"));
+    EXPECT(name_has_pengvin("PengVIn"));
+    EXPECT(name_has_pengvin("notpengvin"));
+    EXPECT(!name_has_pengvin("pengvi"));
+    EXPECT(!name_has_pengvin("xmem"));
+    EXPECT(!name_has_pengvin(""));
+
+    EXPECT(path_basename("pengvin") == "pengvin");
+    EXPECT(path_basename("/opt/PengVIn/pengvin") == "pengvin");
+    EXPECT(path_basename("/home/pengvin/bin/xmem") == "xmem");
+    EXPECT(path_basename("C:\\Games\\pengvin.exe") == "pengvin.exe");
+    EXPECT(!name_has_pengvin(path_basename("/home/pengvin/bin/xmem")));
+    EXPECT(name_has_pengvin(path_basename("/opt/PengVIn/target/release/pengvin")));
+    EXPECT(name_has_pengvin(path_basename("C:\\Games\\pengvin.exe")));
+
+    EXPECT(boot_of(true, false, false, false, false, false) == PreloadBoot::Disabled);
+    EXPECT(boot_of(true, true, true, true, true, true) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, true, false, false, false, false) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, true, false, false, false) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, true, false, true, true, true) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, true, true, false, true) == PreloadBoot::Eager);
+    EXPECT(boot_of(false, false, false, false, false, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, true, false, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, false, true, false) == PreloadBoot::Deferred);
+    EXPECT(boot_of(false, false, false, false, false, true) == PreloadBoot::Deferred);
+    // Inherited LD_PRELOAD must stay dormant in bwrap/sh even if a wrapper
+    // exported an eager switch, and a comm allow-list beats eager too.
+    EXPECT(boot_of(false, true, true, false, false, true, true, false) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, true, false, false, false, false, false, true) == PreloadBoot::Disabled);
+    EXPECT(boot_of(false, false, false, false, false, true, true, false) == PreloadBoot::Disabled);
+
+    EXPECT(name_is_preload_helper("bwrap"));
+    EXPECT(name_is_preload_helper("BASH"));
+    EXPECT(name_is_preload_helper("sh"));
+    EXPECT(name_is_preload_helper("pengvin-launcher"));
+    EXPECT(name_is_preload_helper("ld-linux-x86-64.so.2"));
+    EXPECT(name_is_preload_helper("steam-runtime-sniper"));
+    EXPECT(!name_is_preload_helper("pengvin"));
+    EXPECT(!name_is_preload_helper("pengvin-linux"));
+    EXPECT(!name_is_preload_helper("xmem"));
+    EXPECT(!name_is_preload_helper("shutdown"));
+
+    EXPECT(comm_list_allows("", "pengvin"));
+    EXPECT(comm_list_allows("pengvin", "pengvin-linux"));
+    EXPECT(comm_list_allows("pengvin, xmem", "Xmem"));
+    EXPECT(comm_token_matches(" pengvin ", "PengVIn"));
+    EXPECT(!comm_list_allows("sh", "shutdown"));
+    EXPECT(!comm_list_allows("pengvin", "xmem"));
+
+    EXPECT(!unshare_triggers_deferred_worker(-1));
+    EXPECT(!unshare_triggers_deferred_worker(1));
+    EXPECT(unshare_triggers_deferred_worker(0));
+
+    DeferredWorkerGate gate;
+    EXPECT(!gate.pending());
+    EXPECT(!gate.in_bootstrap());
+    EXPECT(!gate.try_claim());
+    gate.arm();
+    EXPECT(gate.pending());
+    gate.enter_bootstrap();
+    EXPECT(gate.in_bootstrap());
+    EXPECT(!gate.try_claim());
+    EXPECT(gate.pending());
+    gate.leave_bootstrap();
+    EXPECT(!gate.in_bootstrap());
+    EXPECT(gate.try_claim());
+    EXPECT(!gate.pending());
+    EXPECT(!gate.try_claim());
+
+    gate.arm();
+    gate.disarm();
+    EXPECT(!gate.pending());
+    EXPECT(!gate.try_claim());
+
+    // A failed unshare must not claim the gate. The successful one claims it once,
+    // so the later pthread_create interposer does not start a second worker.
+    DeferredWorkerGate unshare_gate;
+    unshare_gate.arm();
+    if (unshare_triggers_deferred_worker(-1))
+        EXPECT(unshare_gate.try_claim());
+    EXPECT(unshare_gate.pending());
+    EXPECT(unshare_gate.try_claim());
+    EXPECT(!unshare_gate.pending());
+    EXPECT(!unshare_gate.try_claim());
+
+    DeferredWorkerGate depth_gate;
+    depth_gate.leave_bootstrap();
+    EXPECT(!depth_gate.in_bootstrap());
+    depth_gate.enter_bootstrap();
+    depth_gate.enter_bootstrap();
+    depth_gate.leave_bootstrap();
+    EXPECT(depth_gate.in_bootstrap());
+    depth_gate.leave_bootstrap();
+    EXPECT(!depth_gate.in_bootstrap());
+}
+
 } // namespace
 
 int main()
@@ -1625,6 +1763,7 @@ int main()
     test_inline_hook_atomic_trampoline_publication();
     test_hardening_regressions();
     test_frame_tick_once_per_frame();
+    test_deferred_worker_boot_policy();
 #if defined(__linux__) && defined(__x86_64__)
     test_live_x64_inline_hook_lifecycle();
 #endif

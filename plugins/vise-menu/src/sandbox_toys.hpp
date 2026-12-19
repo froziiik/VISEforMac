@@ -2,6 +2,10 @@
 
 #include <vise.hpp>
 
+namespace vise_menu::natives {
+class Invoker;
+}
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -657,5 +661,100 @@ struct SandboxRuntime {
         return (next_unit() * 2.0f - 1.0f) * amp;
     }
 };
+
+// ---------------------------------------------------------------------------
+// Vehicle Cannon launch policy. Pure math lives here so the script tick never
+// has to scan the vehicle pool to decide whether a shot is legal.
+// ---------------------------------------------------------------------------
+
+inline constexpr int kVehicleCannonMaxActive = 8;
+inline constexpr double kVehicleCannonShotCooldownSec = 0.350;
+inline constexpr float kVehicleCannonLaunchSpeedMps = 70.0f;
+inline constexpr float kVehicleCannonUpArcMps = 8.0f;
+// Vehicle Cannon resolves its shell through the async create task. It must not
+// call snapshot_vehicle_pool / find_spawned_vehicle / find_nearby_vehicles.
+inline constexpr bool kVehicleCannonScansVehiclePool = false;
+
+// How many oldest shells to delete so one new shell still fits in the cap.
+[[nodiscard]] inline int cannon_slots_to_free(std::size_t active) noexcept {
+    constexpr std::size_t kMax = static_cast<std::size_t>(kVehicleCannonMaxActive);
+    if (active < kMax) {
+        return 0;
+    }
+    return static_cast<int>((active - kMax) + 1u);
+}
+
+[[nodiscard]] inline bool cannon_shot_allowed(double cooldown_remaining) noexcept {
+    return !(cooldown_remaining > 0.0);
+}
+
+[[nodiscard]] inline double cannon_cooldown_remaining(double current, double dt) noexcept {
+    if (!(current > 0.0) || !(dt > 0.0)) {
+        return current > 0.0 ? current : 0.0;
+    }
+    const double left = current - dt;
+    return left > 0.0 ? left : 0.0;
+}
+
+[[nodiscard]] inline bool vehicle_cannon_pool_scan_per_tick() noexcept {
+    return kVehicleCannonScansVehiclePool;
+}
+
+// Horizontal aim, negative Z flattened, plus a small upward arc. A non-finite
+// direction falls back to world +Y so a bad camera cannot NaN the velocity.
+[[nodiscard]] inline vise::Vec3 compute_vehicle_cannon_velocity(vise::Vec3 dir) noexcept {
+    if (!finite_vec(dir)) {
+        dir = {0.0f, 1.0f, 0.0f};
+    }
+    if (dir.z < 0.0f) {
+        dir.z = 0.0f;
+    }
+    const float len = std::sqrt(dir.x * dir.x + dir.y * dir.y + dir.z * dir.z);
+    if (len > 1.0e-4f) {
+        dir.x /= len;
+        dir.y /= len;
+        dir.z /= len;
+    } else {
+        dir = {0.0f, 1.0f, 0.0f};
+    }
+    return {
+        dir.x * kVehicleCannonLaunchSpeedMps,
+        dir.y * kVehicleCannonLaunchSpeedMps,
+        dir.z * kVehicleCannonLaunchSpeedMps + kVehicleCannonUpArcMps,
+    };
+}
+
+// Wake order is load-bearing. Fresh mid-air creates stay kinematic until
+// SET_ENTITY_SHOULD_FREEZE_WAITING_ON_COLLISION is cleared and collision is on.
+// Forward speed is applied before velocity so the arc wins. Force is only on
+// the first wake; later calls would stack acceleration. Heading is intentionally
+// absent: rewriting it after velocity zeroes the body on the next physics step.
+template <typename Ops>
+void run_vehicle_cannon_wake(Ops&& ops, vise::Vec3 velocity, bool apply_impulse) noexcept {
+    ops.set_mission_entity(true, true);
+    ops.load_collision(true);
+    ops.clear_freeze_waiting_on_collision(false);
+    ops.enable_collision(true, true, false);
+    ops.unfreeze(false);
+    ops.set_dynamic(true);
+    ops.set_entity_gravity(true);
+    ops.set_vehicle_gravity(true);
+    ops.activate_physics();
+    ops.set_engine_on(true, true, false);
+    float speed = 0.0f;
+    if (finite_vec(velocity)) {
+        speed = std::sqrt(velocity.x * velocity.x + velocity.y * velocity.y + velocity.z * velocity.z);
+    }
+    ops.set_forward_speed(speed, false);
+    ops.set_velocity(velocity);
+    if (apply_impulse) {
+        ops.apply_launch_impulse(velocity);
+    }
+}
+
+void wake_cannon_vehicle(const natives::Invoker& inv,
+                         vise::NativeHandle veh,
+                         vise::Vec3 velocity,
+                         bool apply_impulse) noexcept;
 
 } // namespace vise_menu::sandbox

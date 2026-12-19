@@ -179,11 +179,90 @@ struct PerfSectionSnapshot {
 struct PerfProfilerSnapshot {
     std::uint64_t total_ticks = 0u;
     double tick_hz = 0.0;
+    double game_fps = 0.0;
     double dt_avg_ms = 0.0;
     std::array<PerfSectionSnapshot, static_cast<std::size_t>(PerfSection::Count)> sections{};
 
     [[nodiscard]] const PerfSectionSnapshot& total() const noexcept {
         return sections[static_cast<std::size_t>(PerfSection::TotalTick)];
+    }
+};
+
+// Sliding-window FPS estimator over monotonic wall-clock samples (pure portable C++20).
+struct GameFpsWindow {
+    static constexpr std::size_t kCapacity = 64u;
+    static constexpr double kWindowSec = 0.50;
+    static constexpr double kMinSpanSec = 0.05;
+
+    struct Sample {
+        double time_sec = 0.0;
+        std::uint32_t counter = 0u;
+    };
+
+    std::array<Sample, kCapacity> ring{};
+    std::size_t head = 0u;
+    std::size_t count = 0u;
+    double current_fps = 0.0;
+    bool has_advance = false;
+
+    void reset() noexcept {
+        head = 0u;
+        count = 0u;
+        current_fps = 0.0;
+        has_advance = false;
+    }
+
+    void record(std::uint32_t counter, double now_sec) noexcept {
+        if (!std::isfinite(now_sec)) {
+            return;
+        }
+        if (count == 0u) {
+            ring[0] = Sample{now_sec, counter};
+            head = 0u;
+            count = 1u;
+            return;
+        }
+        const Sample& newest = ring[(head + count - 1u) % kCapacity];
+        if (now_sec < newest.time_sec) {
+            reset();
+            ring[0] = Sample{now_sec, counter};
+            count = 1u;
+            return;
+        }
+        const std::uint32_t delta = counter - newest.counter;
+        if (delta == 0u) {
+            return;
+        }
+        if (delta > 100000u) {
+            reset();
+            ring[0] = Sample{now_sec, counter};
+            count = 1u;
+            return;
+        }
+        has_advance = true;
+        if (count < kCapacity) {
+            ring[(head + count) % kCapacity] = Sample{now_sec, counter};
+            ++count;
+        } else {
+            ring[head] = Sample{now_sec, counter};
+            head = (head + 1u) % kCapacity;
+        }
+        while (count > 2u) {
+            const Sample& next_oldest = ring[(head + 1u) % kCapacity];
+            if ((now_sec - next_oldest.time_sec) >= kWindowSec) {
+                head = (head + 1u) % kCapacity;
+                --count;
+            } else {
+                break;
+            }
+        }
+        const Sample& oldest = ring[head];
+        const Sample& latest = ring[(head + count - 1u) % kCapacity];
+        const double span_sec = latest.time_sec - oldest.time_sec;
+        const std::uint32_t span_frames = latest.counter - oldest.counter;
+        if (span_sec >= kMinSpanSec && span_frames > 0u) {
+            current_fps = std::clamp(static_cast<double>(span_frames) / span_sec, 0.0, 999.0);
+        }
     }
 };
 
@@ -207,6 +286,17 @@ public:
         dt_stats_.record(clamped_ms);
     }
 
+    void record_game_frame(std::uint32_t frame_count, double now_sec) noexcept {
+        std::lock_guard<std::mutex> lk(mutex_);
+        frame_fps_.record(frame_count, now_sec);
+    }
+
+    void record_tick_wall_time(double now_sec) noexcept {
+        std::lock_guard<std::mutex> lk(mutex_);
+        ++tick_wall_seq_;
+        tick_wall_fps_.record(tick_wall_seq_, now_sec);
+    }
+
     void reset_peaks() noexcept {
         std::lock_guard<std::mutex> lk(mutex_);
         for (auto& s : sections_) {
@@ -221,6 +311,9 @@ public:
             s.reset_all();
         }
         dt_stats_.reset_all();
+        frame_fps_.reset();
+        tick_wall_fps_.reset();
+        tick_wall_seq_ = 0u;
     }
 
     [[nodiscard]] PerfProfilerSnapshot snapshot() const {
@@ -229,6 +322,13 @@ public:
         out.total_ticks = sections_[static_cast<std::size_t>(PerfSection::TotalTick)].samples;
         out.dt_avg_ms = dt_stats_.avg_ms;
         out.tick_hz = (dt_stats_.avg_ms > 0.01) ? std::clamp(1000.0 / dt_stats_.avg_ms, 0.0, 1000.0) : 0.0;
+        if (frame_fps_.has_advance && frame_fps_.current_fps > 0.0) {
+            out.game_fps = frame_fps_.current_fps;
+        } else if (tick_wall_fps_.has_advance && tick_wall_fps_.current_fps > 0.0) {
+            out.game_fps = tick_wall_fps_.current_fps;
+        } else {
+            out.game_fps = out.tick_hz;
+        }
         for (std::size_t i = 0u; i < static_cast<std::size_t>(PerfSection::Count); ++i) {
             const auto& st = sections_[i];
             out.sections[i] = PerfSectionSnapshot{
@@ -246,6 +346,9 @@ private:
     mutable std::mutex mutex_;
     std::array<RollingPerfStats, static_cast<std::size_t>(PerfSection::Count)> sections_{};
     RollingPerfStats dt_stats_{};
+    GameFpsWindow frame_fps_{};
+    GameFpsWindow tick_wall_fps_{};
+    std::uint32_t tick_wall_seq_ = 0u;
 };
 
 } // namespace vise_menu

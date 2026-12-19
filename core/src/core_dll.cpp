@@ -2,6 +2,7 @@
 
 #include <vise/call_hook.hpp>
 #include <vise/core_config.hpp>
+#include <vise/overlay_boot_gate.hpp>
 #include <vise/dev_bridge.hpp>
 #include <vise/compat/vicehook_host.hpp>
 #include <vise/code_locator.hpp>
@@ -27,6 +28,7 @@
 #include <vise/near_hook.hpp>
 #include <vise/objective_text.hpp>
 #include <vise/subtitle.hpp>
+#include <vise/frag_breaking.hpp>
 #include <vise/gps_route.hpp>
 #include <vise/story_flow.hpp>
 #include <vise/cash.hpp>
@@ -42,6 +44,7 @@
 #include <vise/program_task_cache.hpp>
 #include <vise/script_tick_scheduler.hpp>
 #include <vise/anim_pose.hpp>
+#include <vise/item_catalog.hpp>
 #include <vise/shop_catalog.hpp>
 #include <vise/spawn_intercept.hpp>
 #include <vise/text_labels.hpp>
@@ -49,6 +52,8 @@
 #include <vise/timecycle_vars.hpp>
 #include <vise.hpp>
 #include <vise_luau.h>
+#include <vise_startup_vfs.h>
+#include "../../plugins/vise-vfs/src/provider_session.hpp"
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
 #  include <vise/dx12_hook_discovery.hpp>
@@ -72,6 +77,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -102,6 +108,9 @@ static_assert(VISE_NATIVE_MAX_ARGS == 32u);
 namespace {
 
 HMODULE g_core_module = nullptr;
+std::mutex g_image_hint_mutex;
+const void* g_image_hint_base = nullptr;
+uint64_t g_image_hint_size = 0;
 
 std::atomic<int32_t> g_state{VISE_CORE_STOPPED};
 std::atomic<uint32_t> g_loaded_plugins{0u};
@@ -109,7 +118,61 @@ std::atomic<uint32_t> g_failed_plugins{0u};
 std::atomic<uint32_t> g_reloadable_plugins{0u};
 std::atomic<uint64_t> g_matched_image_base{0u};
 std::atomic<uint64_t> g_tick_count{0u};
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+// Steady-clock ms of the first published script tick. 0 means none yet.
+// The DX12 probe waits on this so D3D12CreateDevice does not run while VODKA
+// is still inside nvwgf2umx PipelineMake.
+std::atomic<int64_t> g_overlay_boot_tick_ms{0};
+std::atomic<bool> g_overlay_defer_until_ready{true};
+std::atomic<uint32_t> g_overlay_init_delay_ms{vise::core::overlay_init_delay_default_ms};
+#endif
 std::atomic<uint32_t> g_luau_watch_active{0u};
+
+void publish_runtime_tick_count(uint64_t ticks) noexcept
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    if (ticks > 0u) {
+        int64_t expected = 0;
+        const int64_t now = vise::core::overlay_steady_ms_now();
+        g_overlay_boot_tick_ms.compare_exchange_strong(
+            expected, now, std::memory_order_release, std::memory_order_relaxed);
+    }
+#endif
+    g_tick_count.store(ticks, std::memory_order_release);
+}
+
+void reset_runtime_tick_count() noexcept
+{
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+    // Clear the stamp first so a tick that lands during reset cannot keep a
+    // pre-session time and skip the settle window.
+    g_overlay_boot_tick_ms.store(0, std::memory_order_relaxed);
+#endif
+    g_tick_count.store(0u, std::memory_order_release);
+}
+
+#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+// Graphics readiness and the menu's own install are checked by
+// wait_for_dx12_overlay_ready. This callback is only the boot gate.
+bool overlay_boot_settled() noexcept
+{
+    vise::core::OverlayBootPolicy policy{};
+    policy.defer_until_ready = g_overlay_defer_until_ready.load(std::memory_order_acquire);
+    policy.init_delay_ms = g_overlay_init_delay_ms.load(std::memory_order_acquire);
+
+    vise::core::OverlayBootObservation obs{};
+    obs.image_attached = g_matched_image_base.load(std::memory_order_acquire) != 0u;
+    obs.runtime_active = g_state.load(std::memory_order_acquire) == VISE_CORE_ACTIVE;
+    obs.script_ticks = g_tick_count.load(std::memory_order_acquire);
+    obs.graphics_runtime_ready = true;
+    obs.peer_install_pending = false;
+    const int64_t started = g_overlay_boot_tick_ms.load(std::memory_order_acquire);
+    const int64_t now = vise::core::overlay_steady_ms_now();
+    if (started > 0 && now >= started)
+        obs.ms_since_first_script_tick = static_cast<uint64_t>(now - started);
+    return vise::core::evaluate_overlay_probe(policy, obs) == vise::core::OverlayProbeAction::probe;
+}
+#endif
 
 struct Gta6NativeCallCtx {
     uint64_t* args;
@@ -429,9 +492,19 @@ struct ReadTitleTlsContext {
 bool is_readable_addr(uintptr_t addr, std::size_t bytes) noexcept;
 bool has_readable_script_frame_stack(uintptr_t thread) noexcept;
 
-// Scarlett 1.0.2.1's PE TLS index also applies when the runner maps the title as a DLL.
-// Callers run under the fault guard.
-int32_t title_tls_slot() noexcept
+// The slot a host's rewrite of the title's TLS loads adds (see ped_spawn.hpp). -1 until a look
+// actually reads that slot. A published slot sticks: a later offer must not wipe it.
+std::atomic<int32_t> g_title_load_slot{-1};
+// pin_task + 0xDC once a spawn native is offered; 0 before that.
+std::atomic<uintptr_t> g_title_tls_load_at{0};
+// True once a look finished: a redirect slot was published, or the load is not a redirect.
+// An unreadable load or thunk leaves this false so the next look tries again. A zeroed PE
+// index reopens a settled "not a redirect" on the next spawn.
+std::atomic<bool> g_title_tls_load_settled{false};
+
+// Scarlett 1.0.2.1's PE `_tls_index` (RVA 0x06E08B2C). larp-loader writes 0 here after it
+// rewrites the title's TLS loads, so 0 is not proof the title still lives in slot 0.
+int32_t title_pe_tls_index() noexcept
 {
     constexpr uintptr_t index_rva = 0x06E08B2Cu;
     const auto& bridge = g_script_bridge;
@@ -442,6 +515,27 @@ int32_t title_tls_slot() noexcept
     uint32_t slot = 0u;
     std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
     return slot < 128u ? static_cast<int32_t>(slot) : -1;
+}
+
+int32_t read_redirected_title_tls_slot() noexcept;
+void remember_title_tls_slot(int32_t slot) noexcept;
+void reconsider_zeroed_title_tls_index() noexcept;
+
+// Callers run under the fault guard. Slot 0 is a valid stored redirect (the thunk's disp is 0).
+int32_t title_tls_slot() noexcept
+{
+    if (const int32_t redirected = g_title_load_slot.load(std::memory_order_acquire); redirected >= 0)
+        return redirected;
+    if (!g_title_tls_load_settled.load(std::memory_order_acquire)) {
+        const int32_t looked = read_redirected_title_tls_slot();
+        if (looked >= 0) {
+            remember_title_tls_slot(looked);
+            return looked;
+        }
+        if (looked == vise::core::kTitleTlsNotRedirect)
+            g_title_tls_load_settled.store(true, std::memory_order_release);
+    }
+    return title_pe_tls_index();
 }
 std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
 
@@ -1535,6 +1629,10 @@ struct TaskTokenCache {
 
 uint32_t scan_script_task_token(uint64_t type_hash, TaskTokenCache& cache) noexcept
 {
+    // A settled "not a redirect" with a zeroed PE index is reopened here only.
+    // Script-handler probes must not re-read the title on every tick, and a
+    // found redirect slot is left alone.
+    reconsider_zeroed_title_tls_index();
     // Foreign TLS blocks may be smaller than the script context offset.
     const uintptr_t program = program_via_tls_slot(title_tls_slot());
 
@@ -1719,6 +1817,93 @@ bool ped_task_finished(uintptr_t owner, uint32_t handle) noexcept
            status >= 5u;
 }
 
+// Direct copy when VirtualQuery says the page is readable. ReadProcessMemory can fail on an
+// execute page the process itself can read, which is where a host parks its thunk. RPM covers
+// a read that crosses a page. An address VirtualQuery rejects comes back false.
+bool read_title_code(uintptr_t addr, void* out, std::size_t size) noexcept
+{
+    if (!out || size == 0u || addr < 0x10000u || addr > UINTPTR_MAX - size)
+        return false;
+    if (is_readable_addr(addr, size)) {
+        std::memcpy(out, reinterpret_cast<const void*>(addr), size);
+        return true;
+    }
+    SIZE_T copied = 0u;
+    return ReadProcessMemory(GetCurrentProcess(), reinterpret_cast<const void*>(addr),
+                             out, size, &copied) != FALSE &&
+           copied == static_cast<SIZE_T>(size);
+}
+
+// >= 0 is the slot, kTitleTlsNotRedirect means the load is still the title's own mov,
+// kTitleTlsUnread means the bytes (or the thunk they call) could not be read yet.
+int32_t read_redirected_title_tls_slot() noexcept
+{
+    const uintptr_t at = g_title_tls_load_at.load(std::memory_order_acquire);
+    if (at == 0u)
+        return vise::core::kTitleTlsUnread;
+    uint8_t load[vise::core::title_tls_load_size]{};
+    if (!read_title_code(at, load, sizeof(load)))
+        return vise::core::kTitleTlsUnread;
+    uintptr_t thunk = 0u;
+    if (vise::core::decode_title_tls_load(load, at, thunk) != 1)
+        return vise::core::kTitleTlsNotRedirect;
+    uint8_t code[vise::core::title_tls_thunk_size]{};
+    // Null thunk bytes stay "unread". A thunk that sits before the image (VictoryBogdy
+    // uses image_base - 0x10000) and is not mapped yet must not be cached as "no redirect",
+    // or every later VISE::_CREATE_PED keeps the zeroed PE index and returns 0.
+    const uint8_t* thunk_bytes = read_title_code(thunk, code, sizeof(code)) ? code : nullptr;
+    return vise::core::classify_title_tls_load(load, at, thunk_bytes);
+}
+
+void remember_title_tls_slot(int32_t slot) noexcept
+{
+    if (slot < 0)
+        return;
+    const int32_t previous = g_title_load_slot.exchange(slot, std::memory_order_acq_rel);
+    g_title_tls_load_settled.store(true, std::memory_order_release);
+    if (previous == slot)
+        return;
+    char line[96];
+    std::snprintf(line, sizeof(line),
+                  "the host redirects the title's TLS loads: its thread block is TLS slot %d",
+                  slot);
+    log_runtime_message(VISE_LOG_INFO, line);
+}
+
+void reconsider_zeroed_title_tls_index() noexcept
+{
+    if (g_title_load_slot.load(std::memory_order_acquire) >= 0)
+        return;
+    if (!g_title_tls_load_settled.load(std::memory_order_acquire))
+        return;
+    if (title_pe_tls_index() != 0)
+        return;
+    g_title_tls_load_settled.store(false, std::memory_order_release);
+}
+
+// pin_task reads the collector owner after this load of the TLS array. Rewritten by the host, it names the slot of
+// the title's block, which the task token lookup then reads instead of the PE index the host zeroed.
+void note_title_tls_load(uint64_t pin_task) noexcept
+{
+    constexpr uint32_t owner_tls_load_offset = 0xDCu;
+    if (pin_task > static_cast<uint64_t>(UINTPTR_MAX) - owner_tls_load_offset)
+        return;
+    const auto at = static_cast<uintptr_t>(pin_task) + owner_tls_load_offset;
+    const uintptr_t previous_at = g_title_tls_load_at.exchange(at, std::memory_order_acq_rel);
+    if (previous_at != at)
+        g_title_tls_load_settled.store(false, std::memory_order_release);
+    // A slot already learned from this load (or an earlier offer of the same pin) sticks.
+    if (g_title_load_slot.load(std::memory_order_acquire) >= 0)
+        return;
+    const int32_t looked = read_redirected_title_tls_slot();
+    if (looked >= 0) {
+        remember_title_tls_slot(looked);
+        return;
+    }
+    if (looked == vise::core::kTitleTlsNotRedirect)
+        g_title_tls_load_settled.store(true, std::memory_order_release);
+}
+
 std::string offer_ped_spawn(const vise::core::LocatorResult& located,
                             uint64_t image_base,
                             uint32_t image_size,
@@ -1748,6 +1933,7 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
         return "STREAMING::REQUEST_MODEL is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.game.create_ped = reinterpret_cast<void*>(create_ped);
     state.game.request_model = reinterpret_cast<void*>(request_model);
@@ -1799,6 +1985,7 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
         return "STREAMING::REQUEST_MODEL is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.game.create_object = reinterpret_cast<void*>(create_object);
     state.game.request_model = reinterpret_cast<void*>(request_model);
@@ -1840,6 +2027,7 @@ std::string offer_item_give(const vise::core::LocatorResult& located,
         return "task release helper is not executable game code";
     if (!is_exec_in_image_bounds(pin_task, image_base, image_size))
         return "the task pin helper is not executable game code";
+    note_title_tls_load(pin_task);
 
     state.collector = &ped_collector;
     state.finished = &ped_task_finished;
@@ -2191,47 +2379,58 @@ struct PoseFkApplyCtx {
 void pose_fk_apply_thunk(void* raw)
 {
     auto& ctx = *static_cast<PoseFkApplyCtx*>(raw);
+    if (ctx.bridge == nullptr || ctx.state == nullptr || ctx.frame == nullptr || ctx.records == nullptr)
+        return;
     const auto state_addr = reinterpret_cast<uint64_t>(ctx.state);
     if (!ctx.bridge->manager.acquire().contains_ped(state_addr))
         return;
 
-    // Sum per-group bone counts from pose_state (+0x14 group count, +0x18 group ptrs, group+0x6C u16 count).
+    // +0x14 group count, then an inline array of group pointers at +0x18.
+    // group+0x6C is a u16 bone count. A cutscene, streamed, or non-human
+    // skeleton that does not match this layout must miss. Channel indices
+    // must not invent a write window of their own.
+    constexpr std::size_t kGroupCountOffset = 0x14u;
+    constexpr std::size_t kGroupArrayOffset = 0x18u;
+    constexpr std::size_t kGroupBoneCountOffset = 0x6Cu;
+    constexpr uint32_t kMaxGroups = 64u;
+    constexpr std::size_t kMaxBones = 4096u;
+    const auto state_bytes = reinterpret_cast<uintptr_t>(ctx.state);
+    if (!is_readable_addr(state_bytes + kGroupCountOffset, sizeof(uint32_t)))
+        return;
     uint32_t group_count = 0u;
-    std::memcpy(&group_count, static_cast<const uint8_t*>(ctx.state) + 0x14u, sizeof(group_count));
-    if (group_count == 0u || group_count > 64u)
+    std::memcpy(&group_count, reinterpret_cast<const uint8_t*>(ctx.state) + kGroupCountOffset,
+                sizeof(group_count));
+    if (group_count == 0u || group_count > kMaxGroups)
+        return;
+    const std::size_t group_bytes = static_cast<std::size_t>(group_count) * sizeof(uintptr_t);
+    if (!is_readable_addr(state_bytes + kGroupArrayOffset, group_bytes))
         return;
 
     std::size_t bone_count = 0u;
-    const auto* group_ptrs =
-        reinterpret_cast<const uintptr_t*>(static_cast<const uint8_t*>(ctx.state) + 0x18u);
+    const auto* group_ptrs = reinterpret_cast<const uintptr_t*>(
+        reinterpret_cast<const uint8_t*>(ctx.state) + kGroupArrayOffset);
     for (uint32_t g = 0u; g < group_count; ++g) {
         const uintptr_t group = group_ptrs[g];
-        if (group < 0x10000u)
+        if (!is_readable_addr(group, kGroupBoneCountOffset + sizeof(uint16_t)))
             return;
         uint16_t count = 0u;
-        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + 0x6Cu, sizeof(count));
-        bone_count += count;
-        if (bone_count > 4096u)
+        std::memcpy(&count, reinterpret_cast<const uint8_t*>(group) + kGroupBoneCountOffset,
+                    sizeof(count));
+        if (count > kMaxBones || bone_count > kMaxBones - count)
             return;
+        bone_count += count;
     }
     if (bone_count == 0u)
         return;
+    const std::size_t record_bytes = bone_count * sizeof(vise::ChannelRecord);
+    if (!is_readable_addr(reinterpret_cast<uintptr_t>(ctx.records), record_bytes))
+        return;
 
-    // Compute a safe float span upper bound from non-shared channel records.
-    std::size_t frame_floats = 0u;
-    for (std::size_t i = 0u; i < bone_count; ++i) {
-        const vise::ChannelRecord& rec = ctx.records[i];
-        if ((rec.rotation & 0x8000u) == 0u) {
-            const std::size_t end = static_cast<std::size_t>(rec.rotation & 0x7FFFu) + 4u;
-            if (end > frame_floats && end <= 65536u)
-                frame_floats = end;
-        }
-        if ((rec.translation & 0x8000u) == 0u) {
-            const std::size_t end = static_cast<std::size_t>(rec.translation & 0x7FFFu) + 4u;
-            if (end > frame_floats && end <= 65536u)
-                frame_floats = end;
-        }
-    }
+    const std::size_t readable_bytes = readable_run_from(
+        reinterpret_cast<uint64_t>(ctx.frame), vise::kPoseMaxFrameFloats * sizeof(float));
+    const std::size_t readable_floats = readable_bytes / sizeof(float);
+    const std::size_t frame_floats =
+        vise::pose_fk_frame_span(ctx.records, bone_count, readable_floats);
     if (frame_floats == 0u)
         return;
 
@@ -2383,7 +2582,28 @@ struct AnimPoseBridge {
     static vise_status_t VISE_CALL c_set_override(void* ctx, uint64_t ped, uint64_t owner_tag,
                                                   const vise_anim_pose_override_v1* ov) noexcept
     {
-        if (!ctx || !ov || ov->size < sizeof(vise_anim_pose_override_v1) || ped == 0u || owner_tag == 0u)
+        if (!ctx || !ov || ped == 0u || owner_tag == 0u)
+            return VISE_ERR_INVALID_ARG;
+        constexpr uint32_t kKnownPoseFlags =
+            VISE_ANIM_POSE_WRITE_ROTATION | VISE_ANIM_POSE_WRITE_TRANSLATION |
+            VISE_ANIM_POSE_WRITE_SCALE | VISE_ANIM_POSE_ADDITIVE;
+        if ((ov->flags & ~kKnownPoseFlags) != 0u)
+            return VISE_ERR_INVALID_ARG;
+        constexpr uint32_t kLegacyOverrideSize =
+            static_cast<uint32_t>(offsetof(vise_anim_pose_override_v1, scale_x));
+#if UINTPTR_MAX == UINT64_MAX
+        static_assert(offsetof(vise_anim_pose_override_v1, scale_x) == 56u,
+                      "legacy pose override ends at scale_x");
+        static_assert(sizeof(vise_anim_pose_override_v1) == 72u, "pose override with scale is 72 bytes");
+#endif
+        const bool wants_scale = (ov->flags & VISE_ANIM_POSE_WRITE_SCALE) != 0u;
+        const uint32_t min_size = wants_scale
+                                      ? static_cast<uint32_t>(sizeof(vise_anim_pose_override_v1))
+                                      : kLegacyOverrideSize;
+        if (ov->size < min_size)
+            return VISE_ERR_INVALID_ARG;
+        if (wants_scale &&
+            (!std::isfinite(ov->scale_x) || !std::isfinite(ov->scale_y) || !std::isfinite(ov->scale_z)))
             return VISE_ERR_INVALID_ARG;
         auto& self = *static_cast<AnimPoseBridge*>(ctx);
         std::lock_guard<std::mutex> lock(self.mutex);
@@ -2399,8 +2619,11 @@ struct AnimPoseBridge {
         bone.bone = ov->bone;
         bone.write_rotation = (ov->flags & VISE_ANIM_POSE_WRITE_ROTATION) != 0u;
         bone.write_translation = (ov->flags & VISE_ANIM_POSE_WRITE_TRANSLATION) != 0u;
+        bone.write_scale = wants_scale;
         bone.rotation = {ov->rot_x, ov->rot_y, ov->rot_z, ov->rot_w};
         bone.translation = {ov->pos_x, ov->pos_y, ov->pos_z};
+        if (wants_scale)
+            bone.scale = {ov->scale_x, ov->scale_y, ov->scale_z};
 
         OwnerPedEntry* target_entry = nullptr;
         for (auto& e : self.entries) {
@@ -2529,8 +2752,10 @@ struct AnimPoseBridge {
 struct ShopCatalogHookState {
     vise::core::JumpHook create_hook;
     vise::core::JumpHook blocked_hook;
+    vise::core::JumpHook cost_hook;
     std::atomic<void*> create_original{nullptr};
     std::atomic<void*> blocked_original{nullptr};
+    std::atomic<void*> cost_original{nullptr};
     std::atomic<bool> disabled{false};
     vise::core::ShopCatalogManager* manager = nullptr;
     uint64_t image_base = 0u;
@@ -2726,9 +2951,58 @@ void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
     }
 }
 
+struct ShopCostPostCtx {
+    ShopCatalogHookState* state = nullptr;
+    Gta6NativeCallCtx* call = nullptr;
+};
+
+// Handler 0x03E8DA70 is a Gta6NativeCallCtx (cmp dword [rcx+0x10], 0).
+// Both signatures agree args[0] is the item hash and the return cell is a bool.
+// The cash byte inside the out-buffer is not published, so this does not store.
+void shop_cost_post_thunk(void* raw)
+{
+    auto& ctx = *static_cast<ShopCostPostCtx*>(raw);
+    if (!ctx.state || !ctx.state->manager || !ctx.call)
+        return;
+    if (ctx.call->args == nullptr || ctx.call->arg_count < 1)
+        return;
+    const auto hash = static_cast<uint32_t>(ctx.call->args[0]);
+    int32_t price = 0;
+    if (!ctx.state->manager->lookup_price_override(hash, price))
+        return;
+    // price >= 0 is a real override, including 0. The cash byte inside the
+    // out-buffer is not published (kItemDbShopCostPriceOffset), so this
+    // leaves the game's shop-cost result untouched.
+    if (price < 0)
+        return;
+}
+
+void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+{
+    auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+    if (!state)
+        return;
+    auto* const original = reinterpret_cast<Gta6NativeHandlerFn>(
+        state->cost_original.load(std::memory_order_acquire));
+    if (!original)
+        return;
+    original(ctx);
+    if (state->disabled.load(std::memory_order_acquire))
+        return;
+    ShopCostPostCtx post{state, ctx};
+    const auto fault = vise::core::invoke_guarded(&shop_cost_post_thunk, &post);
+    if (fault.faulted) {
+        state->disabled.store(true, std::memory_order_release);
+        if (state->manager)
+            state->manager->set_available(false);
+        log_runtime_fault("shop catalog price detour faulted; disabled: ", ctx, fault);
+    }
+}
+
 struct ShopCatalogBridge {
     void* create_target = nullptr;
     void* blocked_target = nullptr;
+    void* cost_target = nullptr;
     uint64_t image_base = 0u;
     uint32_t image_size = 0u;
     std::atomic<ShopCatalogHookState*> hook_state{nullptr};
@@ -2746,6 +3020,7 @@ struct ShopCatalogBridge {
         api_table.clear_owner = &ShopCatalogBridge::c_clear_owner;
         api_table.is_available = &ShopCatalogBridge::c_is_available;
         api_table.get_observed_count = &ShopCatalogBridge::c_observed_count;
+        api_table.observed_collections = &ShopCatalogBridge::c_observed_collections;
     }
 
     void locate(uint64_t base, uint32_t size) noexcept
@@ -2756,10 +3031,17 @@ struct ShopCatalogBridge {
                                           vise::core::kItemDbCreateCollectionImplPrologue);
         blocked_target = verified_prologue(vise::core::kItemDbIsItemBlockedHandlerRva,
                                            vise::core::kItemDbIsItemBlockedHandlerPrologue);
+        cost_target = verified_prologue(vise::core::kItemDbGetItemShopCostHandlerRva,
+                                        vise::core::kItemDbGetItemShopCostHandlerPrologue);
         manager.set_available(ready());
         log_runtime_message(ready() ? VISE_LOG_INFO : VISE_LOG_WARN,
                             ready() ? "shop catalog: 1.0.2.1 prologues verified"
                                     : "shop catalog: 1.0.2.1 prologues did not match");
+        if (ready() && cost_target == nullptr) {
+            log_runtime_message(VISE_LOG_WARN,
+                                "shop catalog: item shop cost prologue did not match; "
+                                "price override stays stored");
+        }
     }
 
     [[nodiscard]] bool ready() const noexcept
@@ -2788,6 +3070,7 @@ struct ShopCatalogBridge {
                 (void)manager.restore_pool(pool);
             (void)state->create_hook.uninstall();
             (void)state->blocked_hook.uninstall();
+            (void)state->cost_hook.uninstall();
             if (pool)
                 (void)manager.restore_pool(pool);
         }
@@ -2858,8 +3141,25 @@ private:
             return false;
         }
 
+        if (cost_target != nullptr) {
+            std::string cost_error;
+            if (!state->cost_hook.install(
+                    cost_target, reinterpret_cast<void*>(&shop_item_cost_detour),
+                    std::span<const uint8_t>(vise::core::kItemDbGetItemShopCostHandlerPrologue.data(),
+                                             vise::core::kItemDbGetItemShopCostHandlerPrologue.size()),
+                    6u, std::nullopt, &cost_error, &state->cost_original)) {
+                log_runtime_message(VISE_LOG_WARN,
+                                    std::string("shop catalog price hook install failed; "
+                                                "price override stays stored: ") +
+                                        cost_error);
+            }
+        }
+
+        const bool price_hook = state->cost_hook.installed();
         hook_state.store(state.release(), std::memory_order_release);
-        log_runtime_info("shop catalog hooks installed");
+        log_runtime_info(price_hook
+                             ? "shop catalog hooks installed; price hook armed, cash store gated"
+                             : "shop catalog hooks installed; price hook not armed");
         return true;
     }
 
@@ -2925,6 +3225,566 @@ private:
             return 0u;
         auto& self = *static_cast<ShopCatalogBridge*>(ctx);
         return static_cast<uint32_t>(self.manager.observed_count());
+    }
+
+    static vise_status_t VISE_CALL c_observed_collections(
+        void* ctx,
+        vise_shop_observed_collection_v1* out,
+        uint32_t cap,
+        uint32_t* out_count) noexcept
+    {
+        if (!ctx)
+            return VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ShopCatalogBridge*>(ctx);
+        return self.manager.copy_observed_collections(out, cap, out_count);
+    }
+};
+
+// Weapon-wheel rows. The four array headers live inside two .bss singletons
+// (stinkysmegma, 1.0.2.1). Stock bytes are only read. A custom name is also
+// published through VISE text labels: a synthetic entry for VISE_WHEEL_<id>
+// so the lookup finds it, then VISE::_SET_TEXT_LABEL so keep_text_labels
+// puts the words back after a table reload.
+struct ItemCatalogBridge {
+    struct RegisterWork {
+        vise::core::ItemCatalog* catalog = nullptr;
+        vise::core::WheelCatalogView* view = nullptr;
+        vise::core::WheelItemRequest request{};
+        uint32_t out_id = 0u;
+        vise_status_t status = VISE_ERR_INTERNAL;
+    };
+
+    struct LockCall {
+        void (*fn)(void*) = nullptr;
+        void* lock = nullptr;
+    };
+
+    struct CtorCall {
+        using Ctor = vise::core::TextEntry* (*)(vise::core::TextEntry*);
+        Ctor ctor = nullptr;
+        vise::core::TextEntry* entry = nullptr;
+        const void* get_words = nullptr;
+        const char* words = nullptr;
+        bool ok = false;
+    };
+
+    struct LabelSlot {
+        uint32_t key = 0u;
+        vise::core::TextEntry entry{};
+    };
+
+    struct LabelState {
+        vise::core::InlineHook hook{};
+        std::atomic<void*> original{nullptr};
+        std::array<LabelSlot, vise::core::kWheelMaxCustom> slots{};
+        std::atomic<uint32_t> count{0u};
+        std::mutex writer{};
+        bool installed = false;
+        bool refused = false;
+    };
+
+    uint64_t image_base = 0u;
+    uint32_t image_size = 0u;
+    vise::core::TextLabelsNative* labels = nullptr;
+    vise::core::ItemCatalog catalog{};
+    vise_item_catalog_api_v1 api_table{};
+    std::atomic<bool> mapped_logged{false};
+
+    ItemCatalogBridge() noexcept
+    {
+        api_table.size = static_cast<uint32_t>(sizeof(vise_item_catalog_api_v1));
+        api_table.version = VISE_ITEM_CATALOG_API_VERSION;
+        api_table.ctx = this;
+        api_table.register_item = &ItemCatalogBridge::c_register_item;
+        api_table.is_registered = &ItemCatalogBridge::c_is_registered;
+        api_table.registered_count = &ItemCatalogBridge::c_registered_count;
+        api_table.list_registered = &ItemCatalogBridge::c_list_registered;
+        api_table.is_available = &ItemCatalogBridge::c_is_available;
+    }
+
+    void locate(uint64_t base, uint32_t size, vise::core::TextLabelsNative* text_labels) noexcept
+    {
+        image_base = base;
+        image_size = size;
+        labels = text_labels;
+        const bool fits = rva_in_image(vise::core::kWheelItemsSingletonRva) &&
+                          rva_in_image(vise::core::kWheelRecordsSingletonRva);
+        log_runtime_message(fits ? VISE_LOG_INFO : VISE_LOG_WARN,
+                            fits ? "item catalog: watching 1.0.2.1 wheel singletons"
+                                 : "item catalog: wheel singleton RVAs are outside the image");
+    }
+
+    void shutdown() noexcept
+    {
+        try {
+            if (!catalog.enter())
+                return;
+            struct Held {
+                vise::core::ItemCatalog* catalog = nullptr;
+                ~Held()
+                {
+                    if (catalog)
+                        catalog->leave();
+                }
+            } held{&catalog};
+            const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::restore_all_thunk, &catalog);
+            if (fault.faulted)
+                log_runtime_fault("item catalog restore faulted: ", nullptr, fault);
+        } catch (...) {
+        }
+    }
+
+    const vise_item_catalog_api_v1* api() noexcept { return &api_table; }
+
+    ~ItemCatalogBridge() noexcept { shutdown(); }
+
+private:
+    struct CatalogHold {
+        vise::core::ItemCatalog* catalog = nullptr;
+        bool held = false;
+
+        explicit CatalogHold(vise::core::ItemCatalog& owner) noexcept
+            : catalog(&owner), held(owner.enter())
+        {
+        }
+
+        ~CatalogHold()
+        {
+            if (held && catalog)
+                catalog->leave();
+        }
+
+        CatalogHold(const CatalogHold&) = delete;
+        CatalogHold& operator=(const CatalogHold&) = delete;
+    };
+
+    [[nodiscard]] bool rva_in_image(uint32_t rva) const noexcept
+    {
+        return image_base != 0u && image_size > sizeof(uint64_t) &&
+               static_cast<uint64_t>(rva) <= static_cast<uint64_t>(image_size) - sizeof(uint64_t) &&
+               image_base <= (std::numeric_limits<uint64_t>::max)() - rva;
+    }
+
+    [[nodiscard]] static bool wheel_bytes_readable(const void* bytes, std::size_t size, void*) noexcept
+    {
+        if (size == 0u)
+            return true;
+        return is_readable_addr(reinterpret_cast<uintptr_t>(bytes), size);
+    }
+
+    static void read_u64_thunk(void* raw)
+    {
+        auto& slot = *static_cast<uintptr_t*>(raw);
+        const auto address = slot;
+        std::memcpy(&slot, reinterpret_cast<const void*>(address), sizeof(slot));
+    }
+
+    static void restore_all_thunk(void* raw)
+    {
+        static_cast<vise::core::ItemCatalog*>(raw)->restore_all_entered();
+    }
+
+    static void register_thunk(void* raw)
+    {
+        auto& work = *static_cast<RegisterWork*>(raw);
+        work.status = work.catalog->register_entered(*work.view, work.request, work.out_id);
+    }
+
+    static void restore_view_thunk(void* raw)
+    {
+        auto& work = *static_cast<RegisterWork*>(raw);
+        work.catalog->restore_entered(*work.view);
+    }
+
+    static void call_lock_thunk(void* raw)
+    {
+        const auto& call = *static_cast<const LockCall*>(raw);
+        call.fn(call.lock);
+    }
+
+    static void ctor_thunk(void* raw)
+    {
+        auto& call = *static_cast<CtorCall*>(raw);
+        if (!call.ctor || !call.entry || call.ctor(call.entry) != call.entry)
+            return;
+        if (!call.entry->vtable || call.entry->vtable[1] != call.get_words)
+            return;
+        call.entry->words = call.words;
+        call.ok = true;
+    }
+
+    [[nodiscard]] static LabelState& label_state()
+    {
+        static LabelState state;
+        return state;
+    }
+
+    static vise::core::TextEntry* wheel_label_resolve(uint64_t* selector,
+                                                      uint32_t key,
+                                                      bool hashed,
+                                                      void* context)
+    {
+        auto& state = label_state();
+        using Lookup = decltype(vise::core::TextLabelsGame::find_entry);
+        auto* const original =
+            reinterpret_cast<Lookup>(state.original.load(std::memory_order_acquire));
+        if (original) {
+            if (vise::core::TextEntry* found = original(selector, key, hashed, context))
+                return found;
+        }
+        const uint32_t n = state.count.load(std::memory_order_acquire);
+        const uint32_t limit = n < state.slots.size() ? n : static_cast<uint32_t>(state.slots.size());
+        for (uint32_t i = 0u; i < limit; ++i) {
+            if (state.slots[i].key == key)
+                return &state.slots[i].entry;
+        }
+        return nullptr;
+    }
+
+    [[nodiscard]] bool read_singleton(uint32_t rva, uintptr_t& out) const noexcept
+    {
+        if (!rva_in_image(rva))
+            return false;
+        const auto address = static_cast<uintptr_t>(image_base + rva);
+        if (!is_readable_addr(address, sizeof(uintptr_t)))
+            return false;
+        auto slot = address;
+        const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::read_u64_thunk, &slot);
+        if (fault.faulted || slot < 0x10000u || (slot % alignof(void*)) != 0u)
+            return false;
+        out = slot;
+        return true;
+    }
+
+    [[nodiscard]] static bool header_at(uintptr_t object,
+                                        uint32_t offset,
+                                        vise::core::WheelArrayHeader*& out) noexcept
+    {
+        if (object < 0x10000u || offset > (std::numeric_limits<uintptr_t>::max)() - object)
+            return false;
+        const auto address = object + static_cast<uintptr_t>(offset);
+        if ((address % alignof(vise::core::WheelArrayHeader)) != 0u)
+            return false;
+        if (!is_readable_addr(address, sizeof(vise::core::WheelArrayHeader)))
+            return false;
+        out = reinterpret_cast<vise::core::WheelArrayHeader*>(address);
+        return true;
+    }
+
+    [[nodiscard]] bool resolve(vise::core::WheelCatalogView& view) noexcept
+    {
+        view = {};
+        uintptr_t items_obj = 0u;
+        uintptr_t records_obj = 0u;
+        if (!read_singleton(vise::core::kWheelItemsSingletonRva, items_obj) ||
+            !read_singleton(vise::core::kWheelRecordsSingletonRva, records_obj)) {
+            return false;
+        }
+        if (!header_at(items_obj, vise::core::kWheelItemsHeaderOffset, view.items.header) ||
+            !header_at(items_obj, vise::core::kWheelExtrasHeaderOffset, view.extras.header) ||
+            !header_at(records_obj, vise::core::kWheelRecordsHeaderOffset, view.records.header) ||
+            !header_at(records_obj, vise::core::kWheelLooksHeaderOffset, view.looks.header)) {
+            return false;
+        }
+        view.items.stride = vise::core::kWheelItemsStride;
+        view.extras.stride = vise::core::kWheelExtrasStride;
+        view.records.stride = vise::core::kWheelRecordsStride;
+        view.looks.stride = vise::core::kWheelLooksStride;
+        view.readable = &ItemCatalogBridge::wheel_bytes_readable;
+        if (!mapped_logged.exchange(true, std::memory_order_acq_rel))
+            log_runtime_info("item catalog: 1.0.2.1 wheel tables readable");
+        return true;
+    }
+
+    [[nodiscard]] bool labels_live() const noexcept
+    {
+        const auto* native = labels;
+        return native && native->thread_ready && native->game.text_lock && native->game.lock &&
+               native->game.unlock && native->game.find_entry && native->game.get_words &&
+               !native->disabled.load(std::memory_order_acquire) && native->thread_ready();
+    }
+
+    [[nodiscard]] bool ensure_label_hook(LabelState& state)
+    {
+        if (state.installed)
+            return true;
+        if (state.refused || !labels_live())
+            return false;
+        const auto find_entry = reinterpret_cast<uintptr_t>(labels->game.find_entry);
+        constexpr uintptr_t kFindRva = 0x37580d0u;
+        if (find_entry < kFindRva || !is_exec_in_image_bounds(find_entry, image_base, image_size)) {
+            state.refused = true;
+            return false;
+        }
+        const auto base = find_entry - kFindRva;
+        if (reinterpret_cast<uintptr_t>(labels->game.get_words) != base + 0x3756770u ||
+            reinterpret_cast<uintptr_t>(labels->game.lock) != base + 0x4b40u ||
+            reinterpret_cast<uintptr_t>(labels->game.unlock) != base + 0x4d9dab0u) {
+            state.refused = true;
+            return false;
+        }
+        constexpr uint8_t kCtor[] = {
+            0x48u, 0x89u, 0xc8u, 0x48u, 0x8du, 0x15u, 0xd6u, 0xadu, 0xbbu, 0x00u, 0x48u, 0x89u, 0x10u,
+            0x48u, 0xc7u, 0x40u, 0x08u, 0x00u, 0x00u, 0x00u, 0x00u, 0xc3u};
+        const auto ctor_addr = base + 0x5946c40u;
+        if (!is_exec_in_image_bounds(ctor_addr, image_base, image_size) ||
+            !is_readable_addr(ctor_addr, sizeof(kCtor)) ||
+            std::memcmp(reinterpret_cast<const void*>(ctor_addr), kCtor, sizeof(kCtor)) != 0) {
+            state.refused = true;
+            return false;
+        }
+        constexpr uint8_t kPrologue[] = {
+            0x41u, 0x57u, 0x41u, 0x56u, 0x41u, 0x55u, 0x41u, 0x54u,
+            0x56u, 0x57u, 0x55u, 0x53u, 0x48u, 0x83u, 0xecu, 0x78u};
+        if (!is_readable_addr(find_entry, sizeof(kPrologue))) {
+            state.refused = true;
+            return false;
+        }
+
+        LockCall lock_call{labels->game.lock, labels->game.text_lock};
+        const auto lock_fault = vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &lock_call);
+        if (lock_fault.faulted) {
+            state.refused = true;
+            log_runtime_fault("item catalog text-label lock faulted: ",
+                              reinterpret_cast<const void*>(labels->game.lock), lock_fault);
+            return false;
+        }
+        struct Unlock {
+            vise::core::TextLabelsNative* native = nullptr;
+            bool held = true;
+            ~Unlock()
+            {
+                if (!held || !native)
+                    return;
+                LockCall unlock_call{native->game.unlock, native->game.text_lock};
+                const auto unlock_fault =
+                    vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &unlock_call);
+                if (unlock_fault.faulted) {
+                    native->disabled.store(true, std::memory_order_release);
+                    log_runtime_fault("item catalog text-label unlock faulted: ",
+                                      reinterpret_cast<const void*>(native->game.unlock), unlock_fault);
+                }
+            }
+        } unlock{labels};
+        std::string error;
+        const bool installed = state.hook.install(
+            reinterpret_cast<void*>(find_entry),
+            reinterpret_cast<void*>(&ItemCatalogBridge::wheel_label_resolve),
+            std::span<const uint8_t>(kPrologue, sizeof(kPrologue)), sizeof(kPrologue), &error,
+            &state.original);
+        unlock.held = false;
+        LockCall unlock_call{labels->game.unlock, labels->game.text_lock};
+        const auto unlock_fault =
+            vise::core::invoke_guarded(&ItemCatalogBridge::call_lock_thunk, &unlock_call);
+        if (unlock_fault.faulted) {
+            labels->disabled.store(true, std::memory_order_release);
+            log_runtime_fault("item catalog text-label unlock faulted: ",
+                              reinterpret_cast<const void*>(labels->game.unlock), unlock_fault);
+        }
+        if (!installed) {
+            state.refused = true;
+            log_runtime_message(VISE_LOG_WARN,
+                                std::string("item catalog: text label hook not installed (") + error +
+                                    "); names stay on the catalog row");
+            return false;
+        }
+        state.installed = true;
+        log_runtime_info("item catalog: wheel name labels hooked into text lookup");
+        return true;
+    }
+
+    void publish_label(uint32_t item_id) noexcept
+    {
+        if (!labels_live())
+            return;
+        const uint32_t key = catalog.label_of(item_id);
+        const char* const name = catalog.name_of(item_id);
+        if (key == 0u || name == nullptr || name[0] == '\0')
+            return;
+
+        const char* kept = nullptr;
+        try {
+            std::lock_guard<std::mutex> guard(labels->mutex);
+            kept = labels->words.keep(std::string_view(name));
+        } catch (...) {
+            return;
+        }
+
+        bool hooked = false;
+        if (kept != nullptr) {
+            try {
+                auto& state = label_state();
+                std::lock_guard<std::mutex> writer(state.writer);
+                hooked = ensure_label_hook(state);
+                if (hooked) {
+                    const uint32_t n = state.count.load(std::memory_order_relaxed);
+                    bool found = false;
+                    for (uint32_t i = 0u; i < n && i < state.slots.size(); ++i)
+                        found = found || state.slots[i].key == key;
+                    if (!found && n < state.slots.size()) {
+                        CtorCall ctor{};
+                        ctor.ctor = reinterpret_cast<CtorCall::Ctor>(
+                            reinterpret_cast<uintptr_t>(labels->game.find_entry) - 0x37580d0u + 0x5946c40u);
+                        ctor.entry = &state.slots[n].entry;
+                        ctor.get_words = labels->game.get_words;
+                        ctor.words = kept;
+                        const auto fault =
+                            vise::core::invoke_guarded(&ItemCatalogBridge::ctor_thunk, &ctor);
+                        if (!fault.faulted && ctor.ok) {
+                            state.slots[n].key = key;
+                            state.count.store(n + 1u, std::memory_order_release);
+                        }
+                    }
+                }
+            } catch (...) {
+                hooked = false;
+            }
+        }
+
+        vise::core::NativeCallContext call;
+        const char* const published = kept != nullptr ? kept : name;
+        if (!call.push_u64(key) || !call.push_ptr(published))
+            return;
+        const vise_status_t status = vise::core::text_label_set_native(labels, call);
+        if (status == VISE_OK && call.return_u64() != 0u)
+            return;
+        if (!hooked) {
+            static std::atomic<bool> noted{false};
+            if (!noted.exchange(true, std::memory_order_acq_rel)) {
+                log_runtime_message(VISE_LOG_INFO,
+                                    "item catalog: display name is on the wheel row; "
+                                    "text lookup has no VISE_WHEEL label yet");
+            }
+        }
+    }
+
+    [[nodiscard]] vise_status_t register_live(const vise_wheel_item_v1& item, uint32_t& out_id)
+    {
+        vise::core::WheelCatalogView view{};
+        if (!resolve(view))
+            return VISE_ERR_UNAVAILABLE;
+
+        RegisterWork work{};
+        work.catalog = &catalog;
+        work.view = &view;
+        work.request.item_id = item.item_id;
+        work.request.template_id = item.template_id;
+        work.request.icon_hash = item.icon_hash;
+        work.request.model_hash = item.model_hash;
+        work.request.name = item.name;
+
+        CatalogHold hold(catalog);
+        if (!hold.held)
+            return VISE_ERR_INTERNAL;
+        const auto fault = vise::core::invoke_guarded(&ItemCatalogBridge::register_thunk, &work);
+        if (fault.faulted) {
+            const auto restore_fault =
+                vise::core::invoke_guarded(&ItemCatalogBridge::restore_view_thunk, &work);
+            if (restore_fault.faulted) {
+                log_runtime_fault("item catalog restore after register faulted: ", item.name,
+                                  restore_fault);
+            }
+            log_runtime_fault("item catalog register faulted; row rolled back: ", item.name, fault);
+            return VISE_ERR_INTERNAL;
+        }
+        hold.held = false;
+        catalog.leave();
+        if (work.status != VISE_OK)
+            return work.status;
+        out_id = work.out_id;
+        publish_label(work.out_id);
+        return VISE_OK;
+    }
+
+    static vise_status_t VISE_CALL c_register_item(void* ctx,
+                                                   const vise_wheel_item_v1* item,
+                                                   uint32_t* out_id) noexcept
+    {
+        if (!ctx || !item || !out_id)
+            return VISE_ERR_INVALID_ARG;
+        if (item->size < sizeof(vise_wheel_item_v1) || item->item_id == 0u)
+            return item->size < sizeof(vise_wheel_item_v1) ? VISE_ERR_ABI_MISMATCH
+                                                           : VISE_ERR_INVALID_ARG;
+        auto& self = *static_cast<ItemCatalogBridge*>(ctx);
+        try {
+            return self.register_live(*item, *out_id);
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_registered(void* ctx, uint32_t item_id) noexcept
+    {
+        if (!ctx)
+            return 0;
+        return static_cast<ItemCatalogBridge*>(ctx)->catalog.is_registered(item_id) ? 1 : 0;
+    }
+
+    static uint32_t VISE_CALL c_registered_count(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0u;
+        return static_cast<ItemCatalogBridge*>(ctx)->catalog.registered_count();
+    }
+
+    static vise_status_t VISE_CALL c_list_registered(void* ctx,
+                                                    vise_wheel_item_info_v1* out,
+                                                    uint32_t cap,
+                                                    uint32_t* out_count) noexcept
+    {
+        if (!ctx || !out_count)
+            return VISE_ERR_INVALID_ARG;
+        if (cap == 0u) {
+            *out_count = 0u;
+            return VISE_OK;
+        }
+        if (!out)
+            return VISE_ERR_INVALID_ARG;
+        const uint32_t limit = std::min(cap, vise::core::kWheelMaxCustom);
+        for (uint32_t i = 0u; i < limit; ++i) {
+            if (out[i].size < sizeof(vise_wheel_item_info_v1))
+                return VISE_ERR_ABI_MISMATCH;
+        }
+        try {
+            std::array<vise::core::WheelItemRecord, vise::core::kWheelMaxCustom> records{};
+            uint32_t count = 0u;
+            const auto status = static_cast<ItemCatalogBridge*>(ctx)->catalog.list_registered(
+                records.data(), limit, &count);
+            if (status != VISE_OK)
+                return status;
+            if (count > limit)
+                count = limit;
+            for (uint32_t i = 0u; i < count; ++i) {
+                const uint32_t size = out[i].size;
+                out[i].item_id = records[i].item_id;
+                out[i].template_id = records[i].template_id;
+                out[i].icon_hash = records[i].icon_hash;
+                out[i].model_hash = records[i].model_hash;
+                out[i].name_label = records[i].name_label;
+                out[i].name = records[i].name;
+                out[i].size = size;
+            }
+            *out_count = count;
+            return VISE_OK;
+        } catch (const std::bad_alloc&) {
+            return VISE_ERR_OUT_OF_MEMORY;
+        } catch (...) {
+            return VISE_ERR_INTERNAL;
+        }
+    }
+
+    static int32_t VISE_CALL c_is_available(void* ctx) noexcept
+    {
+        if (!ctx)
+            return 0;
+        try {
+            vise::core::WheelCatalogView view{};
+            return static_cast<ItemCatalogBridge*>(ctx)->resolve(view) ? 1 : 0;
+        } catch (...) {
+            return 0;
+        }
     }
 };
 
@@ -3304,6 +4164,9 @@ void report_script_context_window(std::chrono::steady_clock::time_point now) noe
     g_script_bridge.window_passed = 0u;
 }
 
+bool pin_vise_core() noexcept;
+#include "vehicle_labels.inc"
+
 constexpr uint64_t kGetFrameCountHash = 0x030EFF3E882056A7ull;  // MISC::GET_FRAME_COUNT
 
 struct FrameCountRead {
@@ -3382,7 +4245,9 @@ void script_tick_detour(void* script_thread)
         }
     }
 
-    vise::core::game_ui_map_rows_tick();
+    // Runs on every interpreter visit, including while the menu is closed.
+    // A fault in the map-row drain must not kill the script thread.
+    (void)vise::core::invoke_guarded([](void*) { vise::core::game_ui_map_rows_tick(); }, nullptr);
 
     // Dispatch VISE plugins BEFORE orig(script_thread) executes.
     // At entry to scrThread_interp (0x03DE2550), tls[0]+0x1478 == script_thread, m_vmState == 1,
@@ -3510,8 +4375,10 @@ void script_tick_detour(void* script_thread)
                                     // Game text labels a script gave words: point them
                                     // at those words again if the game reloaded its
                                     // tables (at most once a second).
-                                    if (g_script_bridge.text_labels)
+                                    if (g_script_bridge.text_labels) {
+                                        vehicle_labels::start(*g_script_bridge.text_labels);
                                         vise::core::keep_text_labels(*g_script_bridge.text_labels, now);
+                                    }
                                 }
                             } catch (...) {
                             }
@@ -3520,7 +4387,7 @@ void script_tick_detour(void* script_thread)
 
                             const uint64_t ticks =
                                 g_script_bridge.total_ticks.fetch_add(1u, std::memory_order_relaxed) + 1u;
-                            g_tick_count.store(ticks, std::memory_order_relaxed);
+                            publish_runtime_tick_count(ticks);
                             report_script_context_window(now);
                         }
                     }
@@ -4608,6 +5475,11 @@ std::string format_config_summary(const vise::core::CoreConfig& config)
            " log_level=" + std::string(log_level_label(config.min_log_level)) +
            " enable_luau_watch=" + std::string(config.enable_luau_watch ? "true" : "false") +
            " enable_overlay=" + std::string(config.enable_overlay ? "true" : "false") +
+           " overlay_defer_until_ready=" +
+           std::string(config.overlay_defer_until_ready ? "true" : "false") +
+           " overlay_init_delay_ms=" + std::to_string(config.overlay_init_delay_ms) +
+           " frame_gen_compat=" +
+           std::string(vise::core::frame_gen_compat_mode_name(config.frame_gen_compat)) +
            (!config.enable_save_blob ? " enable_save_blob=false" : "") +
            (config.stop_game_watchdog ? " stop_game_watchdog=true" : "") +
            (config.dev_bridge_enabled
@@ -4681,6 +5553,83 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
 
     return std::nullopt;
 }
+
+// The host owns the core module until all notifications have returned.
+// Never hand out plugin addresses. The first core session is the only one
+// eligible for startup, so a stale notification cannot enter a later session.
+struct StartupParticipation {
+    vise_vfs::ProviderSession users{};
+    vise_vfs_filesystem_ready_fn ready = nullptr;
+    std::atomic<DWORD> phase2_thread{0};
+    std::uintptr_t coordinator_image = 0;
+    DWORD loader_thread = 0;
+    using Mount1021 = int (VISE_CALL*)(std::uintptr_t);
+    Mount1021 mount = nullptr;
+    std::atomic<bool> delivered{false};
+
+    // Secondary rejection check only. The synchronous host event supplies
+    // ownership and ordering. Never use a state snapshot to schedule work.
+    bool in_startup_window() const noexcept
+    {
+        if (!coordinator_image || GetCurrentThreadId() == loader_thread)
+            return false;
+        struct States {
+            short current = 0;
+            short requested = 0;
+            short pending = 0;
+        } states{};
+        SIZE_T copied = 0;
+        // 1.0.2.1: 000661E4 selects the coordinator, 053EBED8 reads its states.
+        return ReadProcessMemory(GetCurrentProcess(),
+                                  reinterpret_cast<const void*>(coordinator_image + 0x071273B0u),
+                                  &states, sizeof(states), &copied) != FALSE &&
+               copied == sizeof(states) && states.current == 2 && states.requested == 2 &&
+               states.pending == -1;
+    }
+
+    void prepare(vise::offline::PluginManager& manager, std::uintptr_t supported_image)
+    {
+        auto query = manager.find_loaded_symbol<vise_vfs_startup_query_fn>(VISE_VFS_STARTUP_QUERY_V1);
+        auto fn = vise_vfs_discover_startup_v1(query);
+        if (!fn || !users.begin_publication())
+            return;
+        wchar_t opt[2]{};
+        if (supported_image &&
+            GetEnvironmentVariableW(L"VISE_PRIVATE_STARTUP_ADDONS", opt, 2) == 1 && opt[0] == L'1' &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_XML_CONTROL", nullptr, 0) &&
+            !GetEnvironmentVariableW(L"VISE_PRIVATE_MOUNT_CONTROL", nullptr, 0)) {
+            mount = manager.find_loaded_symbol<Mount1021>("vise_vfs_private_mount_1021");
+        }
+        coordinator_image = supported_image;
+        loader_thread = GetCurrentThreadId();
+        ready = fn;
+        users.finish_publication(true);
+    }
+
+    void retire()
+    {
+        users.stop_acquisitions();
+        // Runs only on the owner worker, outside loader and dispatch locks.
+        while (!users.wait_for_adapter_drain(std::chrono::seconds(1))) {
+        }
+        mount = nullptr;
+        ready = nullptr;
+    }
+};
+
+StartupParticipation startup_participation;
+
+struct StartupRetirement {
+    bool active = true;
+    void stop()
+    {
+        if (active) {
+            startup_participation.retire();
+            active = false;
+        }
+    }
+    ~StartupRetirement() { stop(); }
+};
 
 struct TraceConfig {
     bool enabled = false;
@@ -4869,11 +5818,13 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
-        g_tick_count.store(0u, std::memory_order_relaxed);
+        reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
         g_vicehook_overlay_skip_logged.store(false, std::memory_order_relaxed);
         g_vicehook_overlay_blocked.store(!config.enable_overlay, std::memory_order_relaxed);
+        g_overlay_defer_until_ready.store(config.overlay_defer_until_ready, std::memory_order_release);
+        g_overlay_init_delay_ms.store(config.overlay_init_delay_ms, std::memory_order_release);
 #endif
         g_state.store(VISE_CORE_WAITING_FOR_IMAGE, std::memory_order_release);
 
@@ -4954,7 +5905,7 @@ public:
         g_failed_plugins.store(0u, std::memory_order_relaxed);
         g_reloadable_plugins.store(0u, std::memory_order_relaxed);
         g_matched_image_base.store(0u, std::memory_order_relaxed);
-        g_tick_count.store(0u, std::memory_order_relaxed);
+        reset_runtime_tick_count();
         g_luau_watch_active.store(0u, std::memory_order_relaxed);
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
         g_vicehook_overlay_blocked.store(false, std::memory_order_relaxed);
@@ -5322,6 +6273,23 @@ private:
             bool warned_unmatched = false;
 
             while (true) {
+                const void* hint_base = nullptr;
+                uint64_t hint_size = 0;
+                {
+                    std::scoped_lock hint_lock(g_image_hint_mutex);
+                    hint_base = g_image_hint_base;
+                    hint_size = g_image_hint_size;
+                }
+                for (const auto& profile : profiles) {
+                    auto candidate = vise::core::match_mapped_pe_for_profile(hint_base, hint_size, profile);
+                    if (candidate) {
+                        match = std::move(candidate);
+                        matched_profile = &profile;
+                        break;
+                    }
+                }
+                if (match)
+                    break;
                 for (const auto& profile : profiles) {
                     auto candidate = vise::core::find_mapped_pe_for_profile(profile);
                     if (candidate.has_value()) {
@@ -5435,6 +6403,7 @@ private:
             SpawnInterceptHooks spawn_intercept_hooks{};
             AnimPoseBridge anim_pose_bridge{};
             ShopCatalogBridge shop_catalog_bridge{};
+            ItemCatalogBridge item_catalog_bridge{};
             vise::core::PedSpawnNative ped_spawn_state{};
             vise::core::ObjectSpawnNative object_spawn_state{};
             vise::core::ItemGiveNative item_give_state{};
@@ -5442,6 +6411,9 @@ private:
             vise::core::SubtitleNative subtitle_state{};
             vise::core::GpsRouteNative gps_route_state{};
             vise::core::CashNative cash_state{};
+            // Process lifetime, not this worker's: a core restart has to put
+            // back the scales this native replaced, and a fault stays latched.
+            static vise::core::FragBreakingNative frag_breaking_state{};
             vise::core::ClothingInventoryNative clothing_inventory_state{};
             vise::core::StoryFlow story_state{};
             bool text_labels_offered = false;
@@ -6199,6 +7171,8 @@ private:
                     reinterpret_cast<uintptr_t>(vehicle_create_state.game.submit));
                 anim_pose_bridge.locate(matched_base, match->identity.image_size);
                 shop_catalog_bridge.locate(matched_base, match->identity.image_size);
+                item_catalog_bridge.locate(matched_base, match->identity.image_size,
+                                           text_labels_offered ? &text_labels_state : nullptr);
             }
 
             if (objective_text_cfg.has_value()) {
@@ -6229,6 +7203,38 @@ private:
             } else {
                 log(VISE_LOG_INFO, std::string(vise::core::gps_route_native_name) +
                                        " not offered");
+            }
+
+            // VISE::_SET_ENTITY_CAN_BREAK: 1.0.2.1 only, the fragment code checked byte for byte.
+            // After a fault it stays off until the game restarts, across core restarts too.
+            static std::atomic<bool> frag_breaking_faulted{false};
+            if (frag_breaking_faulted.load(std::memory_order_acquire)) {
+                log(VISE_LOG_WARN, std::string(vise::core::frag_breaking_native_name) +
+                                       " not offered: it faulted earlier in this game");
+            } else if (matched_profile->build == "1.0.2.1" &&
+                       !native_registry.contains(vise::core::frag_breaking_native_hash)) {
+                if (const char* refused = vise::core::resolve_frag_breaking(
+                        static_cast<uintptr_t>(matched_base), frag_breaking_state.game)) {
+                    log(VISE_LOG_WARN, std::string(vise::core::frag_breaking_native_name) +
+                                           " not offered: " + refused);
+                } else {
+                    frag_breaking_state.thread_ready = &has_valid_title_thread_tls;
+                    frag_breaking_state.on_fault = [](const void* target,
+                                                      const vise::core::FaultReport& report) noexcept {
+                        frag_breaking_faulted.store(true, std::memory_order_release);
+                        try {
+                            log_runtime_fault(std::string(vise::core::frag_breaking_native_name) +
+                                                  ": game call faulted; it is off until the game restarts",
+                                              target, report);
+                        } catch (...) {
+                        }
+                    };
+                    if (native_registry.register_native(vise::core::frag_breaking_native_hash,
+                                                        &vise::core::frag_breaking_native,
+                                                        &frag_breaking_state,
+                                                        vise::core::frag_breaking_native_name) == VISE_OK)
+                        log(VISE_LOG_INFO, std::string(vise::core::frag_breaking_native_name) + " ready");
+                }
             }
 
             // VISE::_ADD_CASH: 1.0.2.1 only, its inventory code checked byte for byte.
@@ -6330,7 +7336,7 @@ private:
 
             // Game UI detours: every entry pattern below is a complete, non-RIP-relative
             // x86-64 prologue verified for 1.0.2.1.
-            vise::core::InlineHook text_lookup_hook{};
+            static vise::core::InlineHook text_lookup_hook{};
             vise::core::InlineHook button_event_hook{};
             vise::core::InlineHook radio_parser_hook{};
             vise::core::InlineHook asset_override_hook{};
@@ -6341,7 +7347,7 @@ private:
             vise::core::JumpHook pause_send_hook{};
             vise::core::JumpHook pause_route_hook{};
             vise::core::InlineHook settings_count_hook{};
-            vise::core::InlineHook settings_change_hook{};
+            static vise::core::InlineHook settings_change_hook{};
             vise::core::NearHook phone_register_hook{};
             vise::core::NearHook phone_unregister_hook{};
             vise::core::NearHook phone_field_hook{};
@@ -6378,15 +7384,22 @@ private:
                     0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
                 };
                 std::string hook_error;
-                std::atomic<void*> text_trampoline{nullptr};
-                if (text_lookup_hook.install(
-                        reinterpret_cast<void*>(static_cast<uintptr_t>(
-                            matched_base + 0x37580D0u)),
-                        reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
-                        text_prologue, text_prologue.size(), &hook_error, &text_trampoline)) {
-                    vise::core::game_ui_text_hook_install(text_trampoline.load());
+                auto& text_trampoline = vise::core::game_ui_text_original();
+                void* const text_target = reinterpret_cast<void*>(
+                    static_cast<uintptr_t>(matched_base + 0x37580D0u));
+                const bool text_stock = text_lookup_hook.install(
+                    text_target,
+                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                    text_prologue, text_prologue.size(), &hook_error, &text_trampoline);
+                const bool text_chained = !text_stock && text_lookup_hook.install_lmb_relay(
+                    text_target,
+                    reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
+                    text_prologue, &hook_error, &text_trampoline);
+                if (text_stock || text_chained) {
                     text_hook_ok = true;
-                    log(VISE_LOG_INFO, "game ui: text lookup hook installed");
+                    log(VISE_LOG_INFO, text_chained
+                        ? "game ui: text lookup hook chained in front of LMB relay"
+                        : "game ui: text lookup hook installed");
                 } else {
                     log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
                 }
@@ -6483,8 +7496,8 @@ private:
                     0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
                 };
                 std::string hook_error;
-                std::atomic<void*> count_trampoline{nullptr};
-                std::atomic<void*> change_trampoline{nullptr};
+                auto& count_trampoline = vise::core::game_ui_settings_count_original();
+                auto& change_trampoline = vise::core::game_ui_settings_change_original();
                 const auto at = [matched_base](uint32_t rva) {
                     return reinterpret_cast<void*>(
                         static_cast<uintptr_t>(matched_base + rva));
@@ -6494,13 +7507,21 @@ private:
                     reinterpret_cast<void*>(&vise::core::game_ui_settings_section_count),
                     count_prologue, count_prologue.size(), &hook_error, &count_trampoline);
                 hook_error.clear();
-                const bool change_ok = count_ok && settings_change_hook.install(
+                const bool change_stock = count_ok && settings_change_hook.install(
                     at(0x23A7A20u),
                     reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
                     change_prologue, change_prologue.size(), &hook_error, &change_trampoline);
+                const bool change_chained = count_ok && !change_stock &&
+                    settings_change_hook.install_lmb_relay(
+                        at(0x23A7A20u),
+                        reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
+                        change_prologue, &hook_error, &change_trampoline);
+                const bool change_ok = change_stock || change_chained;
                 if (count_ok && change_ok) {
-                    vise::core::game_ui_settings_hook_install(
-                        count_trampoline.load(), change_trampoline.load());
+                    g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
+                        change_trampoline.load(std::memory_order_acquire));
+                    if (change_chained)
+                        log(VISE_LOG_INFO, "game ui: settings change hook chained in front of LMB relay");
                     vise::core::game_ui_set_settings_ready(g_game_ui, true);
                     log(VISE_LOG_INFO, "game ui settings rows: ready (two detours installed)");
                 } else {
@@ -7012,6 +8033,12 @@ private:
                                 *static_cast<vise::core::GameUiRuntime*>(user), row_id,
                                 page_active, restore_focus);
                         },
+                        [](void* user, std::string_view label, uint32_t icon_kind,
+                           uint32_t icon_index, uint64_t icon_key, uint32_t* out_id) noexcept {
+                            return vise::core::game_ui_pause_plugin_row_add_ex(
+                                *static_cast<vise::core::GameUiRuntime*>(user), label,
+                                icon_kind, icon_index, icon_key, out_id);
+                        },
                     };
                     core_ref.set_pause_menu_backend(&backend);
                     vise::core::game_ui_set_pause_callbacks(
@@ -7297,13 +8324,16 @@ private:
             };
 #endif
             vise::compat::ViceHookHostAttachment vicehook_compat(core);
+            std::size_t vicehook_hud_callbacks = 0u;
             using vise::offline::detail::inspect_vicehook_binary;
             using vise::offline::detail::ViceHookBinary;
             const auto attach_vicehook = [&] {
                 for (const auto& dir : {root_path, root_path / "compat", plugins_dir}) {
                     const auto candidate = dir / "ViceHook.dll";
+                    const auto hud_before = core.hud_count();
                     if (inspect_vicehook_binary(candidate) == ViceHookBinary::vise_bridge &&
                         vicehook_compat.attach_from_path(candidate, &vicehook_options)) {
+                        vicehook_hud_callbacks = core.hud_count() - hud_before;
                         log(VISE_LOG_INFO, "attached ViceHook compatibility bridge from '" +
                                                path_to_utf8(vicehook_compat.path()) + "'");
                         return true;
@@ -7363,6 +8393,12 @@ private:
             }
 
             const auto report = manager.load_directory(plugins_dir);
+            StartupRetirement startup_retirement;
+            const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+                                          match->identity.image_size == 184995840u &&
+                                          match->identity.coff_timestamp == 0x6AF783D4u;
+            startup_participation.prepare(
+                manager, coordinator_1021 ? static_cast<std::uintptr_t>(matched_base) : 0u);
             for (const auto& plugin_name : manager.loaded_names()) {
                 log(VISE_LOG_INFO, "loaded plugin '" + plugin_name + "'");
             }
@@ -7449,6 +8485,27 @@ private:
                 }
             }
 
+            const auto luau_set_item_catalog_bridge =
+                manager.find_loaded_symbol<vise_luau_set_item_catalog_bridge_fn>(
+                    "vise_luau_set_item_catalog_bridge", "vise-luau.asi");
+            bool luau_item_bound = false;
+            if (luau_set_item_catalog_bridge != nullptr) {
+                const vise_status_t bound = luau_set_item_catalog_bridge(item_catalog_bridge.api());
+                if (bound == VISE_OK) {
+                    luau_item_bound = true;
+                    const auto* item_api = item_catalog_bridge.api();
+                    const bool item_ready = item_api->is_available &&
+                                             item_api->is_available(item_api->ctx) != 0;
+                    log(VISE_LOG_INFO,
+                        std::string("Luau item catalog bridge bound (ready=") +
+                            (item_ready ? "yes" : "no") + ")");
+                } else {
+                    log(VISE_LOG_WARN,
+                        std::string("Luau item catalog bridge refused (status=") +
+                            vise_status_name(bound) + ")");
+                }
+            }
+
             std::filesystem::path scripts_dir =
                 root_path / utf8_to_path(config.scripts_dir);
             if (!scripts_dir.is_absolute()) {
@@ -7493,7 +8550,7 @@ private:
             };
             publish_plugin_counts(manager.counts());
             g_matched_image_base.store(matched_base, std::memory_order_relaxed);
-            g_tick_count.store(0u, std::memory_order_relaxed);
+            reset_runtime_tick_count();
             g_state.store(VISE_CORE_ACTIVE, std::memory_order_release);
 
 #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
@@ -7541,6 +8598,19 @@ private:
                 overlay_cfg.enable_insert_toggle = !vise_menu_loaded;
                 overlay_cfg.enable_f2_toggle = false;
                 overlay_cfg.use_default_window = false;
+                overlay_cfg.frame_gen_compat = config.frame_gen_compat;
+                overlay_cfg.in_process_overlay_required =
+                    vise::core::frame_gen_overlay_required(manager.has_vicehook_plugins(),
+                        core.hud_count(), vicehook_hud_callbacks, core.ui_count());
+                if (overlay_cfg.frame_gen_compat == vise::core::FrameGenCompatMode::automatic &&
+                    overlay_cfg.in_process_overlay_required &&
+                    vise::core::frame_gen_stack_detected(
+                        vise::core::query_frame_gen_signals(overlay_cfg.frame_gen_compat))) {
+                    log(VISE_LOG_INFO,
+                        "Frame generation stack detected while in-process overlay consumers are active; "
+                        "keeping DX12 overlay enabled (set frame_gen_compat = safe in vise.ini to "
+                        "prioritize DLSS/FSR Frame Generation over in-process ViceHook overlays)");
+                }
                 overlay.set_render_fn([&core]() {
                     std::unique_lock<std::mutex> core_lock(g_core_dispatch_mutex, std::try_to_lock);
                     if (core_lock.owns_lock()) {
@@ -7592,7 +8662,19 @@ private:
                         (void)luau_dispatch_ui(overlay.visible() ? 1 : 0);
                     if (core.hud_count() > 0u) {
                         const auto draw_api = vise::core::make_public_overlay_draw_api(&overlay);
-                        (void)core.dispatch_hud(&draw_api);
+                        vise::offline::Core::HudCallbackScope scope{};
+                        scope.context = &overlay;
+                        scope.save = [](void* ctx) noexcept -> uint64_t {
+                            const auto saved =
+                                static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->clip_depth();
+                            return static_cast<uint64_t>(saved.stack_depth);
+                        };
+                        scope.restore = [](void* ctx, uint64_t packed) noexcept {
+                            vise::core::Dx12ImGuiOverlay::ClipDepth saved{};
+                            saved.stack_depth = static_cast<std::size_t>(packed);
+                            static_cast<vise::core::Dx12ImGuiOverlay*>(ctx)->restore_clip_depth(saved);
+                        };
+                        (void)core.dispatch_hud(&draw_api, &scope);
                     }
                 });
                 overlay.set_key_fn([&core](uint32_t vk, bool down, uint32_t mods) {
@@ -7602,34 +8684,80 @@ private:
                     const auto blocked = vicehook_compat.control().key_blocked;
                     return blocked && blocked(vk);
                 });
+                if (config.overlay_defer_until_ready) {
+                    log(VISE_LOG_INFO,
+                        "DX12 overlay probe deferred until the first script tick plus " +
+                            std::to_string(config.overlay_init_delay_ms) +
+                            " ms (avoids the NVIDIA boot shader-compile deadlock)");
+                } else {
+                    log(VISE_LOG_WARN,
+                        "overlay_defer_until_ready=false: DX12 probe may run during boot shader compilation");
+                }
                 try {
                     const auto install = [&, overlay_cfg, vise_menu_loaded, menu_install_pending](
                                              std::stop_token stop) {
                         try {
-                            // Menu hooks first so the core can come off the chain before plugin shutdown.
-                            if (!vise::core::wait_for_dx12_overlay_ready(stop, menu_install_pending))
-                                return;
+                            bool logged_transient = false;
+                            while (!stop.stop_requested()) {
+                                // Menu hooks first so the core can come off the chain before plugin shutdown.
+                                // Boot settle is required: D3D12Core + a visible window is true while
+                                // VODKA is still compiling boot pipelines (frame 3, no script tick).
+                                if (!vise::core::wait_for_dx12_overlay_ready(
+                                        stop, menu_install_pending, &overlay_boot_settled))
+                                    return;
 
-                            const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
-                            if (overlay.wrapper_detected())
-                                log(VISE_LOG_WARN, "DX12 wrapper detected: probe entry points differ. "
-                                                   "Using verified live slots. Private vtables may limit overlay coverage.");
-                            if (FAILED(overlay_hr)) {
+                                const HRESULT overlay_hr = overlay.install_auto_hook(overlay_cfg);
+                                if (SUCCEEDED(overlay_hr)) {
+                                    if (overlay.wrapper_detected())
+                                        log(VISE_LOG_WARN,
+                                            "DX12 wrapper detected: probe entry points differ. "
+                                            "Using verified live slots. Private vtables may limit overlay coverage.");
+                                    {
+                                        std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
+                                        g_active_dx12_overlay = &overlay;
+                                    }
+                                    log(VISE_LOG_INFO,
+                                        vise_menu_loaded
+                                            ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
+                                            : "DX12 ImGui overlay installed (toggle: Insert)");
+                                    return;
+                                }
+
+                                const auto hr_bits = static_cast<uint32_t>(overlay_hr);
+                                if (vise::core::is_frame_gen_safe_skip(hr_bits)) {
+                                    // The in-process DX12 hook stays off. vise-menu.asi
+                                    // keeps drawing on its external D3D11 overlay.
+                                    overlay_teardown.reset();
+                                    log(VISE_LOG_INFO, vise::core::frame_gen_safe_skip_message());
+                                    return;
+                                }
+                                if (vise::core::overlay_device_failure_is_transient(hr_bits)) {
+                                    if (!logged_transient) {
+                                        logged_transient = true;
+                                        log(VISE_LOG_WARN,
+                                            "DX12 overlay probe hit a transient device error (hr=" +
+                                                format_hex_u32(hr_bits) +
+                                                "); retrying after the game is ticking");
+                                    }
+                                    uint32_t slept = 0u;
+                                    while (slept < vise::core::overlay_probe_retry_ms &&
+                                           !stop.stop_requested()) {
+                                        const uint32_t remain =
+                                            vise::core::overlay_probe_retry_ms - slept;
+                                        const uint32_t slice = remain < 50u ? remain : 50u;
+                                        Sleep(static_cast<DWORD>(slice));
+                                        slept += slice;
+                                    }
+                                    continue;
+                                }
+
                                 overlay_teardown.reset();
                                 log(VISE_LOG_WARN,
                                     "DX12 ImGui overlay installation failed (hr=" +
-                                        format_hex_u32(static_cast<uint32_t>(overlay_hr)) +
+                                        format_hex_u32(hr_bits) +
                                         "); continuing without overlay");
                                 return;
                             }
-                            {
-                                std::lock_guard<std::mutex> lock(g_active_overlay_mutex);
-                                g_active_dx12_overlay = &overlay;
-                            }
-                            log(VISE_LOG_INFO,
-                                vise_menu_loaded
-                                    ? "DX12 ImGui overlay installed (Insert toggle yielded to vise-menu.asi)"
-                                    : "DX12 ImGui overlay installed (toggle: Insert)");
                         } catch (...) {
                             overlay_teardown.reset();
                             log(VISE_LOG_WARN, "DX12 ImGui overlay installation failed");
@@ -7758,7 +8886,7 @@ private:
                     std::lock_guard<std::mutex> core_lock(g_core_dispatch_mutex);
                     (void)core.dispatch(dt_seconds);
                     note_perf_hitch(core);
-                    g_tick_count.store(ticks, std::memory_order_relaxed);
+                    publish_runtime_tick_count(ticks);
                 },
                 publish_plugin_counts, [&] {
                     const auto& control = vicehook_compat.control();
@@ -7838,6 +8966,11 @@ private:
                 (void)luau_set_anim_pose_bridge(nullptr);
                 luau_anim_pose_bound = false;
             }
+            if (luau_item_bound && luau_set_item_catalog_bridge != nullptr) {
+                (void)luau_set_item_catalog_bridge(nullptr);
+                luau_item_bound = false;
+            }
+            item_catalog_bridge.shutdown();
             if (luau_shop_bound && luau_set_shop_bridge != nullptr) {
                 (void)luau_set_shop_bridge(nullptr);
                 luau_shop_bound = false;
@@ -7918,6 +9051,10 @@ private:
             core.set_native_registry(nullptr);
             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
             log(VISE_LOG_INFO, "unloading plugins");
+            startup_retirement.stop();
+            const auto phase2_tid = startup_participation.phase2_thread.load();
+            if (phase2_tid != 0u)
+                log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
             manager.unload_all();
             vicehook_compat.detach();
             g_luau_watch_active.store(0u, std::memory_order_relaxed);
@@ -8011,6 +9148,62 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
         DisableThreadLibraryCalls(hinst);
     }
     return TRUE;
+}
+
+// Only the original v1 filesystem barrier may trigger resolver installation.
+// A Phase 2 notification alone never calls this function.
+vise_vfs_startup_result VISE_CALL forward_filesystem_ready(void) noexcept
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease)
+            return VISE_VFS_NO_RUNTIME;
+        if (startup.delivered.exchange(true))
+            return VISE_VFS_UNAVAILABLE;
+        return startup.ready();
+    } catch (...) {
+        return VISE_VFS_UNAVAILABLE;
+    }
+}
+
+// Optional host adapter entry. Called synchronously by the lifecycle owner
+// at phase 2, never by plugin discovery. Private mount is explicitly opt-in.
+VISE_CORE_API int VISE_CALL vise_core_notify_phase2_v1(void)
+{
+    try {
+        auto& startup = startup_participation;
+        auto lease = startup.users.acquire();
+        if (!lease || !startup.in_startup_window())
+            return 0;
+        DWORD empty = 0;
+        if (!startup.phase2_thread.compare_exchange_strong(empty, GetCurrentThreadId()))
+            return 0;
+        // The reference adapter disarms its per-thread trigger before entry.
+        // Never forward to the global resolver barrier from this context.
+        if (startup.mount) {
+            const int mounted = startup.mount(startup.coordinator_image);
+            std::fprintf(stderr, "VISE_NATIVE_MOUNT thread=%lu published=%d\n",
+                         static_cast<unsigned long>(GetCurrentThreadId()), mounted);
+        }
+        return 1;
+    } catch (...) {
+        return 0;
+    }
+}
+
+VISE_CORE_API const vise_vfs_startup_api_v1* VISE_CALL vise_vfs_query_startup_v1(void)
+{
+    static const vise_vfs_startup_api_v1 table{
+        sizeof(vise_vfs_startup_api_v1), 1u, &forward_filesystem_ready};
+    return &table;
+}
+
+VISE_CORE_API void VISE_CALL vise_core_set_game_image(const void* image_base, uint64_t image_size)
+{
+    std::scoped_lock lock(g_image_hint_mutex);
+    g_image_hint_base = image_base;
+    g_image_hint_size = image_size;
 }
 
 VISE_CORE_API int VISE_CALL vise_core_bootstrap(const wchar_t* root_dir)

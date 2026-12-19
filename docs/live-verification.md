@@ -68,5 +68,5 @@ This matrix records live-game and runtime compatibility verification for **VISE 
 Alongside live-game verification on `1.0.2.1`, every release candidate is gated by:
 
 - **Cross-platform CTest suite**: Windows x64 MSVC (`/WX`), Linux x64 GCC (ASan + UBSan + LSan), and Linux x64 Clang (`-Werror`) covering Core ABI `1.7`, hooks, DX12 overlay/ring-buffer logic, save-blob, story flow, ViceHook `0.10.1` & ScriptHook-VI compat, VFS `ReadableRegions`, `vise-menu` garage/prop sets/save protection, and Luau `0.748` sandboxing.
-- **Static import hygiene**: all 6 shipped Windows `.asi` plugins verified strictly `KERNEL32.dll`-only (no static `SDL3.dll`, `d3d12.dll`, or MSVC runtime DLL dependency).
+- **Static import hygiene**: all 7 shipped Windows `.asi` plugins verified strictly `KERNEL32.dll`-only (no static `SDL3.dll`, `d3d12.dll`, or MSVC runtime DLL dependency).
 - **Repository & portal checks**: `python scripts/check-repo-integrity.py` (`11/11`), `python scripts/sync-luau-stubs.py --check`, `python scripts/validate-luau-scripts.py --strict --check` (`85` scripts), and `python scripts/build-docs-site.py --check`.

@@ -122,6 +122,8 @@ struct GameUiGame {
     void* (*pause_find_attribute)(void* element, const char* name) = nullptr;
     // The title's own panel test: returns the widget when it can hold children.
     void* (*pause_is_panel)(void* node) = nullptr;
+    // Portable hosts can inject visibility; production reads the verified screen table.
+    bool (*pause_is_open)() = nullptr;
 
     // Settings rows: the native rows builder (byte-checked before use).
     int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
@@ -354,10 +356,22 @@ struct GameUiRuntime {
         uint32_t id = 0u;
         uint32_t label = 0u;  // text-hook heading hash
         uint32_t button = 0u; // text-hook button label hash
+        uint32_t icon_index = 5u; // stock source child (Settings by default)
         std::string body;
         void* widget = nullptr; // the row widget found at attach
         uint64_t page = 0u;     // open alert page, 0 when closed
     };
+    struct PauseBuild {
+        struct Row {
+            uint32_t id = 0u;
+            uint32_t label = 0u;
+            uint32_t icon_index = 5u;
+        };
+        std::array<Row, 4> rows{};
+        std::size_t count = 0u;
+        bool valid = false;
+    };
+    PauseBuild pause_build{}; // guarded by pause_mutex; stable through parse/attach
     struct SettingsRowEntry {
         bool active = false;
         uint32_t id = 0u;
@@ -372,7 +386,15 @@ struct GameUiRuntime {
     std::atomic<uint32_t> pause_active_rows{0u};
     std::array<void*, 8> pause_sources{};
     std::atomic<std::size_t> pause_source_next{0u};
+    // Lists shaped like the pause list but not in a stack panel item, logged up to four.
+    std::atomic<uint32_t> pause_look_alike_reports{0u};
     int32_t pause_focused = -1;
+    bool pause_open = false;
+    bool pause_focus_live = false;
+    void* pause_router = nullptr; // original router delivering focus, never an Accept guess
+    std::array<uint32_t, 3> pause_router_counts{};
+    // Focus came inside the router's dispatch: restamp its counts when it returns.
+    bool pause_router_stamp_pending = false;
     int32_t (*pause_on_select)(void* user, uint32_t row_id) noexcept = nullptr;
     int32_t (*pause_on_command)(void* user, uint32_t row_id, uint32_t kind,
                                 uint64_t event_rva, void* router, void* event) noexcept = nullptr;
@@ -433,6 +455,35 @@ struct GameUiRuntime {
         uint8_t previous_visible = 0u;
         uint8_t previous_open = 0u;
     };
+    // The same Accept can be peeked twice before the queue drains.
+    // Guarded by phone_mutex. The record is compared only, never dereferenced.
+    struct PhoneAccept {
+        void* record = nullptr;
+        uint32_t app_id = 0u;
+        uint32_t index = 0u;
+    };
+    PhoneAccept phone_accept{};
+    // Accepts that mods take from the phone's script (phone_select_watch):
+    // a Select event on the phone channel whose parameter is a watched hash is
+    // cleared before the script reads it and counted for phone_select_poll.
+    // Guarded by phone_mutex; select_watch_count mirrors the number of watches
+    // so the event detour skips the lock when none is set.
+    struct PhoneSelectWatch {
+        uint32_t hash = 0u;
+        uint32_t holders = 0u;
+        uint32_t count = 0u;
+    };
+    static constexpr std::size_t phone_select_watch_max = 16u;
+    std::array<PhoneSelectWatch, phone_select_watch_max> phone_select_watches{};
+    std::atomic<uint32_t> phone_select_watch_count{0u};
+    // The script's event record and parameter last taken, so a record that is
+    // presented again before the queue moves on is not counted twice.
+    void* phone_select_taken_record = nullptr;
+    uint32_t phone_select_taken_hash = 0u;
+    // Unwatched events (type << 32 | parameter) already named in the log
+    // (16 per session).
+    std::array<uint64_t, 16> phone_select_seen{};
+    std::size_t phone_select_seen_count = 0u;
     struct PhoneMessageSource {
         uint64_t tables = 0u;
         uint64_t heap_base = 0u;
@@ -445,6 +496,9 @@ struct GameUiRuntime {
     std::atomic<bool> phone_events_ready{false};
     std::atomic<bool> phone_disabled{false};
     std::atomic<uint64_t> phone_home{0u};
+    // Offset from the registered object's fields (+8), selected by a validated clear.
+    // The script class layout survives home recreation; reset when hooks/runtime reset.
+    std::atomic<uint64_t> phone_grid_offset{0x28u};
     std::atomic<uint64_t> phone_contacts_obj{0u};
     std::atomic<uint64_t> phone_call_screen{0u}; // UiCallScreen object + 8 (VM field base)
     std::atomic<uint64_t> phone_wallpaper{0u};
@@ -497,12 +551,27 @@ struct GameUiRuntime {
     uint32_t next_phone_app_id = phone_first_app_id;
     uint64_t next_phone_app_order = 1u;
     struct PhoneContact {
+        struct CallableEvent {
+            uint32_t kind = 0u;
+            int32_t choice = -1;
+            uint32_t call_id = 0u;
+        };
         uint32_t id = 0u;
         uint32_t label_hash = 0u;
         uint32_t rendered_label_hash = 0u;
         uint64_t picture_key = 0u;
         uint32_t pending_calls = 0u;
         bool active = false;
+        bool callable = false;
+        bool arm_call = true;
+        uint32_t choice_count = 0u;
+        uint32_t armed_call_id = 0u;
+        uint32_t callable_event_head = 0u;
+        uint32_t callable_event_count = 0u;
+        char name[256]{};
+        char subtitle[256]{};
+        char choices[VISE_GAMEUI_PHONE_CONTACT_MAX_CHOICES][64]{};
+        CallableEvent callable_events[4]{};
     };
     bool phone_contact_symbols_ok = false;
     bool phone_item_source_symbols_ok = false;
@@ -513,6 +582,7 @@ struct GameUiRuntime {
     std::atomic<uint32_t> phone_contacts_total_count{0u};
     std::atomic<uint32_t> phone_contacts_row_prefab{0u};
     std::array<PhoneContact, 8> phone_contacts{};
+    uint32_t phone_callable_selected = 0u;
     static constexpr uint32_t first_phone_contact_id = 0x56430001u;
     static constexpr uint32_t phone_contact_id_count = 0xFFFFu;
     uint32_t next_phone_contact_id = first_phone_contact_id;
@@ -818,6 +888,7 @@ inline constexpr uint64_t gameui_prompt_set_control_action_hash = 0x6B5F7DA74ACA
 inline constexpr uint64_t gameui_prompt_set_type_hash = 0x6406DC4E0B5A3BAFull;
 inline constexpr uint64_t gameui_prompt_set_standard_mode_hash = 0x66888BE43399A986ull;
 inline constexpr uint64_t gameui_prompt_end_registration_hash = 0x5DD527460855D969ull;
+inline constexpr uint64_t gameui_prompt_is_valid_hash = 0x22EA7656CB8B9604ull;
 inline constexpr uint64_t gameui_prompt_is_just_pressed_hash = 0xE2C0533AD878339Eull;
 inline constexpr uint64_t gameui_prompt_delete_hash = 0xB2EC30A6FF121772ull;
 inline constexpr uint32_t gameui_prompt_control_action = 0x5181713Du; // INPUT_CONTEXT_A
@@ -863,6 +934,7 @@ uint32_t game_ui_text_add_fixed(uint32_t hash, std::string_view text) noexcept;
 void* game_ui_text_lookup_entry(uint32_t hash) noexcept;
 bool game_ui_text_is_ours(uint32_t hash) noexcept;
 void game_ui_text_reset() noexcept;
+std::atomic<void*>& game_ui_text_original() noexcept;
 void game_ui_text_hook_install(void* original) noexcept;
 void game_ui_button_hook_install(void* original) noexcept;
 void game_ui_set_override_ready(GameUiRuntime& runtime, bool ready) noexcept;
@@ -899,6 +971,9 @@ void game_ui_set_pause_ready(GameUiRuntime& runtime, bool ready) noexcept;
 void game_ui_set_settings_ready(GameUiRuntime& runtime, bool ready) noexcept;
 vise_status_t game_ui_pause_plugin_row_add(
     GameUiRuntime& runtime, std::string_view label, uint32_t* out_id) noexcept;
+vise_status_t game_ui_pause_plugin_row_add_ex(
+    GameUiRuntime& runtime, std::string_view label, uint32_t icon_kind,
+    uint32_t icon_index, uint64_t icon_key, uint32_t* out_id) noexcept;
 vise_status_t game_ui_pause_plugin_row_remove(
     GameUiRuntime& runtime, uint32_t id) noexcept;
 vise_status_t game_ui_pause_plugin_set_page_active(
@@ -917,6 +992,8 @@ struct GameUiPauseTrampolines {
     std::atomic<void*> route{nullptr};
 };
 GameUiPauseTrampolines& game_ui_pause_trampolines() noexcept;
+std::atomic<void*>& game_ui_settings_count_original() noexcept;
+std::atomic<void*>& game_ui_settings_change_original() noexcept;
 void game_ui_settings_hook_install(void* count_original, void* change_original) noexcept;
 void game_ui_phone_hook_install(
     void* register_original,

@@ -1308,6 +1308,37 @@ end)
 - After a fault in the game's code the native turns itself off until the game restarts; calls then raise an error.
 - Offered when the game's profile has `hooks.vehicle_create` (`profiles/1.0.2.1.json` does). Calling it on a VISE without it raises an error, so wrap the call in `pcall` if your mod should run there too.
 
+## Keeping a Vehicle's Pieces On
+
+`VISE::_SET_ENTITY_CAN_BREAK` (`"h,b->i32"`) decides whether an entity's breakable pieces can break off. With `false`, a police car keeps its light bar in a crash. The game's own switches (`PHYSICS::SET_DISABLE_BREAKING`, `PHYSICS::SET_DISABLE_FRAG_DAMAGE`, `OBJECT::_SET_OBJECT_FRAG_BREAK_SCALE`) work on objects only, and `VEHICLE::SET_VEHICLE_CAN_BREAK` leaves out the parts fitted to a vehicle, which break by switches of their own.
+
+```luau
+local kept: string? = nil
+
+vise.on_tick(function()
+    if not vise.native.available() then
+        return
+    end
+    local me = vise.native.call("PLAYER::PLAYER_PED_ID", "->h")
+    if not vise.native.call("PED::IS_PED_IN_ANY_VEHICLE", "h,b->b", me, false) then
+        kept = nil
+        return
+    end
+    local car = vise.native.call("PED::GET_VEHICLE_PED_IS_USING", "h,b->h", me, false)
+    if car ~= kept then
+        kept = car
+        local ok, set = pcall(vise.native.call, "VISE::_SET_ENTITY_CAN_BREAK", "h,b->i32", car, false)
+        vise.log("pieces kept on: " .. tostring(ok and set))
+    end
+end)
+```
+
+- It returns how many breakable instances it set: the entity's own and one for each fitted part that has its own. `0` means the entity has none, or that an unusual break scale could not be remembered.
+- It covers the pieces that break off, bumpers included. A break scale other than 1 is remembered for 64 instances; any further unusual piece is left as the game had it.
+- A part fitted later is not covered. Call it again after a vehicle changes, or every second or so.
+- `true` gives the entity and its parts back to the game.
+- Registered only on build `1.0.2.1`, after the code it uses is checked byte for byte; else absent. After a fault in the game's code it turns itself off until the game restarts.
+
 ## Holding a Timecycle Variable
 
 The game's timecycle gives every frame a set of values: the strength of the vignette, of the weather's colour grade, of bloom, fog, exposure and many more. Each frame it copies the weather's values into one array, then applies its timecycle modifiers on top (the scripts' `GRAPHICS::SET_TIMECYCLE_MODIFIER` among them). `VISE::_SET_TIMECYCLE_VAR_OVERRIDE` holds one of those values at your own: VISE writes it into the array each frame, after the game's modifiers, until you clear it.

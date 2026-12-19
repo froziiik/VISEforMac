@@ -60,6 +60,9 @@ DEFAULT_CONFIG: Dict[str, Any] = {
     "enable_luau_watch": True,
     "enable_plugin_watch": False,
     "enable_overlay": True,
+    "overlay_defer_until_ready": True,
+    "overlay_init_delay_ms": 2000,
+    "frame_gen_compat": "auto",
     "enable_save_blob": True,
     "stop_game_watchdog": False,
     "text_label_max_overrides": 256,
@@ -75,6 +78,7 @@ DEFAULT_CONFIG: Dict[str, Any] = {
 
 VALID_LOG_LEVELS = frozenset({"trace", "debug", "info", "warn", "error"})
 VALID_GAME_TICKS = frozenset({"frame", "fixed"})
+VALID_FRAME_GEN_MODES = frozenset({"auto", "automatic", "safe", "off"})
 LUAU_MAX_SCRIPT_BYTES = 256 * 1024
 LUAU_MAX_DIRECTORY_ENTRIES = 64
 LUAU_MIN_SCRIPTS = 1
@@ -104,6 +108,7 @@ MAX_BINARY_INSPECT_BYTES = 256 * 1024 * 1024
 CORE_INT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "tick_hz": (1, 240),
     "poll_interval_ms": (5, 1000),
+    "overlay_init_delay_ms": (0, 120000),
 }
 TEXT_LABEL_LIMIT_BOUNDS: Dict[str, Tuple[int, int]] = {
     "text_label_max_overrides": (1, 1024),
@@ -117,6 +122,9 @@ ALL_KNOWN_INI_KEYS: Tuple[str, ...] = (
     "enable_luau_watch",
     "enable_plugin_watch",
     "enable_overlay",
+    "overlay_defer_until_ready",
+    "overlay_init_delay_ms",
+    "frame_gen_compat",
     "enable_save_blob",
     "stop_game_watchdog",
     *TEXT_LABEL_LIMIT_BOUNDS,
@@ -145,6 +153,7 @@ INI_KEY_ALIAS_HINTS: Dict[str, str] = {
     "memory_max_bytes": "max_memory_bytes",
     "max_memory_mib": "max_memory_bytes",
     "overlay": "enable_overlay",
+    "overlay_enabled": "enable_overlay",
     "luau_watch": "enable_luau_watch",
     "loglevel": "log_level",
 }
@@ -272,6 +281,8 @@ LINUX_RUNNER_BINS: Tuple[str, ...] = (
     "oceandrive",
 )
 PENGVIN_PROTON_WINEDLLOVERRIDES = "mmdevapi=b;d3dcompiler_47=n,b;xinput1_4=n,b;winemenubuilder.exe=d"
+_RUN_WITH_VISE_REL = "run-with-vise.sh"
+_RUNNER_BASENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,63}$")
 
 # Layer 1 & Layer 2 VFS limits (mirrors plugins/vise-vfs/src/vfs_index.hpp & stream_index.hpp)
 VFS_MAX_LOCAL_PATH_BYTES = 250
@@ -563,6 +574,9 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
             continue
 
         key = raw_key.lower()
+        # Same alias as core_config.cpp. Last assignment wins on enable_overlay.
+        if key == "overlay_enabled":
+            key = "enable_overlay"
         if active_section == "luau" and key not in LUAU_LIMIT_BOUNDS:
             suggestion = _suggest_vise_ini_key(raw_key)
             result.ignored_luau_keys.append(
@@ -664,10 +678,23 @@ def parse_vise_ini_text(text: str) -> ConfigParseResult:
                 )
             else:
                 result.config["log_level"] = lower
+        elif key == "frame_gen_compat":
+            lower = value.lower()
+            if lower not in VALID_FRAME_GEN_MODES:
+                _add_error(
+                    "invalid_type",
+                    line_no,
+                    f"invalid frame_gen_compat '{value}' (must be one of auto, safe, off)",
+                    "Set frame_gen_compat in vise.ini to auto, safe, or off.",
+                    key=key,
+                )
+            else:
+                result.config["frame_gen_compat"] = "auto" if lower == "automatic" else lower
         elif key in (
             "enable_luau_watch",
             "enable_plugin_watch",
             "enable_overlay",
+            "overlay_defer_until_ready",
             "enable_save_blob",
             "stop_game_watchdog",
         ):
@@ -1039,6 +1066,124 @@ def inspect_pe64_bytes(data: bytes) -> BinaryInfo:
                         _record_import(_read_c_string(data, name_file_off))
 
     return BinaryInfo(format="PE64", valid=True, arch="x86_64", exports=exports, imports=imports)
+
+
+# Strings every VISE xinput1_4.dll has carried, from the first proxy through v0.9.
+# VISE_XINPUT is case-sensitive (it is also the prefix of VISE_XINPUT_NO_BOOTSTRAP).
+# vise_xinput_ and vise_core.dll match either case, in ASCII or UTF-16LE.
+_VISE_XINPUT_EXACT = b"VISE_XINPUT"
+_VISE_XINPUT_EXACT_UTF16 = "VISE_XINPUT".encode("utf-16le")
+_VISE_XINPUT_PREFIX = b"vise_xinput_"
+_VISE_CORE_DLL = b"vise_core.dll"
+XINPUT_ORIG_REL = "xinput1_4_orig.dll"
+
+
+def _utf16le_ascii(text: str) -> bytes:
+    return text.encode("utf-16le")
+
+
+def is_vise_xinput_bytes(data: bytes) -> bool:
+    """True when these bytes are a VISE xinput proxy of any vintage. Non-PE blobs are not."""
+    if not data:
+        return False
+    if _VISE_XINPUT_EXACT in data or _VISE_XINPUT_EXACT_UTF16 in data:
+        return True
+    lowered = data.lower()
+    if _VISE_XINPUT_PREFIX in lowered or _VISE_CORE_DLL in lowered:
+        return True
+    if _utf16le_ascii("vise_xinput_") in lowered or _utf16le_ascii("vise_core.dll") in lowered:
+        return True
+    for name in inspect_pe64_bytes(data).exports:
+        if name.lower().startswith("vise_xinput_"):
+            return True
+    return False
+
+
+def _read_xinput_image(path: Path) -> bytes:
+    """Whole file, or CliError. An unreadable image is not safe to chain or to copy onto orig."""
+    try:
+        size = path.stat().st_size
+    except OSError as exc:
+        raise CliError(f"Cannot inspect '{path}': {exc.strerror or exc}.") from exc
+    if size > MAX_BINARY_INSPECT_BYTES:
+        raise CliError(
+            f"'{path}' exceeds maximum inspection size ({MAX_BINARY_INSPECT_BYTES} bytes)."
+        )
+    try:
+        return path.read_bytes()
+    except OSError as exc:
+        raise CliError(f"Cannot read '{path}': {exc.strerror or exc}.") from exc
+
+
+def is_vise_xinput_binary(path: Path) -> bool:
+    """Positive identification of a VISE xinput1_4.dll. Raises CliError if the file cannot be read."""
+    return is_vise_xinput_bytes(_read_xinput_image(path))
+
+
+def _parse_preserved_xinput_orig(data: object) -> Optional[Dict[str, str]]:
+    if not isinstance(data, dict):
+        return None
+    record = data.get("preserved_xinput_orig")
+    if not isinstance(record, dict):
+        return None
+    rel = record.get("path")
+    digest = record.get("sha256")
+    action = record.get("action")
+    if rel != XINPUT_ORIG_REL or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", digest):
+        return None
+    if action not in ("preserved", "replaced_vise_orig"):
+        action = "preserved"
+    return {"path": XINPUT_ORIG_REL, "sha256": digest.lower(), "action": str(action)}
+
+
+def _load_preserved_xinput_orig(target_dir: Path) -> Optional[Dict[str, str]]:
+    """Journal entry whose sha256 still matches xinput1_4_orig.dll, newest manifest winning."""
+    found: List[Tuple[int, Dict[str, str]]] = []
+    for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
+        path = target_dir / name
+        try:
+            if not path.is_file() or path.is_symlink():
+                continue
+            record = _parse_preserved_xinput_orig(json.loads(path.read_text(encoding="utf-8")))
+            if record is None:
+                continue
+            found.append((path.stat().st_mtime_ns, record))
+        except (OSError, ValueError, RecursionError):
+            continue
+    orig = target_dir / XINPUT_ORIG_REL
+    try:
+        if not orig.is_file() or orig.is_symlink():
+            return None
+        digest = sha256_file(orig)
+    except OSError:
+        return None
+    matches = [item for item in found if item[1]["sha256"] == digest]
+    if not matches:
+        return None
+    matches.sort(key=lambda item: item[0])
+    return matches[-1][1]
+
+
+def _restore_preserved_xinput_orig(
+    target_dir: Path, preserved: Optional[Dict[str, str]], *, kept_proxy: bool
+) -> None:
+    """Put a journaled orig back only when uninstall removed the VISE proxy and nothing newer replaced it."""
+    if kept_proxy or not preserved:
+        return
+    orig = target_dir / XINPUT_ORIG_REL
+    try:
+        if not orig.is_file() or orig.is_symlink() or sha256_file(orig) != preserved["sha256"]:
+            return
+        xinput = ensure_safe_write_target(target_dir, target_dir / "xinput1_4.dll")
+        if xinput.is_symlink():
+            return
+        if not xinput.exists():
+            os.replace(orig, xinput)
+            return
+        if xinput.is_file() and sha256_file(xinput) == preserved["sha256"]:
+            orig.unlink()
+    except (OSError, CliError):
+        return
 
 
 def inspect_elf64_bytes(data: bytes) -> BinaryInfo:
@@ -1804,6 +1949,7 @@ def discover_default_bundle(platform: str) -> Dict[str, bytes]:
                     ("plugins/vise-menu.asi", Path("plugins/vise-menu") / cfg / "vise-menu.asi"),
                     ("plugins/vise-vfs.asi", Path("plugins/vise-vfs") / cfg / "vise-vfs.asi"),
                     ("plugins/vise-mnk.asi", Path("plugins/vise-mnk") / cfg / "vise-mnk.asi"),
+                    ("plugins/vise-textures.asi", Path("plugins/vise-textures") / cfg / "vise-textures.asi"),
                     ("plugins/vise-luau.asi", Path("plugins/luau") / cfg / "vise-luau.asi"),
                     ("plugins/hello.asi", Path("plugins/hello-asi") / cfg / "hello.asi"),
                 ):
@@ -1905,6 +2051,8 @@ def _is_installable_vise_file(rel: str, platform: str) -> bool:
             return True
     else:
         if rel == "libvise_core.so":
+            return True
+        if low in ("run-with-vise.sh", "readme-linux.txt"):
             return True
         if rel.startswith("plugins/") and rel.count("/") == 1 and rel.endswith(".so"):
             return True
@@ -2177,6 +2325,10 @@ def _recorded_install_hashes(target_dir: Path) -> Dict[str, str]:
 
 
 def cmd_uninstall(args: argparse.Namespace) -> int:
+    chosen = _optional_explicit_target(args)
+    if not chosen:
+        raise CliError("Missing runner directory. Pass --target, --game-dir, or --runner-dir.")
+    args.target = chosen
     target_dir = Path(args.target).resolve()
     recorded = _recorded_install_hashes(target_dir)
     if not recorded and target_dir.is_dir():
@@ -2187,6 +2339,7 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
     if not recorded:
         raise CliError(f"'{target_dir}' has no install record, so nothing was removed.")
 
+    preserved_xinput = _load_preserved_xinput_orig(target_dir)
     actions: List[Dict[str, str]] = []
     removals: List[Tuple[Path, str]] = []  # (file, name it was installed as)
     restores: List[Tuple[Path, Path]] = []
@@ -2244,6 +2397,11 @@ def cmd_uninstall(args: argparse.Namespace) -> int:
                 backup.unlink()
         for name in (MANIFEST_FILE_NAME, WINDOWS_INSTALL_RECORD):
             (target_dir / name).unlink(missing_ok=True)
+        kept_proxy = any(
+            action.get("path", "").lower() == "xinput1_4.dll" and action.get("action") == "keep"
+            for action in actions
+        )
+        _restore_preserved_xinput_orig(target_dir, preserved_xinput, kept_proxy=kept_proxy)
         # Drop folders the removal emptied, never the target itself.
         emptied = {parent for dest, _ in removals for parent in dest.parents if target_dir in parent.parents}
         for folder in sorted(emptied, key=lambda p: len(p.parts), reverse=True):
@@ -2355,6 +2513,288 @@ def _ensure_vicehook_ini_reload_key(raw: bytes) -> Optional[bytes]:
     return ("\r\n".join(out_lines) + "\r\n").encode("utf-8")
 
 
+# Kerosene's `auto` extra hotkeys resolve to F5/F8/F9/F11 and friends. Those are
+# VictoryBogdy and VODKA runner keys (on-foot, auto-center, Bogdy FPS overlay).
+# menu_key stays `auto`. A value the user set to anything else (F7, J, none) stays.
+KEROSENE_EXTRA_HOTKEYS: Tuple[str, ...] = (
+    "clean_key",
+    "ghost_key",
+    "noclip_key",
+    "first_person_key",
+    "waypoint_key",
+    "undo_teleport_key",
+    "auto_drive_key",
+    "vehicle_jump_key",
+    "restore_character_key",
+    "spooner_key",
+)
+_KEROSENE_EXTRA_HOTKEY_SET = frozenset(KEROSENE_EXTRA_HOTKEYS)
+_KEROSENE_ASSIGN_RE = re.compile(r"^([ \t]*)([A-Za-z_][A-Za-z0-9_]*)([ \t]*=[ \t]*)(.*)$")
+_KEROSENE_VALUE_RE = re.compile(r"^(\S*)(.*)$")
+KEROSENE_SETTINGS_REL = "plugins/Kerosene/settings.ini"
+
+
+def default_kerosene_settings_bytes() -> bytes:
+    """Minimal settings.ini for a Kerosene.asi that has not written one yet."""
+    lines = [
+        "; Written by VISE. Extra hotkeys are none so they do not collide with runner keys.",
+        "; menu_key=auto keeps Kerosene's own menu binding.",
+        "menu_key=auto",
+        "update_check=0",
+    ]
+    lines.extend(f"{key}=none" for key in KEROSENE_EXTRA_HOTKEYS)
+    return ("\r\n".join(lines) + "\r\n").encode("utf-8")
+
+
+def _split_line_ending(line: str) -> Tuple[str, str]:
+    if line.endswith("\r\n"):
+        return line[:-2], "\r\n"
+    if line.endswith("\n"):
+        return line[:-1], "\n"
+    if line.endswith("\r"):
+        return line[:-1], "\r"
+    return line, ""
+
+
+def _kerosene_hotkey_match(body: str) -> Optional[Tuple[re.Match[str], str, str]]:
+    """Assignment of an extra hotkey, or None for comments, sections, and other keys."""
+    stripped = body.lstrip()
+    if not stripped or stripped[0] in ";#[":
+        return None
+    matched = _KEROSENE_ASSIGN_RE.match(body)
+    if matched is None:
+        return None
+    key = matched.group(2).lower()
+    if key not in _KEROSENE_EXTRA_HOTKEY_SET:
+        return None
+    value_match = _KEROSENE_VALUE_RE.match(matched.group(4))
+    value = value_match.group(1) if value_match is not None else ""
+    tail = value_match.group(2) if value_match is not None else ""
+    return matched, value, tail
+
+
+def _decode_kerosene_settings(raw: bytes) -> Tuple[bytes, str]:
+    bom = b"\xef\xbb\xbf" if raw.startswith(b"\xef\xbb\xbf") else b""
+    return bom, raw[len(bom):].decode("utf-8", errors="surrogateescape")
+
+
+def kerosene_auto_extra_hotkeys(raw: bytes) -> List[str]:
+    """Extra hotkey names whose value token is `auto`, in file order, once each."""
+    _bom, text = _decode_kerosene_settings(raw)
+    found: List[str] = []
+    seen = set()
+    for line in text.splitlines():
+        parsed = _kerosene_hotkey_match(line)
+        if parsed is None:
+            continue
+        matched, value, _tail = parsed
+        key = matched.group(2).lower()
+        if value.lower() == "auto" and key not in seen:
+            seen.add(key)
+            found.append(key)
+    return found
+
+
+def neutralize_kerosene_settings(raw: bytes) -> Optional[bytes]:
+    """Set extra hotkeys that are `auto` to `none`. None when the file already complies.
+
+    Comments, order, menu_key, spacing, newlines, a leading UTF-8 BOM, and any
+    value other than `auto` are preserved. Missing keys are not added.
+    """
+    bom, text = _decode_kerosene_settings(raw)
+    changed = False
+    out_lines: List[str] = []
+    for line in text.splitlines(keepends=True):
+        body, ending = _split_line_ending(line)
+        parsed = _kerosene_hotkey_match(body)
+        if parsed is None:
+            out_lines.append(line)
+            continue
+        matched, value, tail = parsed
+        if value.lower() != "auto":
+            out_lines.append(line)
+            continue
+        changed = True
+        out_lines.append(f"{matched.group(1)}{matched.group(2)}{matched.group(3)}none{tail}{ending}")
+    if not changed:
+        return None
+    return bom + "".join(out_lines).encode("utf-8", errors="surrogateescape")
+
+
+def disable_kerosene_update_check(raw: bytes) -> Optional[bytes]:
+    """Disable every active assignment, preserving comments, BOM, and line endings."""
+    bom, text = _decode_kerosene_settings(raw)
+    pattern = re.compile(r"(?:\A|(?<=[\r\n]))([ \t]*update_check[ \t]*=[ \t]*)([^;#\s]*)([^\r\n]*)", re.I | re.M)
+    found = False
+    changed = False
+
+    def replace(match: re.Match[str]) -> str:
+        nonlocal found, changed
+        found = True
+        changed = changed or match.group(2) != "0"
+        return match.group(1) + "0" + match.group(3)
+
+    updated = pattern.sub(replace, text)
+    if not found:
+        newline = "\r\n" if "\r\n" in text else "\r" if "\r" in text else "\n"
+        updated = "update_check=0" + newline + updated
+        changed = True
+    return bom + updated.encode("utf-8", errors="surrogateescape") if changed else None
+
+
+def _matching_child(parent: Path, name: str) -> Optional[Path]:
+    """Child named `name`, case-insensitive. A missing parent yields None."""
+    try:
+        if not parent.exists() or not parent.is_dir() or parent.is_symlink():
+            return None
+    except OSError:
+        return None
+    direct = parent / name
+    try:
+        if direct.exists() or direct.is_symlink():
+            return direct
+    except OSError:
+        return direct
+    wanted = name.casefold()
+    try:
+        for entry in parent.iterdir():
+            if entry.name.casefold() == wanted:
+                return entry
+    except OSError:
+        return None
+    return None
+
+
+@dataclass
+class KeroseneHotkeyPlan:
+    action: str
+    rel: str
+    detail: str
+    dest: Optional[Path] = None
+    payload: Optional[bytes] = None
+
+
+def _kerosene_settings_dest(target_dir: Path) -> Optional[Path]:
+    """Existing settings.ini, or the path to create when Kerosene.asi is present."""
+    plugins = _matching_child(target_dir, "plugins")
+    if plugins is None:
+        return None
+    asi = _matching_child(plugins, "Kerosene.asi")
+    asi_present = False
+    if asi is not None:
+        try:
+            asi_present = asi.is_file() and not asi.is_symlink()
+        except OSError:
+            asi_present = False
+    kdir = _matching_child(plugins, "Kerosene")
+    settings: Optional[Path] = None
+    if kdir is not None:
+        try:
+            kdir_is_dir = kdir.is_dir() or kdir.is_symlink()
+        except OSError:
+            kdir_is_dir = False
+        if kdir_is_dir:
+            settings = _matching_child(kdir, "settings.ini")
+    if settings is not None:
+        return settings
+    if not asi_present:
+        return None
+    parent = kdir if kdir is not None else plugins / "Kerosene"
+    return parent / "settings.ini"
+
+
+def plan_kerosene_hotkey_defaults(target_dir: Path, *, keep: bool) -> Optional[KeroseneHotkeyPlan]:
+    """Plan Kerosene hotkey defaults and update-check suppression on Windows."""
+    dest = _kerosene_settings_dest(target_dir)
+    if dest is None:
+        return None
+    dest = ensure_safe_write_target(target_dir, dest)
+    try:
+        rel = dest.relative_to(target_dir.resolve()).as_posix()
+    except ValueError:
+        rel = KEROSENE_SETTINGS_REL
+    if dest.exists() and not dest.is_file():
+        raise CliError(f"Expected a regular file at '{dest}'.")
+    if dest.is_file():
+        try:
+            raw = dest.read_bytes()
+        except OSError as exc:
+            raise CliError(f"Cannot read '{dest}': {exc.strerror or exc}.") from exc
+        hotkeys = None if keep else neutralize_kerosene_settings(raw)
+        base = raw if hotkeys is None else hotkeys
+        quiet = disable_kerosene_update_check(base)
+        updated = quiet if quiet is not None else hotkeys
+        if updated is None:
+            return KeroseneHotkeyPlan(
+                action="keep" if keep else "unchanged",
+                rel=rel,
+                detail="Kerosene hotkeys kept; update_check=0" if keep else "Kerosene extra hotkeys already none or customized; update_check=0",
+                dest=dest,
+            )
+        names = ", ".join(kerosene_auto_extra_hotkeys(raw))
+        return KeroseneHotkeyPlan(
+            action="update",
+            rel=rel,
+            detail=f"update_check=0; auto extra hotkeys: {names} (menu_key and custom keys kept)",
+            dest=dest,
+            payload=updated,
+        )
+    return KeroseneHotkeyPlan(
+        action="create",
+        rel=rel,
+        detail="update_check=0; hotkey defaults kept" if keep else "menu_key=auto, update_check=0 and extra hotkeys set to none",
+        dest=dest,
+        payload=b"update_check=0\r\n" if keep else default_kerosene_settings_bytes(),
+    )
+
+
+def kerosene_hotkey_doctor(target_dir: Path) -> Optional[Dict[str, str]]:
+    """Warn payload when settings.ini still has auto extra hotkeys, else None."""
+    try:
+        dest = _kerosene_settings_dest(target_dir)
+        if dest is None or not dest.exists():
+            return None
+        dest = ensure_safe_write_target(target_dir, dest)
+    except CliError as exc:
+        return {
+            "path": str(target_dir / KEROSENE_SETTINGS_REL),
+            "message": str(exc),
+            "fix": "Replace the symlinked Kerosene path with a regular plugins/Kerosene/settings.ini.",
+        }
+    if not dest.is_file():
+        return {
+            "path": str(dest),
+            "message": f"Kerosene settings path is not a regular file: '{dest}'.",
+            "fix": "Replace it with a regular plugins/Kerosene/settings.ini, or remove it.",
+        }
+    try:
+        raw = dest.read_bytes()
+    except OSError as exc:
+        return {
+            "path": str(dest),
+            "message": f"Could not read Kerosene settings.ini: {exc.strerror or exc}.",
+            "fix": "Restore plugins/Kerosene/settings.ini so install can set extra auto hotkeys to none.",
+        }
+    auto_keys = kerosene_auto_extra_hotkeys(raw)
+    if not auto_keys:
+        return None
+    names = ", ".join(auto_keys)
+    return {
+        "path": str(dest),
+        "message": (
+            f"Kerosene extra hotkeys are still auto ({names}). "
+            "Those auto bindings resolve to runner keys such as F5, F8, F9, and F11, "
+            "which VictoryBogdy and VODKA already use (F5 on-foot, F8 auto-center, F9 Bogdy FPS overlay) "
+            "and can fire those actions or lock the cursor."
+        ),
+        "fix": (
+            f"Run 'vise-manage install --target \"{target_dir}\"' to set those auto keys to none. "
+            "menu_key and any custom binding (such as F7 or J) are kept. "
+            "Pass --keep-kerosene-hotkeys to leave the auto hotkeys in place."
+        ),
+    }
+
+
 _VICEHOOK_DLL_BYTES = re.compile(rb"(?i)(?<![A-Za-z0-9_])vicehook\.dll(?![A-Za-z0-9_])")
 _VICEHOOK_SCAN_BYTES = 2 * 1024 * 1024
 
@@ -2420,6 +2860,7 @@ def _vicehook_conflict_message(importers: List[str]) -> str:
 
 
 def cmd_install(args: argparse.Namespace) -> int:
+    args.target = _optional_explicit_target(args)
     if args.target and _is_bogdy_launcher_exe(Path(args.target).name) and Path(args.target).is_file():
         target_dir = Path(args.target).resolve().parent
     else:
@@ -2480,6 +2921,12 @@ def cmd_install(args: argparse.Namespace) -> int:
             selected[dest_rel] = payload
         else:
             skipped_unrecognized.append(rel)
+
+    # The installer always regenerates this wrapper. A copy shipped in a bundle
+    # would fight that script and could point at the wrong binary.
+    if platform == "linux":
+        for key in [k for k in list(selected) if Path(k).name.lower() == _RUN_WITH_VISE_REL]:
+            selected.pop(key, None)
 
     core_name = "vise_core.dll" if platform == "windows" else "libvise_core.so"
     if core_name not in selected:
@@ -2653,6 +3100,22 @@ def cmd_install(args: argparse.Namespace) -> int:
             if "vicehook.ini" in installed:
                 extra_manifest_hashes["ViceHook.ini"] = installed["vicehook.ini"]
 
+    if platform == "windows":
+        hotkey_plan = plan_kerosene_hotkey_defaults(
+            target_dir,
+            keep=bool(getattr(args, "keep_kerosene_hotkeys", False)),
+        )
+        if hotkey_plan is not None:
+            actions.append(
+                {
+                    "action": hotkey_plan.action,
+                    "path": hotkey_plan.rel,
+                    "detail": hotkey_plan.detail,
+                }
+            )
+            if hotkey_plan.payload is not None and hotkey_plan.dest is not None:
+                extra_writes.append((hotkey_plan.dest, hotkey_plan.payload, False))
+
     destinations: Dict[str, str] = {}
     kept: Dict[str, str] = {}  # user-edited scripts: rel -> sha256 originally installed
     backups: List[Tuple[Path, Path, str]] = []
@@ -2716,6 +3179,53 @@ def cmd_install(args: argparse.Namespace) -> int:
             actions.append({"action": "backup", "path": rel, "detail": detail})
         actions.append({"action": "update", "path": rel, "detail": f"{len(payload)} bytes{note}"})
 
+    # Preserve a custom xinput1_4.dll as xinput1_4_orig.dll before VISE replaces it.
+    # A previous VISE proxy is identified by its bytes AND by the hash we recorded
+    # or are about to install, so an unmarked fixture is never chained into itself.
+    xinput_orig_payload: Optional[bytes] = None
+    xinput_orig_dest: Optional[Path] = None
+    xinput_orig_record: Optional[Dict[str, str]] = None
+    if platform == "windows" and destinations.get("xinput1_4.dll") == "xinput1_4.dll":
+        live_xinput = target_dir / "xinput1_4.dll"
+        if live_xinput.is_file():
+            live_sha = sha256_file(live_xinput)
+            bundle_sha = sha256_bytes(selected["xinput1_4.dll"])
+            recorded_sha = installed.get("xinput1_4.dll")
+            if live_sha != bundle_sha and live_sha != recorded_sha:
+                live_bytes = _read_xinput_image(live_xinput)
+                if not is_vise_xinput_bytes(live_bytes):
+                    orig_dest = ensure_safe_write_target(target_dir, target_dir / XINPUT_ORIG_REL)
+                    replace_vise_orig = False
+                    if orig_dest.exists():
+                        if not orig_dest.is_file():
+                            raise CliError(f"Expected a regular file at '{orig_dest}'.")
+                        replace_vise_orig = is_vise_xinput_bytes(_read_xinput_image(orig_dest))
+                        if not replace_vise_orig:
+                            actions.append({
+                                "action": "keep",
+                                "path": XINPUT_ORIG_REL,
+                                "detail": "existing non-VISE xinput1_4_orig.dll left unchanged",
+                            })
+                    if not orig_dest.exists() or replace_vise_orig:
+                        xinput_orig_payload = live_bytes
+                        xinput_orig_dest = orig_dest
+                        xinput_orig_record = {
+                            "path": XINPUT_ORIG_REL,
+                            "sha256": sha256_bytes(live_bytes),
+                            "action": "replaced_vise_orig" if replace_vise_orig else "preserved",
+                        }
+                        actions.append({
+                            "action": "replace" if replace_vise_orig else "preserve",
+                            "path": XINPUT_ORIG_REL,
+                            "detail": (
+                                "replaced a VISE xinput1_4_orig.dll with the custom proxy"
+                                if replace_vise_orig
+                                else "custom xinput1_4.dll preserved for chaining"
+                            ),
+                        })
+    if platform == "windows" and xinput_orig_record is None:
+        xinput_orig_record = _load_preserved_xinput_orig(target_dir)
+
     # Validate manifest and standard subdir paths before any filesystem mutation (also catches in --dry-run)
     standard_subdirs = [
         ensure_safe_write_target(target_dir, target_dir / sub)
@@ -2723,6 +3233,9 @@ def cmd_install(args: argparse.Namespace) -> int:
     ]
 
     writes: List[Tuple[Path, Optional[bytes], bool]] = list(extra_writes)
+    if xinput_orig_dest is not None and xinput_orig_payload is not None:
+        # First, so a later rollback cannot leave VISE's proxy where the custom DLL was.
+        writes.insert(0, (xinput_orig_dest, xinput_orig_payload, False))
     if retired_bridge is not None:
         writes.append((retired_bridge, None, False))
     manifest_files: List[Dict[str, str]] = []
@@ -2740,7 +3253,24 @@ def cmd_install(args: argparse.Namespace) -> int:
 
     if args.no_trainer and TRAINER_PLUGIN in installed:
         manifest_files.append({"path": TRAINER_PLUGIN, "sha256": installed[TRAINER_PLUGIN]})
+    if platform == "linux":
+        wrapper_bytes = _run_with_vise_bytes(_pick_linux_launch_bin(runner_exes))
+        wrapper_dest = ensure_safe_write_target(target_dir, target_dir / _RUN_WITH_VISE_REL)
+        actions.append(
+            {
+                "action": "update" if wrapper_dest.is_file() else "create",
+                "path": _RUN_WITH_VISE_REL,
+                "detail": (
+                    "LD_PRELOAD wrapper; do not import .so files as PengVIn launcher plugins "
+                    '("Built for an old PengVIn")'
+                ),
+            }
+        )
+        manifest_files.append({"path": _RUN_WITH_VISE_REL, "sha256": sha256_bytes(wrapper_bytes)})
+        writes.append((wrapper_dest, wrapper_bytes, True))
     manifest = {"schema": MANIFEST_SCHEMA, "platform": platform, "files": manifest_files}
+    if xinput_orig_record is not None:
+        manifest["preserved_xinput_orig"] = xinput_orig_record
     manifest_bytes = (json.dumps(manifest, indent=2) + "\n").encode("utf-8")
     if previous_record != manifest_path or not manifest_path.is_file() or manifest_path.read_bytes() != manifest_bytes:
         writes.append((manifest_path, manifest_bytes, False))
@@ -2778,6 +3308,12 @@ def cmd_install(args: argparse.Namespace) -> int:
                     shutil.copyfileobj(src, dst)
             if sha256_file(backup) != expected or sha256_file(source) != expected:
                 raise CliError(f"File changed while backing up '{source}'. Retry the install.")
+        if xinput_orig_payload is not None:
+            live_xinput = target_dir / "xinput1_4.dll"
+            if sha256_file(live_xinput) != sha256_bytes(xinput_orig_payload):
+                raise CliError(
+                    f"File changed while preserving '{live_xinput}'. Retry the install."
+                )
         if ini_backup_bytes is not None:
             ini_backup = _vise_ini_backup(target_dir, ini_backup_bytes)
             ini_backup_action["detail"] = f"existing vise.ini -> {ini_backup.name}"
@@ -2833,12 +3369,24 @@ def cmd_install(args: argparse.Namespace) -> int:
             if platform == "windows":
                 print(f"Drop .asi mods into {plugins_dir}{os.sep}")
                 print("Keep VISE's xinput1_4.dll in place. Another loader's xinput1_4.dll would replace it.")
+                if xinput_orig_payload is not None:
+                    print(
+                        "Preserved the custom xinput1_4.dll as xinput1_4_orig.dll. "
+                        "VISE will chain it."
+                    )
                 if pengvin_ctx is not None:
                     print(f"PengVIn (Proton/Wine) launch hint: {pengvin_ctx['launch_hint']}")
             else:
                 print(f"Drop native .so plugins into {plugins_dir}{os.sep}")
-                launch_bin = next((e for e in runner_exes if not e.lower().endswith(".exe")), "xmem")
-                print(f"Linux launch hint: LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" ./{launch_bin} ...")
+                launch_bin = _pick_linux_launch_bin(runner_exes)
+                print(
+                    f"Linux launch hint: \"{target_dir / _RUN_WITH_VISE_REL}\" "
+                    f"or LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" ./{launch_bin} ..."
+                )
+                print(
+                    "Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher "
+                    'plugins ("Built for an old PengVIn").'
+                )
                 if pengvin_ctx is not None and pengvin_ctx.get("run_sh"):
                     print(
                         "PengVIn wrapper note: set LD_PRELOAD on the runner exec invocation "
@@ -3312,8 +3860,22 @@ def _runner_folders(root: Path) -> Iterable[Path]:
     """Try the package itself, then release package and Rust output directories."""
     if root.is_dir():
         yield root
-        for subdir in ("bin", "engine", "runtime", *RUST_OUTPUT_FOLDERS):
+        for subdir in ("bin", "engine", "runtime", "nightly", "stable", *RUST_OUTPUT_FOLDERS):
             yield root / subdir
+        # PengVIn nightlies and launcher version trees keep the ELF under
+        # launcher/versions/<ver>/bin or versions/<ver>, not next to the root.
+        for versions_root in (
+            root / "launcher" / "versions",
+            root / "versions",
+            root / "launcher" / "nightly",
+        ):
+            if not versions_root.is_dir():
+                continue
+            yield versions_root
+            for child in _runner_dir_entries(versions_root):
+                if child.is_dir() and _is_safe_version_token(child.name):
+                    yield child
+                    yield child / "bin"
         for build_root in (
             root / "target",
             root / "target" / "x86_64-pc-windows-msvc",
@@ -3464,6 +4026,22 @@ def _linux_runner_search_roots() -> Iterable[Tuple[Path, bool]]:
                 home / ".local" / "opt",
             ]
         )
+        for candidate in (home / "pengvin", home / "PengVIn"):
+            item = _emit(candidate, True)
+            if item is not None:
+                yield item
+        var_apps = home / ".var" / "app"
+        if var_apps.is_dir():
+            for child in _runner_dir_entries(var_apps):
+                if child.is_dir() and "pengvin" in child.name.lower():
+                    item = _emit(child, True)
+                    if item is not None:
+                        yield item
+    if xdg_data:
+        for candidate in (Path(xdg_data) / "pengvin", Path(xdg_data) / "PengVIn"):
+            item = _emit(candidate, True)
+            if item is not None:
+                yield item
     if os.name != "nt" and not os.environ.get("VISE_SKIP_SYSTEM_SCAN"):
         containers.append(Path("/opt"))
 
@@ -3540,7 +4118,10 @@ def _detect_pengvin_context(
                 f"WINEDLLOVERRIDES=\"xinput1_4=n,b\" wine \"{target_dir / primary_bin}\""
             )
     else:
-        launch_hint = f"LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" \"{target_dir / primary_bin}\""
+        launch_hint = (
+            f"LD_PRELOAD=\"{target_dir / 'libvise_core.so'}\" \"{target_dir / primary_bin}\""
+            f"  (or \"{target_dir / _RUN_WITH_VISE_REL}\")"
+        )
 
     return {
         "detected": True,
@@ -3641,17 +4222,96 @@ def resolve_runner_dir(raw_path: str) -> Tuple[Path, Path, bool, List[str]]:
     return requested_dir, requested_dir, False, fallback_exes
 
 
+def _explicit_dir_values(args: argparse.Namespace, *, positional: bool) -> List[str]:
+    values: List[str] = []
+    if positional:
+        pos = getattr(args, "runner_dir", None)
+        if isinstance(pos, str) and pos.strip():
+            values.append(pos.strip())
+    for attr in ("target", "target_opt", "game_dir", "runner_dir_alias"):
+        value = getattr(args, attr, None)
+        if isinstance(value, str) and value.strip():
+            values.append(value.strip())
+    return values
+
+
+def _dirs_match(left: str, right: str) -> bool:
+    try:
+        return Path(left).expanduser().resolve() == Path(right).expanduser().resolve()
+    except OSError:
+        return os.path.normcase(os.path.abspath(os.path.expanduser(left))) == os.path.normcase(
+            os.path.abspath(os.path.expanduser(right))
+        )
+
+
+def _optional_explicit_target(args: argparse.Namespace) -> Optional[str]:
+    """One of --target / --game-dir / --runner-dir, or None when all are omitted."""
+    values = _explicit_dir_values(args, positional=False)
+    if not values:
+        return None
+    chosen = values[0]
+    for value in values[1:]:
+        if not _dirs_match(chosen, value):
+            raise CliError("Use only one of --target, --game-dir, and --runner-dir.")
+    return chosen
+
+
+def _safe_runner_basename(name: str) -> str:
+    candidate = Path(name).name
+    if _RUNNER_BASENAME_RE.fullmatch(candidate):
+        return candidate
+    return ""
+
+
+def _pick_linux_launch_bin(runner_exes: Sequence[str]) -> str:
+    linux_bins = [name for name in runner_exes if not name.lower().endswith(".exe")]
+    pengvin_bins = [name for name in linux_bins if fnmatchcase(name.lower(), "pengvin*")]
+    for group in (pengvin_bins, linux_bins):
+        for name in group:
+            safe = _safe_runner_basename(name)
+            if safe:
+                return safe
+    return "pengvin"
+
+
+def _run_with_vise_bytes(binary: str) -> bytes:
+    safe = _safe_runner_basename(binary) or "pengvin"
+    script = """#!/bin/sh
+# vise-run-with-vise
+# Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher
+# plugins. PengVIn's plugin UI uses a different ABI and reports
+# "Built for an old PengVIn".
+set -eu
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd -P)"
+export VISE_ROOT_DIR="$ROOT"
+export VISE_LINUX_TARGET_COMM="@@BIN@@"
+case ":${LD_PRELOAD-}:" in
+*"$ROOT/libvise_core.so:"*) ;;
+*)
+    if [ -n "${LD_PRELOAD-}" ]; then
+        LD_PRELOAD="$ROOT/libvise_core.so:$LD_PRELOAD"
+    else
+        LD_PRELOAD="$ROOT/libvise_core.so"
+    fi
+    export LD_PRELOAD
+    ;;
+esac
+exec "$ROOT/@@BIN@@" "$@"
+"""
+    return script.replace("@@BIN@@", safe).encode("utf-8")
+
+
 def _extract_runner_dir_arg(args: argparse.Namespace) -> str:
-    """Support both positional <runner_dir> and legacy --target <runner_dir>."""
-    pos = getattr(args, "runner_dir", None)
-    opt = getattr(args, "target_opt", None)
-    if pos and opt:
-        if Path(pos).resolve() != Path(opt).resolve():
-            raise CliError("Specify either positional <runner_dir> or --target, not both.")
-        return pos
-    chosen = pos or opt
-    if not chosen:
-        raise CliError("Missing runner directory. Pass <runner_dir> or --target <dir>.")
+    """Support positional <runner_dir> and --target / --game-dir / --runner-dir."""
+    values = _explicit_dir_values(args, positional=True)
+    if not values:
+        raise CliError(
+            "Missing runner directory. Pass <runner_dir>, --target, --game-dir, or --runner-dir."
+        )
+    chosen = values[0]
+    for value in values[1:]:
+        if not _dirs_match(chosen, value):
+            raise CliError("Use only one of <runner_dir>, --target, --game-dir, and --runner-dir.")
     return chosen
 
 
@@ -4753,6 +5413,44 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"PengVIn (native Linux) runner detected ({pengvin_ctx['binary']}; launch with: {pengvin_ctx['launch_hint']})",
             )
 
+    if platform == "linux":
+        dropped_plugins: List[Path] = []
+        for folder_name in ("mods", "Mods"):
+            folder = target_dir / folder_name
+            if not folder.is_dir():
+                continue
+            for name in ("libvise_core.so", "libvise-luau.so"):
+                hit = folder / name
+                try:
+                    if hit.is_file() and not hit.is_symlink():
+                        dropped_plugins.append(hit)
+                except OSError:
+                    continue
+        if dropped_plugins:
+            add_check(
+                "runner.linux_preload_abi",
+                "warn",
+                (
+                    "VISE .so files are inside PengVIn's mods/ folder. The launcher plugin UI "
+                    'uses a different ABI and reports "Built for an old PengVIn".'
+                ),
+                (
+                    "Remove them from mods/ and launch with ./run-with-vise.sh. "
+                    "Do not import libvise_core.so or plugins/libvise-luau.so as launcher plugins."
+                ),
+                path=str(dropped_plugins[0]),
+            )
+        else:
+            add_check(
+                "runner.linux_preload_abi",
+                "ok",
+                (
+                    "Native Linux attach is LD_PRELOAD via run-with-vise.sh. Do not import "
+                    'libvise_core.so or plugins/libvise-luau.so as PengVIn launcher plugins '
+                    '("Built for an old PengVIn").'
+                ),
+            )
+
     # 1. Core runtime binaries & VISE proxy state
     runtime_binaries: Dict[str, Any] = {}
     proxy_state = "n/a"
@@ -4825,6 +5523,77 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "Missing xinput1_4.dll proxy loader",
                 "Install VISE Windows runner bundle via 'vise-manage install --target <runner_dir>'.",
             )
+
+        orig_path = target_dir / XINPUT_ORIG_REL
+        try:
+            orig_is_link = orig_path.is_symlink()
+        except OSError:
+            orig_is_link = False
+        if orig_is_link or orig_path.exists():
+            orig_fix_delete = (
+                f"Delete '{orig_path}'. VISE never chains its own xinput1_4.dll. "
+                "Reinstall after placing the custom proxy at xinput1_4.dll so it can be preserved again."
+            )
+            try:
+                if orig_is_link:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is a symlink, so VISE will not chain it.",
+                        "Replace the symlink with a regular copy of the custom xinput1_4.dll.",
+                        path=str(orig_path),
+                    )
+                elif not orig_path.is_file():
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is not a regular file, so VISE will not chain it.",
+                        "Replace it with a regular copy of the custom xinput1_4.dll.",
+                        path=str(orig_path),
+                    )
+                elif orig_path.stat().st_size == 0:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is empty, so VISE will not chain it.",
+                        "Replace it with the custom xinput1_4.dll, or delete it.",
+                        path=str(orig_path),
+                    )
+                elif is_vise_xinput_binary(orig_path):
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "warn",
+                        "xinput1_4_orig.dll is a VISE binary. The proxy ignores it and uses "
+                        "C:\\Windows\\System32\\xinput1_4.dll.",
+                        orig_fix_delete,
+                        path=str(orig_path),
+                    )
+                    runtime_binaries["xinput1_4_orig.dll"] = {
+                        "exists": True,
+                        "chained": False,
+                        "vise": True,
+                    }
+                else:
+                    add_check(
+                        "core.xinput_orig_chain",
+                        "ok",
+                        "xinput1_4_orig.dll is chained (custom XInput proxy such as Kelvaroq or TrueKeys). "
+                        "VISE keeps its virtual pad on top of it.",
+                        path=str(orig_path),
+                    )
+                    runtime_binaries["xinput1_4_orig.dll"] = {
+                        "exists": True,
+                        "chained": True,
+                        "vise": False,
+                    }
+            except (OSError, CliError) as exc:
+                add_check(
+                    "core.xinput_orig_chain",
+                    "warn",
+                    f"xinput1_4_orig.dll could not be inspected: {exc}.",
+                    "Replace it with a regular copy of the custom xinput1_4.dll, or delete it.",
+                    path=str(orig_path),
+                )
 
         core_path = target_dir / "vise_core.dll"
         if core_path.is_file():
@@ -4936,7 +5705,9 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 f"log_level={cfg_result.config['log_level']}, "
                 f"enable_luau_watch={str(cfg_result.config['enable_luau_watch']).lower()}, "
                 f"enable_plugin_watch={str(cfg_result.config['enable_plugin_watch']).lower()}, "
-                f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()})"
+                f"enable_overlay={str(cfg_result.config['enable_overlay']).lower()}, "
+                f"overlay_defer_until_ready={str(cfg_result.config['overlay_defer_until_ready']).lower()}, "
+                f"overlay_init_delay_ms={cfg_result.config['overlay_init_delay_ms']})"
             ),
             path=str(ini_path),
         )
@@ -4957,6 +5728,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                 "config.overlay_opt_in",
                 "ok",
                 "Core overlay enabled (enable_overlay=true)",
+                path=str(ini_path),
+            )
+        if not cfg_result.config["overlay_defer_until_ready"]:
+            add_check(
+                "config.overlay_defer_disabled",
+                "warn",
+                "overlay_defer_until_ready=false: the DX12 probe can run during boot shader "
+                "compilation and deadlock VODKA inside the NVIDIA driver",
+                "Set overlay_defer_until_ready = true unless you are debugging the old early probe.",
                 path=str(ini_path),
             )
         if cfg_result.config["stop_game_watchdog"]:
@@ -5385,6 +6165,15 @@ def cmd_doctor(args: argparse.Namespace) -> int:
                     BOGDY_REINJECTION_FIX,
                     path=str(reinjection_source),
                 )
+        kerosene_hotkeys = kerosene_hotkey_doctor(target_dir)
+        if kerosene_hotkeys is not None:
+            add_check(
+                "plugins.kerosene_hotkeys",
+                "warn",
+                kerosene_hotkeys["message"],
+                kerosene_hotkeys["fix"],
+                path=kerosene_hotkeys["path"],
+            )
 
     # 5. Luau scripts inventory & health checks (using effective limits from vise.ini)
     effective_max_scripts = int(cfg["max_scripts"])
@@ -9096,9 +9885,96 @@ def cmd_mod_remove(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_pengvin(args: argparse.Namespace) -> int:
+    """Print the native PengVIn launch line and refresh run-with-vise.sh when the core is present."""
+    chosen = _optional_explicit_target(args)
+    runner_exes: List[str] = []
+    if chosen:
+        raw = Path(chosen)
+        if raw.is_file():
+            raw = raw.parent
+        if not raw.exists():
+            raise CliError(f"PengVIn directory does not exist: '{raw}'")
+        if not raw.is_dir():
+            raise CliError(f"PengVIn path is not a directory: '{raw}'")
+        target_dir, _, _, runner_exes = resolve_runner_dir(str(raw))
+    else:
+        target_dir = _detect_install_runner("linux")
+        runner_exes = _find_runner_executables(target_dir, linux_only=True)
+
+    launch_bin = _pick_linux_launch_bin(runner_exes)
+    core = target_dir / "libvise_core.so"
+    wrapper = target_dir / _RUN_WITH_VISE_REL
+    core_present = core.is_file()
+    wrote_wrapper = False
+    if core_present and not args.dry_run:
+        wrapper_dest = ensure_safe_write_target(target_dir, wrapper)
+        _atomic_write(wrapper_dest, _run_with_vise_bytes(launch_bin), executable=True)
+        wrote_wrapper = True
+    hint = (
+        f"LD_PRELOAD=\"{core}\" VISE_ROOT_DIR=\"{target_dir}\" "
+        f"VISE_LINUX_TARGET_COMM=\"{launch_bin}\" \"{target_dir / launch_bin}\""
+    )
+    steam = (
+        f"LD_PRELOAD=\"{core}\" VISE_ROOT_DIR=\"{target_dir}\" "
+        f"VISE_LINUX_TARGET_COMM=\"{launch_bin}\" %command%"
+    )
+    warning = (
+        "Do not import libvise_core.so or plugins/libvise-luau.so as PengVIn launcher plugins. "
+        'The plugin UI reports "Built for an old PengVIn". Use run-with-vise.sh or LD_PRELOAD.'
+    )
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    "schema": "vise.pengvin.v1",
+                    "target": str(target_dir),
+                    "binary": launch_bin,
+                    "core_present": core_present,
+                    "wrapper": str(wrapper),
+                    "wrapper_written": wrote_wrapper,
+                    "dry_run": bool(args.dry_run),
+                    "launch_hint": hint,
+                    "steam_launch_option": steam,
+                    "warning": warning,
+                },
+                indent=2,
+            )
+        )
+    else:
+        print(warning)
+        print(f"Runner: {target_dir}")
+        print(f"Binary: {launch_bin}")
+        if not core_present:
+            print("libvise_core.so is not installed yet. Run install --platform linux against this directory.")
+        print(f"Terminal: \"{wrapper}\"")
+        print(f"Direct: {hint}")
+        print(f"Steam launch options: {steam}")
+        if args.dry_run:
+            print("Dry run: run-with-vise.sh was not written.")
+        elif wrote_wrapper:
+            print(f"Wrote {wrapper}")
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # CLI Argument Parser
 # ---------------------------------------------------------------------------
+
+
+def _add_pengvin_dir_aliases(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--game-dir",
+        dest="game_dir",
+        default=None,
+        help="PengVIn game directory. Same as --target.",
+    )
+    parser.add_argument(
+        "--runner-dir",
+        dest="runner_dir_alias",
+        default=None,
+        help="PengVIn runner directory. Same as --target.",
+    )
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -9115,6 +9991,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="Install or update VISE runtime, profiles, plugins, and config into a runner directory.",
     )
     p_install.add_argument("--target", help="Runner directory. If omitted, detect a Windows runner or launcher build.")
+    _add_pengvin_dir_aliases(p_install)
     p_install.add_argument(
         "--no-trainer", "--without-menu",
         action="store_true",
@@ -9149,15 +10026,37 @@ def build_parser() -> argparse.ArgumentParser:
             "mods_disabled_external/ before installing VISE's root ViceHook.dll."
         ),
     )
+    p_install.add_argument(
+        "--keep-kerosene-hotkeys",
+        action="store_true",
+        help=(
+            "Leave Kerosene extra hotkeys on auto. By default, install sets clean_key, ghost_key, "
+            "noclip_key, first_person_key, waypoint_key, undo_teleport_key, auto_drive_key, "
+            "vehicle_jump_key, restore_character_key, and spooner_key to none when they are still auto, "
+            "and writes that file if Kerosene.asi is present without settings.ini. menu_key and any "
+            "custom binding are kept."
+        ),
+    )
     p_install.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_install.set_defaults(func=cmd_install)
+
+    p_pengvin = sub.add_parser(
+        "pengvin",
+        help="Print the PengVIn LD_PRELOAD command and write run-with-vise.sh when libvise_core.so is present.",
+    )
+    p_pengvin.add_argument("--target", default=None, help="PengVIn directory. Auto-detected when omitted.")
+    _add_pengvin_dir_aliases(p_pengvin)
+    p_pengvin.add_argument("--dry-run", action="store_true", help="Print the launch command without writing the wrapper.")
+    p_pengvin.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
+    p_pengvin.set_defaults(func=cmd_pengvin)
 
     # uninstall
     p_uninstall = sub.add_parser(
         "uninstall",
         help="Remove the files the installer wrote, keeping anything changed since.",
     )
-    p_uninstall.add_argument("--target", required=True, help="Runner directory VISE was installed into.")
+    p_uninstall.add_argument("--target", default=None, help="Runner directory VISE was installed into.")
+    _add_pengvin_dir_aliases(p_uninstall)
     p_uninstall.add_argument("--dry-run", action="store_true", help="List what would happen and change nothing.")
     p_uninstall.add_argument("--json", action="store_true", help="Output machine-readable JSON.")
     p_uninstall.set_defaults(func=cmd_uninstall)
@@ -9179,6 +10078,7 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="Target runner directory to inspect (alias for positional runner_dir).",
     )
+    _add_pengvin_dir_aliases(p_doctor)
     p_doctor.add_argument(
         "--platform",
         choices=("auto", "windows", "linux"),
