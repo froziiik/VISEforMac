@@ -161,24 +161,12 @@
     themeLabel: document.getElementById("theme-label"),
     statTotal: document.getElementById("stat-total"),
     statNamespaces: document.getElementById("stat-namespaces"),
-    statDiscovered: document.getElementById("stat-discovered"),
-    statPatches: document.getElementById("stat-patches"),
-    statHazards: document.getElementById("stat-hazards"),
-    statNoops: document.getElementById("stat-noops"),
     statVehicles: document.getElementById("stat-vehicles"),
     statWeapons: document.getElementById("stat-weapons"),
-    statVehVerified: document.getElementById("stat-veh-verified"),
     statLandmarks: document.getElementById("stat-landmarks"),
     statEcsTotal: document.getElementById("stat-ecs-total"),
-    statEcsFixed: document.getElementById("stat-ecs-fixed"),
-    statEcsGlobal: document.getElementById("stat-ecs-global"),
     statWsDeep: document.getElementById("stat-ws-deep"),
     statWsDatasets: document.getElementById("stat-ws-datasets"),
-    statWsStars: document.getElementById("stat-ws-stars"),
-    statWsPedFlags: document.getElementById("stat-ws-ped-flags"),
-    statWsEnums: document.getElementById("stat-ws-enums"),
-    statWsMods: document.getElementById("stat-ws-mods"),
-    statWsTcFx: document.getElementById("stat-ws-tc-fx"),
 
     nsSidebar: document.getElementById("ns-sidebar"),
     toggleNsDrawer: document.getElementById("toggle-ns-drawer"),
@@ -188,6 +176,7 @@
 
     nativeSearch: document.getElementById("native-search"),
     clearSearch: document.getElementById("clear-search"),
+    toggleFilters: document.getElementById("toggle-filters"),
     filterPills: document.getElementById("filter-pills"),
     sortSelect: document.getElementById("sort-select"),
     resetFilters: document.getElementById("reset-filters"),
@@ -1239,6 +1228,7 @@
     state.filtered = matched;
 
     const hasActiveControls = state.selectedNs !== "ALL" || state.filter !== "all" || rawQ.length > 0 || state.sort !== "relevance";
+    els.toggleFilters.classList.toggle("filtered", state.filter !== "all");
     if (els.resetFilters) els.resetFilters.classList.toggle("hidden", !hasActiveControls);
     if (els.clearSearch) els.clearSearch.classList.toggle("hidden", rawQ.length === 0);
     if (els.mobileNsActive) els.mobileNsActive.textContent = state.selectedNs === "ALL" ? "All" : state.selectedNs;
@@ -1251,7 +1241,7 @@
   function renderSummary() {
     if (!els.resultsSummary) return;
     const total = state.filtered.length;
-    const nsText = state.selectedNs === "ALL" ? "all 58 namespaces" : "<code>" + escapeHtml(state.selectedNs) + "</code>";
+    const nsText = state.selectedNs === "ALL" ? "all " + state.namespaces.length + " namespaces" : "<code>" + escapeHtml(state.selectedNs) + "</code>";
     let extra = "";
     if (state.filter !== "all") {
       const labelMap = {
@@ -1716,11 +1706,14 @@
 
   function resetAllFilters() {
     state.selectedNs = "ALL";
+    state.nsQuery = "";
+    els.nsSearch.value = "";
     state.filter = "all";
     state.query = "";
     state.sort = "relevance";
     state.page = 1;
     state.activeHash = null;
+    state.expandedHash = null;
     if (els.nativeSearch) els.nativeSearch.value = "";
     if (els.sortSelect) els.sortSelect.value = "relevance";
     document.querySelectorAll("#filter-pills .filter-pill").forEach(function (p) {
@@ -1735,6 +1728,11 @@
 
   function jumpToNative(item) {
     if (!item) return;
+    openReference("native=" + encodeURIComponent(item.h));
+    selectNative(item);
+  }
+
+  function selectNative(item) {
     state.selectedNs = item.ns;
     state.filter = "all";
     state.query = item.sym;
@@ -1751,30 +1749,22 @@
     renderNamespaceSidebar();
     updatePillCounts();
     applyFiltersAndRender(true);
-    const el = document.querySelector('.native-item[data-hash="' + item.h + '"]');
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-    } else {
-      const sec = document.getElementById("natives");
-      if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
   }
 
   function jumpToWorldSystemsTab(tabName) {
     if (!tabName) return;
+    openReference("world-systems");
     wsState.activeTab = tabName;
     const wsBtns = Array.from(document.querySelectorAll(".tab-btn[data-ws-tab]"));
     const targetBtn = wsBtns.find(function (b) {
       return b.getAttribute("data-ws-tab") === tabName;
     });
     if (targetBtn) syncTabGroup(wsBtns, targetBtn);
-    if (els.worldSection) {
-      els.worldSection.scrollIntoView({ behavior: "smooth", block: "start" });
-    }
   }
 
   function jumpToEcsComponent(tag) {
     if (!tag || !ecsState.byTag.has(tag)) return;
+    openReference("ecs");
     ecsState.domain = "ALL";
     ecsState.namedOnly = false;
     ecsState.withFieldsOnly = false;
@@ -1793,8 +1783,6 @@
       p.classList.toggle("active", p.getAttribute("data-ecs-domain") === "ALL");
     });
     applyEcsFiltersAndRender(true);
-    const sec = document.getElementById("ecs");
-    if (sec) sec.scrollIntoView({ behavior: "smooth", block: "start" });
   }
 
   function buildCurrentPermalink(specificHash) {
@@ -1825,11 +1813,7 @@
         return;
       }
       const item = state.byHash.get(normalizeHashKey(decoded));
-      if (item) {
-        jumpToNative(item);
-        const section = document.getElementById("natives");
-        if (section) section.scrollIntoView({ behavior: "smooth" });
-      }
+      if (item) selectNative(item);
       return;
     }
 
@@ -1840,6 +1824,8 @@
       const q = params.get("q");
       const sort = params.get("sort");
 
+      state.activeHash = null;
+      state.expandedHash = null;
       state.selectedNs = (ns && state.namespaces.some(function (n) { return n.n === ns; })) ? ns : "ALL";
       state.filter = (filter && ["all", "discovered", "pass2", "pass3", "named", "community", "unnamed", "critical", "high_abi", "abi", "noop", "hazard", "ecs", "deep_re", "alias"].includes(filter))
         ? filter
@@ -2110,7 +2096,7 @@
 
   function resizeLeonidaCanvas() {
     if (!els.mapCanvas || !els.mapStage) return;
-    const rect = els.mapStage.getBoundingClientRect();
+    const rect = els.mapCanvas.getBoundingClientRect();
     if (rect.width < 10 || rect.height < 10) return;
     const dpr = Math.min(window.devicePixelRatio || 1, 2);
     els.mapCanvas.width = Math.round(rect.width * dpr);
@@ -2165,8 +2151,8 @@
 
     // Deep water backdrop
     const bgGrad = ctx.createRadialGradient(cssW * 0.55, cssH * 0.45, 30, cssW * 0.5, cssH * 0.5, Math.max(cssW, cssH) * 0.78);
-    bgGrad.addColorStop(0, isMidnight ? "#111b2e" : "#141927");
-    bgGrad.addColorStop(1, isMidnight ? "#05080f" : "#06080d");
+    bgGrad.addColorStop(0, isMidnight ? "#111b2e" : "#213452");
+    bgGrad.addColorStop(1, isMidnight ? "#05080f" : "#11162b");
     ctx.fillStyle = bgGrad;
     ctx.fillRect(0, 0, cssW, cssH);
 
@@ -2176,7 +2162,7 @@
     const rectW = br.x - tl.x;
     const rectH = br.y - tl.y;
 
-    ctx.fillStyle = isMidnight ? "rgba(47, 111, 228, 0.06)" : "rgba(214, 51, 108, 0.05)";
+    ctx.fillStyle = "rgba(55, 121, 165, 0.10)";
     ctx.fillRect(tl.x, tl.y, rectW, rectH);
 
     // Subtle landmass region contours (stylized orientation zones around verified anchors)
@@ -2249,11 +2235,9 @@
     ctx.restore();
 
     // Playable bounds border
-    ctx.strokeStyle = isMidnight ? "rgba(84, 142, 240, 0.6)" : "rgba(222, 82, 132, 0.6)";
+    ctx.strokeStyle = "rgba(238, 241, 255, 0.75)";
     ctx.lineWidth = 1.5;
-    ctx.setLineDash([6, 4]);
     ctx.strokeRect(tl.x, tl.y, rectW, rectH);
-    ctx.setLineDash([]);
 
     // Plot visible landmark pins
     const visible = getVisibleLandmarks();
@@ -2309,10 +2293,17 @@
       ctx.stroke();
 
       if (isSelected || isHovered || assetState.mapZoom >= 1.8) {
-        ctx.font = (isSelected ? "500 11.5px " : "400 11px ") + "Inter, Segoe UI, sans-serif";
-        ctx.fillStyle = "#f8fafc";
+        ctx.font = isSelected ? "600 16px Oswald, sans-serif" : "500 12px Outfit, sans-serif";
+        const label = isSelected ? pin.lm.n.toUpperCase() : pin.lm.n;
+        const left = pin.x + r + 9;
+        const x = Math.max(4, Math.min(left, cssW - ctx.measureText(label).width - 5));
+        const y = x < left ? pin.y - 20 : pin.y + 5;
         ctx.textAlign = "left";
-        ctx.fillText(pin.lm.n, pin.x + r + 5, pin.y + 4);
+        ctx.lineWidth = 3;
+        ctx.strokeStyle = "#101326";
+        ctx.strokeText(label, x, y);
+        ctx.fillStyle = "#f8fafc";
+        ctx.fillText(label, x, y);
       }
     });
 
@@ -2995,6 +2986,13 @@
 
   /* ---------- Native Browser Event Wiring ---------- */
 
+  function isNativeBrowserInView() {
+    const shell = document.getElementById("browser-shell");
+    if (!shell) return false;
+    const rect = shell.getBoundingClientRect();
+    return rect.bottom > 80 && rect.top < window.innerHeight - 80;
+  }
+
   function initBrowserEvents() {
     let searchTimer = null;
 
@@ -3031,7 +3029,7 @@
         const btn = ev.target.closest(".ns-item[data-ns]");
         if (!btn) return;
         const ns = btn.getAttribute("data-ns");
-        if (!ns || ns === state.selectedNs) return;
+        if (!ns) return;
         state.selectedNs = ns;
         renderNamespaceSidebar();
         updatePillCounts();
@@ -3047,6 +3045,11 @@
         els.toggleNsDrawer.setAttribute("aria-expanded", isOpen ? "true" : "false");
       });
     }
+
+    els.toggleFilters.addEventListener("click", function () {
+      els.filterPills.hidden = !els.filterPills.hidden;
+      els.toggleFilters.setAttribute("aria-expanded", String(!els.filterPills.hidden));
+    });
 
     if (els.filterPills) {
       els.filterPills.addEventListener("click", function (ev) {
@@ -3077,7 +3080,7 @@
 
     if (els.copyFilterLink) {
       els.copyFilterLink.addEventListener("click", function () {
-        copyText(buildCurrentPermalink(null), "filter permalink", els.copyFilterLink);
+        copyText(buildCurrentPermalink(null), "filter permalink", els.copyFilterLink.querySelector("span"));
       });
     }
 
@@ -3180,13 +3183,6 @@
       return Array.from(els.nativeList.querySelectorAll(".native-item[data-hash]"));
     }
 
-    function isNativeBrowserInView() {
-      const shell = document.getElementById("browser-shell");
-      if (!shell) return false;
-      const rect = shell.getBoundingClientRect();
-      return rect.bottom > 80 && rect.top < window.innerHeight - 80;
-    }
-
     function highlightNativeItem(items, nextIdx) {
       if (!items.length || nextIdx < 0 || nextIdx >= items.length) return;
       const targetEl = items[nextIdx];
@@ -3205,17 +3201,6 @@
       const typing = tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || Boolean(activeEl && activeEl.isContentEditable);
       const inNativeSearch = activeEl === els.nativeSearch;
 
-      if (ev.key === "/" && !typing && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
-        ev.preventDefault();
-        if (els.nativeSearch) {
-          els.nativeSearch.focus();
-          els.nativeSearch.select();
-          const section = document.getElementById("natives");
-          if (section) section.scrollIntoView({ behavior: "smooth", block: "start" });
-        }
-        return;
-      }
-
       if (ev.key === "Escape") {
         if (inNativeSearch) {
           ev.preventDefault();
@@ -3231,7 +3216,7 @@
           els.nativeSearch.blur();
           return;
         }
-        if (!typing && (state.activeHash || state.expandedHash)) {
+        if (!typing && isNativeBrowserInView() && (state.activeHash || state.expandedHash)) {
           state.activeHash = null;
           if (state.expandedHash) {
             state.expandedHash = null;
@@ -3291,7 +3276,7 @@
           return;
         }
 
-        if (!typing && state.activeHash) {
+        if (!typing && state.activeHash && isNativeBrowserInView()) {
           const isBodyOrNativeRow = activeEl === document.body || (activeEl && activeEl.classList.contains("native-row"));
           if (!isBodyOrNativeRow) return;
           const exists = items.some(function (el) { return el.getAttribute("data-hash") === state.activeHash; });
@@ -3306,8 +3291,6 @@
         }
       }
     });
-
-    window.addEventListener("hashchange", applyHashFromUrl);
   }
 
   /* ---------- Async Data Boot ---------- */
@@ -3334,10 +3317,6 @@
       const stats = data.stats || {};
       if (els.statTotal && stats.total) els.statTotal.textContent = formatNumber(stats.total);
       if (els.statNamespaces && stats.namespaces) els.statNamespaces.textContent = formatNumber(stats.namespaces);
-      if (els.statDiscovered && stats.discovered_total) els.statDiscovered.textContent = formatNumber(stats.discovered_total);
-      if (els.statPatches && stats.abi_patches) els.statPatches.textContent = formatNumber(stats.abi_patches);
-      if (els.statHazards && stats.crash_hazards) els.statHazards.textContent = formatNumber(stats.crash_hazards);
-      if (els.statNoops && stats.noops) els.statNoops.textContent = formatNumber(stats.noops);
 
       const nsNames = state.namespaces.map(function (x) { return x.n; });
       const raw = data.natives || [];
@@ -3467,7 +3446,6 @@
       const s = data.stats || {};
       if (els.statVehicles && s.vehicles) els.statVehicles.textContent = formatNumber(s.vehicles);
       if (els.statWeapons && s.weapons) els.statWeapons.textContent = formatNumber(s.weapons);
-      if (els.statVehVerified && s.vehicles_binary_verified) els.statVehVerified.textContent = formatNumber(s.vehicles_binary_verified);
       if (els.statLandmarks && s.landmarks) els.statLandmarks.textContent = formatNumber(s.landmarks);
       if (els.badgeVehCount && s.vehicles) els.badgeVehCount.textContent = formatNumber(s.vehicles);
       if (els.badgeWeapCount && s.weapons) els.badgeWeapCount.textContent = formatNumber(s.weapons);
@@ -3536,8 +3514,6 @@
 
       const sum = data.summary || {};
       if (els.statEcsTotal && sum.total_components) els.statEcsTotal.textContent = formatNumber(sum.total_components);
-      if (els.statEcsFixed && sum.fixed_domain_unique) els.statEcsFixed.textContent = formatNumber(sum.fixed_domain_unique);
-      if (els.statEcsGlobal && sum.global_polymorphic_unique) els.statEcsGlobal.textContent = formatNumber(sum.global_polymorphic_unique);
       if (els.ecsNamedCount) els.ecsNamedCount.textContent = formatNumber(sum.named_components || 0);
       if (els.ecsFieldsCount) els.ecsFieldsCount.textContent = formatNumber(sum.with_fields || 0);
 
@@ -5705,11 +5681,6 @@
 
       if (els.statWsDeep) els.statWsDeep.textContent = formatNumber(st.total_world_natives || 991);
       if (els.statWsDatasets) els.statWsDatasets.textContent = formatNumber(st.deep_re_datasets || 17);
-      if (els.statWsStars) els.statWsStars.textContent = formatNumber(st.max_wanted_stars || 6);
-      if (els.statWsPedFlags) els.statWsPedFlags.textContent = formatNumber(st.ped_script_config_flags || 1116);
-      if (els.statWsEnums) els.statWsEnums.textContent = formatNumber(totalEnums);
-      if (els.statWsMods) els.statWsMods.textContent = formatNumber(st.vehicle_mods_total || 0);
-      if (els.statWsTcFx) els.statWsTcFx.textContent = formatNumber(totalTcFx);
 
       if (els.badgeWsEa) els.badgeWsEa.textContent = formatNumber(totalEnums);
       if (els.badgeWsPm) els.badgeWsPm.textContent = formatNumber(st.vehicle_mods_total || 0);
@@ -6160,6 +6131,44 @@
     query: "",
   };
 
+  function initTopics(container) {
+    const articles = Array.from(container.children);
+    const list = document.createElement("div");
+    list.className = "topic-list";
+    list.setAttribute("role", "tablist");
+    list.setAttribute("aria-orientation", "vertical");
+    list.setAttribute("aria-label", container.id === "fw-grid" ? "Modules" : "Guide topics");
+    const prefix = container.closest("[id]").id + "-topic-";
+    const tabs = articles.map(function (article, i) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.id = prefix + i;
+      button.textContent = article.querySelector("h3").textContent;
+      button.setAttribute("role", "tab");
+      article.id = button.id + "-panel";
+      article.setAttribute("role", "tabpanel");
+      article.setAttribute("aria-labelledby", button.id);
+      button.setAttribute("aria-controls", article.id);
+      button.addEventListener("click", function () { syncTabGroup(tabs, button); });
+      list.appendChild(button);
+      return button;
+    });
+    list.addEventListener("keydown", function (event) {
+      const index = tabs.indexOf(event.target);
+      let next;
+      if (event.key === "ArrowDown") next = (index + 1) % tabs.length;
+      else if (event.key === "ArrowUp") next = (index + tabs.length - 1) % tabs.length;
+      else if (event.key === "Home") next = 0;
+      else if (event.key === "End") next = tabs.length - 1;
+      else return;
+      event.preventDefault();
+      tabs[next].focus();
+      tabs[next].click();
+    });
+    container.prepend(list);
+    syncTabGroup(tabs, tabs[0]);
+  }
+
   function renderFrameworkCards() {
     const grid = document.getElementById("fw-grid");
     const summary = document.getElementById("fw-summary");
@@ -6235,6 +6244,7 @@
         "</article>"
       );
     }).join("");
+    initTopics(grid);
   }
 
   function initFrameworkExplorer() {
@@ -6319,9 +6329,8 @@
       const res = await fetch("data/meta.json");
       if (!res.ok) return;
       const meta = await res.json();
-      if (meta && meta.docs && meta.docs.abi && meta.docs.abi.core) {
-        const abiEl = document.getElementById("hero-abi-label");
-        if (abiEl) abiEl.textContent = "C ABI " + meta.docs.abi.core;
+      if (meta.release && meta.release.latest) {
+        document.getElementById("release-version").textContent = meta.release.latest;
       }
       if (meta && meta.docs && meta.docs.examples && typeof meta.docs.examples.count === "number") {
         const exEl = document.getElementById("fw-examples-count");
@@ -6332,15 +6341,152 @@
     }
   }
 
-  /* ---------- Page navigation: current section and back to top ---------- */
+  //pause menu
+
+  function showPage() {
+    const hash = window.location.hash.slice(1);
+    const target = hash.startsWith("native=") ? "natives" : hash.split("?")[0];
+    const sections = Array.from(document.querySelectorAll("main > section"));
+    const page = sections.some(function (s) { return s.id === target; }) ? target : "overview";
+    const reference = document.querySelector(".reference-nav");
+    const isReference = Array.from(reference.querySelectorAll("a")).some(function (link) {
+      return link.hash === "#" + page;
+    });
+    const home = page === "overview";
+    sections.forEach(function (section) { section.hidden = section.id !== page; });
+    document.body.classList.toggle("in-menu", home);
+    document.querySelector(".topbar").hidden = home;
+    document.querySelector(".footer").hidden = page !== "credits";
+    document.querySelector(".move-hint").hidden = !home;
+    document.getElementById("hud-select").hidden = !home;
+    document.getElementById("hud-back").hidden = home;
+    reference.hidden = !isReference;
+    els.copyFilterLink.hidden = page !== "natives";
+
+    function markCurrent(nav, current) {
+      nav.querySelectorAll("a").forEach(function (link) {
+        if (link.hash === "#" + current) link.setAttribute("aria-current", "page");
+        else link.removeAttribute("aria-current");
+      });
+    }
+    markCurrent(document.querySelector(".nav-links"), isReference ? "natives" : page);
+    markCurrent(reference, page);
+    if (!home) {
+      const current = document.querySelector('.pause-list a[href="#' + page + '"]');
+      if (current) markMenuItem(current);
+      const active = document.querySelector(".nav-links [aria-current]");
+      if (active) active.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
+    window.scrollTo({ top: 0, behavior: "instant" });
+    if (page === "assets" && assetState.activeTab === "map" && assetState.data) {
+      resizeLeonidaCanvas();
+      drawLeonidaMap();
+    }
+  }
+
+  function openReference(hash) {
+    if (window.location.hash !== "#" + hash) history.pushState(null, "", "#" + hash);
+    showPage();
+  }
+
+  function markMenuItem(link) {
+    document.querySelectorAll(".pause-menu .selected").forEach(function (item) {
+      item.classList.remove("selected");
+    });
+    link.classList.add("selected");
+  }
+
   function initPageNav() {
+    const menu = document.getElementById("overview");
     const nav = document.querySelector(".nav-links");
-    const links = Array.prototype.slice.call(document.querySelectorAll(".nav-links a[href^='#']"));
-    const sections = links.map(function (a) { return document.getElementById(a.getAttribute("href").slice(1)); });
     const toTop = document.getElementById("to-top");
-    let current = -2;
+    const clock = document.getElementById("hud-clock");
     let toTopVisible = null;
-    let ticking = false;
+
+    function updateClock() {
+      clock.textContent = new Date().toLocaleTimeString("en-US", {
+        hour: "numeric", minute: "2-digit"
+      }).toLowerCase();
+    }
+    updateClock();
+    window.setInterval(updateClock, 10000);
+
+    function cycleSection(direction) {
+      const links = Array.from(nav.querySelectorAll("a"));
+      const index = links.findIndex(function (link) { return link.hasAttribute("aria-current"); });
+      links[(index + direction + links.length) % links.length].click();
+    }
+    nav.querySelectorAll("[data-cycle]").forEach(function (button) {
+      button.addEventListener("click", function () { cycleSection(Number(button.dataset.cycle)); });
+    });
+    menu.querySelectorAll("a").forEach(function (link) {
+      link.addEventListener("focus", function () { markMenuItem(link); });
+      link.addEventListener("pointermove", function (event) {
+        if (event.pointerType === "mouse" && !link.classList.contains("selected")) markMenuItem(link);
+      });
+    });
+
+    function searchNatives() {
+      openReference("natives");
+      els.nativeSearch.focus({ preventScroll: true });
+      els.nativeSearch.select();
+    }
+    document.getElementById("hud-search").addEventListener("click", searchNatives);
+    document.getElementById("hud-select").addEventListener("click", function () {
+      menu.querySelector(".selected").click();
+    });
+    document.addEventListener("click", function (ev) {
+      const link = ev.target.closest("a[href^='#']");
+      if (!link || ev.ctrlKey || ev.metaKey || ev.shiftKey || ev.altKey) return;
+      if (link.classList.contains("skip-link")) {
+        ev.preventDefault();
+        searchNatives();
+      } else if (link.hash === window.location.hash) {
+        ev.preventDefault();
+        showPage();
+      }
+    });
+
+    document.addEventListener("keydown", function (ev) {
+      if (ev.defaultPrevented || ev.altKey || ev.ctrlKey || ev.metaKey || ev.isComposing ||
+          !els.lightbox.classList.contains("hidden")) return;
+      const key = ev.key.toLowerCase();
+      if (ev.target.matches("input, textarea, select, [contenteditable]")) {
+        if (key === "escape" && ev.target !== els.nativeSearch) ev.target.blur();
+        return;
+      }
+      if (key === "/") {
+        ev.preventDefault();
+        searchNatives();
+      } else if (key === "t" && !ev.repeat) {
+        els.themeToggle.click();
+      } else if (!menu.hidden) {
+        const selected = menu.querySelector(".selected");
+        if (key === "arrowleft" || key === "arrowright") {
+          ev.preventDefault();
+          menu.querySelector(key === "arrowleft" ? ".pause-list a" : ".project-links a").focus();
+        } else if (key === "arrowdown" || key === "arrowup") {
+          ev.preventDefault();
+          const links = Array.from(selected.parentElement.querySelectorAll("a"));
+          const step = key === "arrowdown" ? 1 : -1;
+          links[(links.indexOf(selected) + step + links.length) % links.length].focus();
+        } else if (key === "enter" && (ev.target === document.body || menu.contains(ev.target))) {
+          ev.preventDefault();
+          if (!ev.repeat) selected.click();
+        }
+      } else if (key === "q" || key === "e") {
+        if (!ev.repeat) cycleSection(key === "q" ? -1 : 1);
+      } else if (key === "escape" && !ev.repeat) {
+        if (isNativeBrowserInView() && (state.activeHash || state.expandedHash)) return;
+        window.location.hash = "overview";
+      }
+    });
+    window.addEventListener("hashchange", function () {
+      showPage();
+      applyHashFromUrl();
+    });
+    toTop.addEventListener("click", function () { window.scrollTo(0, 0); });
+    showPage();
 
     function setToTopVisibility(visible) {
       if (!toTop || toTopVisible === visible) return;
@@ -6364,42 +6510,16 @@
     }
 
     function update() {
-      ticking = false;
-      const topbarH = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--topbar-h")) || 56;
-      const mark = topbarH + 120;
-      let next = -1;
-      sections.forEach(function (sec, i) {
-        if (sec && sec.getBoundingClientRect().top <= mark) next = i;
-      });
-      if (next !== current) {
-        current = next;
-        links.forEach(function (a, i) {
-          a.classList.toggle("is-current", i === current);
-          if (i === current) a.setAttribute("aria-current", "location");
-          else a.removeAttribute("aria-current");
-        });
-        // On narrow screens the links scroll sideways: keep the current one in view
-        if (nav && current >= 0 && nav.scrollWidth > nav.clientWidth) {
-          nav.scrollLeft = Math.max(0, links[current].offsetLeft - 16);
-        }
-      }
       setToTopVisibility(window.scrollY > 900);
     }
-
-    function schedule() {
-      if (!ticking) {
-        ticking = true;
-        window.requestAnimationFrame(update);
-      }
-    }
-    window.addEventListener("scroll", schedule, { passive: true });
-    window.addEventListener("resize", schedule);
+    window.addEventListener("scroll", update, { passive: true });
     update();
   }
 
   initTheme();
   initPageNav();
   initTabs();
+  document.querySelectorAll(".qs-grid").forEach(initTopics);
   initFrameworkExplorer();
   initLightbox();
   initBrowserEvents();

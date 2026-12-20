@@ -9,7 +9,12 @@ T.test("entity_meta scoped CRUD, filtering, stable ids, and pruning", function()
 
     local e1 = T.handle(1001)
     local e2 = T.handle(1002)
-    T.fake("ENTITY::DOES_ENTITY_EXIST", "b", true)
+    EntityMeta.hooks.entity_exists = function()
+        return true
+    end
+    EntityMeta.hooks.entity_dead = function()
+        return false
+    end
 
     store:set(e1, "role", "guard")
     store:patch(e1, { hp = 100, alert = false })
@@ -43,4 +48,6 @@ T.test("entity_meta scoped CRUD, filtering, stable ids, and pruning", function()
     T.equal(store:has(e2, "role"), false)
     store:clear_all()
     T.equal(store:count(), 0)
+    EntityMeta.hooks.entity_exists = nil
+    EntityMeta.hooks.entity_dead = nil
 end)

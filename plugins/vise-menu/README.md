@@ -9,6 +9,17 @@ First-party, clean-room MIT trainer plugin for **GTA VI (1.0.2.1)** built strict
 - **Classic GTAVMenuBase-Style Overlay** — Pure `ImDrawList` transparent, click-through D3D11 overlay (`OverlayD3D11`) that never steals input focus from the game, with 5 built-in themes (`Classic Blue`, `Vice Dusk`, `Crimson`, `Emerald`, `Midnight`), smooth selection animation, toast notifications, and an optional digital speedometer HUD.
 - **Safe Lifecycle & Crash-Guard Persistence** — Automatically suppresses the overlay in offline hosts (`has_natives() == false`), restores player/entity/world states cleanly on unload, and protects `%LOCALAPPDATA%\VISE\vise-menu.json` with a 60-second `config.applying` crash-guard marker.
 
+## Opening the menu from another plugin
+
+Emit `vise.menu.open` on the existing VISE event bus. For example, a C++ plugin
+with a `vise::Host` can call `api.emit_event("vise.menu.open", "{}")`, and a
+Luau script can call `vise.events.emit("vise.menu.open")`.
+The live menu ignores the payload and opens on the next overlay input pass.
+Repeated requests leave an open menu on its current page. Requests made or
+processed in the background are discarded. Offline hosts have no listener.
+Successful emission confirms dispatch or queueing. Use `is_menu_open` on a
+later tick to check the host's menu state.
+
 ## Controls
 
 | Key | Action |

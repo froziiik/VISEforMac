@@ -13,10 +13,14 @@
 #include <string>
 #include <string_view>
 #include <system_error>
+#include <vector>
 
 namespace vise::core {
 
 inline constexpr std::size_t kMaxAssetRelativePathBytes = 1024u;
+// Resolved package asset paths reach the bridge as absolute filesystem paths,
+// which are longer than the relative input by the length of the packages root.
+inline constexpr std::size_t kMaxAssetPathBytes = 4096u;
 inline constexpr uint64_t kMaxFontFileBytes = 32ull * 1024ull * 1024ull;
 inline constexpr uint32_t kMaxOverlayImageDim = 4096u;
 inline constexpr uint64_t kMaxOverlayImagePixels = 16ull * 1024ull * 1024ull;
@@ -42,6 +46,17 @@ inline bool validate_live_canvas_dimensions(uint32_t width, uint32_t height) noe
     }
     const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
     return pixels > 0u && pixels <= kMaxLiveCanvasPixels;
+}
+
+// The game atlas is one static picture (2048x1024), not a live canvas.
+inline bool validate_static_atlas_dimensions(uint32_t width, uint32_t height) noexcept
+{
+    if (width == 0u || height == 0u ||
+        width > kMaxOverlayImageDim || height > kMaxOverlayImageDim) {
+        return false;
+    }
+    const uint64_t pixels = static_cast<uint64_t>(width) * static_cast<uint64_t>(height);
+    return pixels > 0u && pixels <= kMaxOverlayImagePixels;
 }
 
 inline bool validate_live_canvas_update(uint32_t width,
@@ -172,6 +187,81 @@ inline bool resolve_contained_asset_path(const std::filesystem::path& asset_root
 
     out_target = target;
     return true;
+}
+
+// Resolves a package-owned asset path: a file below
+// `<packages_root>/<package id>/assets/...`. Absolute and package-relative
+// inputs are both accepted; the canonical target must stay under the packages
+// root, pass through an `assets` component directly below a non-empty package
+// directory, and be a regular file. Symlinks that escape are refused by the
+// canonical containment check.
+inline bool resolve_contained_package_asset_path(
+    const std::filesystem::path& packages_root,
+    std::string_view path,
+    std::filesystem::path& out_target)
+{
+    if (path.empty() || packages_root.empty())
+        return false;
+
+    std::filesystem::path input;
+    if (!utf8_to_path(path, input))
+        return false;
+    if (input.empty())
+        return false;
+    // A package-relative input is bounded like every other relative asset path;
+    // the absolute path the Luau adapter passes after expansion is bounded only
+    // by the filesystem path limit. Containment is checked below either way.
+    if (path.size() > (input.is_absolute() ? kMaxAssetPathBytes : kMaxAssetRelativePathBytes))
+        return false;
+
+    std::error_code ec;
+    const std::filesystem::path root = std::filesystem::weakly_canonical(packages_root, ec);
+    if (ec || root.empty())
+        return false;
+
+    const std::filesystem::path candidate =
+        input.is_absolute() ? input : root / input;
+    const std::filesystem::path target = std::filesystem::weakly_canonical(candidate, ec);
+    if (ec || target.empty() || target == root)
+        return false;
+
+    const std::filesystem::path rel = std::filesystem::relative(target, root, ec);
+    if (ec || rel.empty() || rel == "." || rel.is_absolute())
+        return false;
+
+    std::vector<std::filesystem::path> parts;
+    for (const auto& part : rel) {
+        if (part == ".." || part.empty() || part == ".")
+            return false;
+        parts.push_back(part);
+    }
+    // <id>/assets/<file> at minimum.
+    if (parts.size() < 3u || parts[1] != "assets")
+        return false;
+
+    if (!std::filesystem::is_regular_file(target, ec) || ec)
+        return false;
+
+    out_target = target;
+    return true;
+}
+
+// Overlay roots: the first entry is the flat scripts root (relative paths
+// only, exactly as before); each later entry is a package root whose
+// `<id>/assets/...` paths are allowed.
+inline bool resolve_overlay_asset_path(const std::vector<std::filesystem::path>& asset_roots,
+                                       std::string_view relative_path,
+                                       std::filesystem::path& out_target)
+{
+    if (asset_roots.empty())
+        return false;
+    if (resolve_contained_asset_path(asset_roots.front(), relative_path, out_target))
+        return true;
+    for (std::size_t i = 1u; i < asset_roots.size(); ++i) {
+        if (resolve_contained_package_asset_path(asset_roots[i], relative_path, out_target))
+            return true;
+    }
+    return false;
 }
 
 inline float normalize_font_size_px(float size_px) noexcept

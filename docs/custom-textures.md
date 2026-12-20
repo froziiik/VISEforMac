@@ -74,6 +74,8 @@ py -I scripts\stream-texture\stream_texture.py slot "<runner>\mods\stream\addon\
 
 This edits the loose, uncompressed `.zdr` in place (`--out` writes elsewhere). Repeat for other filled slots (`SpecularTex`, `BumpTex`, or a `0x` parameter hash shown by `slots`). `slot` only changes shader 0; it expects the slot to already be filled on the donor shader (the donor's own texture stays there as the template). If you rebuild the `.zdr` with `stream-prop`, patch its slots again.
 
+Some donor shaders multiply the body by a tint palette. On `prop_am_camera_action_01a` that slot is `TintPaletteTex` (parameter `0x2C8D7182`). Left on the donor palette, the whole prop draws dark grey even when `DiffuseTex` is the texture you added. Add a small white texture (a 4×4 white PNG on a 4×4 template is enough) and point `TintPaletteTex` at it.
+
 Do not point a slot at a texture that was never added (or already exists in the game): the model then asks for a key its pool does not contain and draws untextured.
 
 ## 4. Run the game and check `vise.log`

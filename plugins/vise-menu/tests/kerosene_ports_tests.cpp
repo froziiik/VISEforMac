@@ -600,6 +600,42 @@ void test_vehicle_cannon_wake_ring_and_cooldown() {
     CHECK(approx(bad.y, kVehicleCannonLaunchSpeedMps));
     CHECK(approx(bad.z, kVehicleCannonUpArcMps));
 
+    // Controllable launch speed + pitch lift + sanitizer bounds.
+    CHECK(approx(sanitize_vehicle_cannon_speed(10.0f), kVehicleCannonMinLaunchSpeedMps));
+    CHECK(approx(sanitize_vehicle_cannon_speed(500.0f), kVehicleCannonMaxLaunchSpeedMps));
+    CHECK(approx(sanitize_vehicle_cannon_speed(missing), kVehicleCannonLaunchSpeedMps));
+    CHECK(approx(sanitize_vehicle_cannon_pitch_lift(-5.0f), kVehicleCannonMinPitchLiftMps));
+    CHECK(approx(sanitize_vehicle_cannon_pitch_lift(99.0f), kVehicleCannonMaxPitchLiftMps));
+    CHECK(approx(sanitize_vehicle_cannon_pitch_lift(missing), kVehicleCannonUpArcMps));
+
+    const vise::Vec3 custom = compute_vehicle_cannon_velocity({0.0f, 0.8f, 0.6f}, 120.0f, 18.0f);
+    CHECK(approx(custom.x, 0.0f));
+    CHECK(approx(custom.y, 96.0f));
+    CHECK(approx(custom.z, 90.0f));
+    const vise::Vec3 zero_lift = compute_vehicle_cannon_velocity({0.0f, 1.0f, 0.0f}, 45.0f, 0.0f);
+    CHECK(approx(zero_lift.y, 45.0f) && approx(zero_lift.z, 0.0f));
+
+    // Model hash lookup clamping.
+    CHECK(vehicle_cannon_model_hash(-3) == kVehicleCannonModelHashes[0]);
+    CHECK(vehicle_cannon_model_hash(0) == kVehicleCannonModelHashes[0]);
+    CHECK(vehicle_cannon_model_hash(2) == kVehicleCannonModelHashes[2]);
+    CHECK(vehicle_cannon_model_hash(99) == kVehicleCannonModelHashes.back());
+
+    // Active sandbox toggle names stay 1-to-1 with count_active_toggles.
+    SandboxConfig sbx{};
+    CHECK(active_toggle_names(sbx).empty());
+    sbx.force_field = true;
+    sbx.tornado = true;
+    sbx.black_hole = true;
+    sbx.freeze_gun = true;
+    const auto names = active_toggle_names(sbx);
+    CHECK(names.size() == static_cast<std::size_t>(count_active_toggles(sbx)));
+    CHECK(names.size() == 4u);
+    CHECK(std::string_view(names[0]) == "force_field");
+    CHECK(std::string_view(names[1]) == "tornado");
+    CHECK(std::string_view(names[2]) == "black_hole");
+    CHECK(std::string_view(names[3]) == "freeze_gun");
+
     struct Ops {
         std::vector<std::string> calls;
         void set_mission_entity(bool, bool) { calls.emplace_back("mission"); }

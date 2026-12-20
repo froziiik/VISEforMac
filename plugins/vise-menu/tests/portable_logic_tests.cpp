@@ -18,6 +18,9 @@
 #include "menu_settings.hpp"
 #include "vise_version.h"
 #include "object_ped_catalog.hpp"
+#include "auto_drive_logic.hpp"
+#include "movement_freedom_logic.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
@@ -26,6 +29,7 @@
 #include "saved_locations.hpp"
 #include "scenario_catalog.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
 #include "sdl3_gamepad.hpp"
 #include "title_tls_decode.hpp"
 #include "vehicle_catalog.hpp"
@@ -3111,6 +3115,46 @@ void test_menu_i18n_and_settings_language() {
     CHECK(i18n.translate("OFF") == "关");
     CHECK(i18n.translate("Recently Spawned Vehicles (5)") == "最近生成的载具 (5)");
     CHECK(i18n.translate("3 menus") == "3 个菜单");
+    CHECK(i18n.translate("4 Presets") == "4 个预设");
+    CHECK(i18n.translate("5 Weapons") == "5 件武器");
+    CHECK(i18n.translate("4 + Saved (6)") == "4 个预设 + 已存 6 件");
+    CHECK(i18n.translate("12.0m | HP 90") == "12.0 米 · 生命值 90");
+    CHECK(i18n.translate("2319 peds") == "2319 个模型");
+    CHECK(i18n.translate("On Road | 45 MPH") == "在道路上 · 45 英里/小时");
+    CHECK(i18n.translate("Off Road | N/A") == "不在道路上 · 无数据");
+    CHECK(i18n.translate("Damage Multiplier: 2.0x") == "伤害倍数：2.0x");
+    CHECK(i18n.translate("SAVED GARAGE (3 / 256)") == "我的车库 (3 / 256)");
+    CHECK(i18n.translate("STORY FLOW / CHAPTER 2") == "剧情流程 / 第 2 章");
+    CHECK(i18n.translate("CHAPTER 1 / Story") == "第 1 章 / 主线");
+    CHECK(i18n.translate("FLOW NODE 0x1234ABCD") == "剧情节点 0x1234ABCD");
+    CHECK(i18n.translate("NPC disguise active. Restore your original protagonist before saving.") == "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+    CHECK(i18n.translate("prop.label.0m5") == "0.5米");
+    CHECK(i18n.translate("prop.label.16M3X5M9X7M5") == "16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.08M") == "08M");
+    CHECK(i18n.translate("prop.label.US24") == "24号国道");
+    CHECK(i18n.translate("prop.label.INT24") == "24号州际公路");
+    CHECK(i18n.translate("2 (Default)") == "2（默认）");
+    CHECK(i18n.translate("6 Saved") == "已保存 6 件");
+    CHECK(i18n.translate("Loadout ready: Vice Starter Kit (4 weapons)") == "套装已就绪：罪城入门套装（4 件武器）");
+    CHECK(i18n.translate("Saved weapon loadout (1 weapon)") == "已保存武器套装（1 件）");
+    CHECK(i18n.translate("Off-Road (19)") == "越野车 (19)");
+    CHECK(i18n.translate("Duke 1922") == "公爵1922");
+    CHECK(i18n.translate("Progen Emerus") == "艾梅鲁斯");
+    CHECK(i18n.translate("Acquires (or equips if owned) 'Duke 1922' via Scarlett inventory transaction.") == "获取“公爵1922”，若已拥有则直接装备。");
+    CHECK(i18n.translate("My Garage") == "我的车库");
+    CHECK(i18n.translate("Sandbox Toys") == "沙盒玩具");
+    CHECK(i18n.translate("Training & Fitness") == "训练与健身");
+    CHECK(i18n.translate("Key Bindings") == "按键绑定");
+    CHECK(i18n.translate("Save Warning") == "存档警告");
+    CHECK(i18n.translate("Beach & Water | prop_chair_01a | Enter to spawn.") == "海滩与水域 · prop_chair_01a · 回车生成。");
+    CHECK(i18n.translate("0x1234ABCD | Spawn this factory preset. The picture shows the base model.") == "0x1234ABCD · 生成此原厂预设（预览图显示基础车型）。");
+    CHECK(i18n.translate("prop.label.Pool Cue 01A") == "台球杆 01A");
+    CHECK(i18n.translate("prop.label.Glass 01A") == "玻璃杯 01A");
+    CHECK(i18n.translate("prop.label.Door Bunker 01A R") == "地堡门 01A（右）");
+    CHECK(i18n.translate("prop.label.Door Ind 01A 16M3X5M9X7M5") == "工业门 01A 16.3×5.9×7.5米");
+    CHECK(i18n.translate("prop.label.Prefab Am Sign Ramp2 E1 08M") == "预制路标匝道2 E1型 08M");
+    CHECK(i18n.translate("prop.label.Flag Vice Dale County 01A") == "罪恶戴尔郡旗帜 01A");
+    CHECK(i18n.translate("prop.label.Door 01A R") == "门 01A（右）");
     CHECK(i18n.translate("Untranslated Custom Mod Label") == "Untranslated Custom Mod Label");
     CHECK(string_contains_cjk(i18n.collect_active_utf8_corpus()));
 
@@ -3134,6 +3178,58 @@ void test_menu_i18n_and_settings_language() {
     CHECK(reloaded.load());
     CHECK(reloaded.data().ui.language == "zh-CN");
     CHECK(reloaded.data().ui.show_perf_hud);
+}
+
+void test_menu_i18n_review_regressions() {
+    using vise_menu::MenuI18n;
+
+    ScopedTempDir tmp("i18n_review");
+    {
+        std::ofstream zh(tmp.path / "zh-CN.json", std::ios::binary);
+        zh << R"json({
+            "Self Menu": "玩家选项 job_id",
+            "job_id": "任务 · job_id",
+            "prop_test_bare_override_99x": "工业门 · prop_test_bare_override_99x",
+            "NPC disguise active. Restore your original protagonist before saving.": "自定义"
+        })json";
+    }
+    MenuI18n i18n(tmp.path);
+    CHECK(i18n.set_language("zh-CN"));
+
+    // Exact overrides are returned verbatim; no identifier rewriting.
+    CHECK(i18n.translate("Self Menu") == "玩家选项 job_id");
+    CHECK(i18n.translate_in("zh-CN", "Self Menu") == "玩家选项 job_id");
+
+    // Scoped lookups distinguish a hit from a miss that only had its model id expanded.
+    std::string scoped;
+    CHECK(!i18n.translate_scoped("prop.model.prop_test_bare_override_99x", scoped));
+    CHECK(i18n.translate_scoped("Self Menu", scoped));
+    CHECK(scoped == "玩家选项 job_id");
+
+    // Save-safety wording cannot be replaced by a locale pack.
+    CHECK(i18n.translate_builtin("NPC disguise active. Restore your original protagonist before saving.") ==
+          "当前处于 NPC 伪装状态，存档前请先恢复原始主角模型。");
+
+    // Specific notification templates win over generic prefixes.
+    CHECK(i18n.translate("Law exemption for 30 s") == "执法豁免时长：30 秒");
+    CHECK(i18n.translate("Law exemption for 5 min") == "执法豁免时长：5 分钟");
+    CHECK(i18n.translate("Inventory rejected Zzz Gun (slots full?)") ==
+          "物品栏拒绝接收：Zzz Gun（槽位可能已满）");
+
+    // Loadout names are user text and stay untouched.
+    CHECK(i18n.translate("Apply loadout 'Joe's Ride' | Vehicle: Banshee | Plate: A1 (Right/F7/X: Delete)") ==
+          "应用配置“Joe's Ride” · 载具：Banshee · 车牌：A1（右方向键、F7 或 X 删除）");
+    CHECK(i18n.translate("Apply loadout 'A | Plate: B' | Teleports to saved spot (Right/F7/X: Delete)") ==
+          "应用配置“A | Plate: B” · 传送到保存地点（右方向键、F7 或 X 删除）");
+
+    // Scenario descriptions keep the hash so description searches still match.
+    const auto scenario = i18n.translate(
+        "Plays 'carry_pickup_box_1' (0x779AF551) in place via TASK_START_SCENARIO_IN_PLACE_HASH.");
+    CHECK(scenario.find("0x779AF551") != std::string::npos);
+    CHECK(scenario.find("carry_pickup_box_1") != std::string::npos);
+
+    // Untranslated scene words keep their separators.
+    CHECK(i18n.translate("scene.label.Zzz Foo 1") == "Zzz Foo 1");
 }
 
 void test_menu_i18n_prefix_fallback() {
@@ -3447,6 +3543,15 @@ void test_perf_profiler_rolling_stats() {
     prof.reset_peaks();
     const auto snap2 = prof.snapshot();
     CHECK(std::fabs(snap2.total().max_ms - 0.5) < 1e-6);
+
+    // JSON section keys for DevBridge /v1/menu telemetry.
+    CHECK(std::string_view(perf_section_json_key(PerfSection::TotalTick)) == "total");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ActionQueue)) == "action_queue");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::SelfAndCamera)) == "self_camera");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::WorldAndPop)) == "world_pop");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::VehicleAndWeapon)) == "vehicle_weapon");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::MissionsAnimsHud)) == "missions_anims_hud");
+    CHECK(std::string_view(perf_section_json_key(PerfSection::ExtensionsBridge)) == "extensions_bridge");
 }
 
 void test_sdl3_gamepad_and_playstation_logic() {
@@ -5263,6 +5368,145 @@ void test_vehicle_tracker_strip_logic() {
     }
 }
 
+void test_tick_poll_guards() {
+    using namespace vise_menu;
+    // 1. Dev outfit poll stays completely idle when menu is closed, DevBridge is idle,
+    //    and no wardrobe/preview activity is running (prevents 2 Hz VirtualQuery stalls).
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, true, "self", false, 1.0));
+    CHECK(!should_poll_dev_outfit_state(false, true, true, true, true, "wardrobe_all", true, 1.0));
+    CHECK(!should_poll_dev_outfit_state(true, false, true, true, true, "wardrobe_all", true, 1.0));
+
+    // Active DevBridge demand, wardrobe page, or wardrobe/preview activity enables polling.
+    CHECK(!should_poll_dev_outfit_state(true, true, true, false, false, "", false, 0.25));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, true, false, false, "", true, 0.0));
+    CHECK(should_poll_dev_outfit_state(true, true, false, true, false, "", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_clothing", false, kDevOutfitPollIntervalSec));
+    CHECK(should_poll_dev_outfit_state(true, true, false, false, true, "wardrobe_cat_3", false, kDevOutfitPollIntervalSec));
+    CHECK(!should_poll_dev_outfit_state(true, true, false, false, false, "wardrobe_clothing", false, 1.0));
+
+    // 2. Mission replay poll runs only on World/Mission pages or during an active mission stream.
+    CHECK(!should_poll_mission_replay_page(false, "", false));
+    CHECK(!should_poll_mission_replay_page(false, "world_missions", false));
+    CHECK(!should_poll_mission_replay_page(true, "self", false));
+    CHECK(should_poll_mission_replay_page(true, "world", false));
+    CHECK(should_poll_mission_replay_page(true, "world_missions", false));
+    CHECK(should_poll_mission_replay_page(true, "mission_detail_0", false));
+    CHECK(should_poll_mission_replay_page(false, "", true));
+
+    // 3. Vehicle plate diagnostics refresh is gated on menu_open.
+    CHECK(!should_refresh_menu_diagnostics(false));
+    CHECK(should_refresh_menu_diagnostics(true));
+}
+
+void test_auto_drive_and_movement_logic() {
+    using vise_menu::auto_drive::Action;
+    using vise_menu::auto_drive::Point;
+    using vise_menu::auto_drive::decide;
+    using vise_menu::movement::SprintCap;
+    using vise_menu::movement::clear_blocking_spheres;
+    using vise_menu::movement::sprint_indoors;
+
+    const Point pin{100.0f, 20.0f, 5.0f};
+    CHECK(decide(false, true, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, false, true, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, false, pin, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, pin, false, {}, true) == Action::Issue);
+    CHECK(decide(true, true, true, pin, true, pin, true) == Action::None);
+    CHECK(decide(true, true, true, pin, true, pin, false) == Action::Issue);
+    const Point moved{pin.x + 20.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, moved, true, pin, true) == Action::Issue);
+    const Point nearby{pin.x + 3.0f, pin.y, pin.z};
+    CHECK(decide(true, true, true, nearby, true, pin, true) == Action::None);
+    CHECK(decide(false, true, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, false, true, pin, true, pin, true) == Action::Cancel);
+    CHECK(decide(true, true, false, pin, true, pin, true) == Action::Cancel);
+    const Point bad{std::numeric_limits<float>::quiet_NaN(), 0.0f, 0.0f};
+    CHECK(decide(true, true, true, bad, false, {}, true) == Action::None);
+    CHECK(decide(true, true, true, bad, true, pin, true) == Action::Cancel);
+    CHECK(vise_menu::auto_drive::kDrivingFlags == 0x00104083);
+    CHECK(vise_menu::auto_drive::kDrivingMode == 0);
+
+    CHECK(sprint_indoors(false, true, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, false, true, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, false, false) == SprintCap::None);
+    CHECK(sprint_indoors(true, true, true, false) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, true, true, true) == SprintCap::Apply);
+    CHECK(sprint_indoors(true, false, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(false, true, true, true) == SprintCap::Clear);
+    CHECK(sprint_indoors(true, true, false, true) == SprintCap::Clear);
+    CHECK(vise_menu::movement::kSprintBlendRatio == 3.0f);
+
+    CHECK(!clear_blocking_spheres(false, 100.0));
+    CHECK(clear_blocking_spheres(true, 1.0));
+    CHECK(clear_blocking_spheres(true, 5.0));
+    CHECK(!clear_blocking_spheres(true, 0.25));
+    CHECK(clear_blocking_spheres(true, std::numeric_limits<double>::quiet_NaN()));
+}
+
+void test_pause_quit_logic() {
+    using namespace vise_menu::pause_quit;
+
+    CHECK(registration_action(false, false, true) == RegistrationAction::None);
+    CHECK(registration_action(false, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, false) == RegistrationAction::None);
+    CHECK(registration_action(true, false, true) == RegistrationAction::Register);
+    CHECK(registration_action(true, true, true) == RegistrationAction::None);
+    CHECK(registration_action(true, true, false) == RegistrationAction::None);
+    CHECK(registration_action(false, true, true) == RegistrationAction::Unregister);
+    CHECK(registration_action(false, true, false) == RegistrationAction::Unregister);
+
+    ConfirmGate gate{};
+    CHECK(!gate.armed(0.0));
+    CHECK(gate.select(10.0) == SelectOutcome::Armed);
+    CHECK(gate.armed(10.0));
+    CHECK(gate.armed(10.0 + kConfirmWindowSec));
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec + 0.01));
+    CHECK(gate.select(10.0 + kConfirmWindowSec) == SelectOutcome::Confirmed);
+    CHECK(!gate.armed(10.0 + kConfirmWindowSec));
+
+    // Expired window re-arms rather than confirming.
+    CHECK(gate.select(20.0) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 0.5) == SelectOutcome::Armed);
+    CHECK(gate.select(20.0 + kConfirmWindowSec + 1.0) == SelectOutcome::Confirmed);
+
+    // Backwards or non-finite clock never confirms.
+    CHECK(gate.select(30.0) == SelectOutcome::Armed);
+    CHECK(gate.select(29.0) == SelectOutcome::Armed);
+    const double nan_val = std::numeric_limits<double>::quiet_NaN();
+    CHECK(!gate.armed(nan_val));
+    CHECK(gate.select(nan_val) == SelectOutcome::Armed);
+    CHECK(!gate.armed(30.0));
+
+    // Reset disarms.
+    CHECK(gate.select(40.0) == SelectOutcome::Armed);
+    gate.reset();
+    CHECK(!gate.armed(40.5));
+    CHECK(gate.select(40.5) == SelectOutcome::Armed);
+
+    // MenuSettingsStore JSON round-trip for pause_quit_row (default OFF).
+    vise_menu::MenuSettings defaults{};
+    CHECK(!defaults.pause_quit_row);
+
+    vise_menu::MenuSettingsStore store{};
+    vise_menu::MenuProfileData prof{};
+    prof.ui.pause_quit_row = true;
+    store.set_data(prof);
+    const std::string json_on = store.serialize_json();
+    CHECK(json_on.find("\"pause_quit_row\": true") != std::string::npos);
+
+    vise_menu::MenuProfileData reloaded{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json(json_on, reloaded));
+    CHECK(reloaded.ui.pause_quit_row);
+
+    // Legacy JSON without pause_quit_row keeps default OFF.
+    vise_menu::MenuProfileData legacy{};
+    CHECK(vise_menu::MenuSettingsStore::parse_json("{\"ui\":{\"theme\":1}}", legacy));
+    CHECK(!legacy.ui.pause_quit_row);
+}
+
 int main() {
     {
         ScopedTempDir fixture("addon_profiles");
@@ -5315,6 +5559,7 @@ int main() {
     test_plugin_menu_json_bridge_hardening();
     test_vehicle_handling_and_stance();
     test_menu_i18n_and_settings_language();
+    test_menu_i18n_review_regressions();
     test_menu_i18n_prefix_fallback();
     test_community_locale_packs();
     test_freecam_photo_math();
@@ -5329,6 +5574,9 @@ int main() {
     test_menu_banner_geometry_and_theme_colors();
     test_menu_chrome_studio();
     test_vehicle_tracker_strip_logic();
+    test_tick_poll_guards();
+    test_pause_quit_logic();
+    test_auto_drive_and_movement_logic();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_menu_portable_tests: %d failure(s)\n", g_failures);

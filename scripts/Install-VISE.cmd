@@ -656,7 +656,9 @@ function Write-StaleViceHookPayloadWarnings {
         $path = Join-Path $TargetDir $rel
         if (-not (Test-RegularPayloadFile $path)) { continue }
         if ($rel -ieq 'mods\Kerosene.asi') {
-            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi. Move the mods\ copy out before launching."
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can bypass plugins\Kerosene.asi. Re-run Install-VISE.cmd with -MigrateModsAsi to move it into plugins\ (do not just delete it)."
+        } elseif ($rel -ieq 'mods\ViceHook.dll') {
+            Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can load instead of the VISE bridge. Re-run Install-VISE.cmd with -MigrateModsAsi to move your mods\*.asi into plugins\ and park it. Move your .asi mods first; deleting only this DLL leaves them half-loaded."
         } else {
             Write-Warn "Stale $rel sits beside VISE's ViceHook.dll and can load instead of the VISE bridge. Move it out before launching."
         }
@@ -970,6 +972,145 @@ function Resolve-BundledBogdyConflict {
     }
 }
 
+# Plain .asi mods a VODKA user keeps in mods\ (Kerosene.asi, trainers). VISE loads
+# .asi files from plugins\, so these need moving there, never deleting.
+function Get-VodkaModsAsiCandidates {
+    param([Parameter(Mandatory = $true)][string]$TargetDir)
+    $mods = Join-Path $TargetDir 'mods'
+    if (-not [System.IO.Directory]::Exists($mods) -or -not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $mods)) { return @() }
+    $found = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in @(Get-ChildItem -LiteralPath $mods -File -Filter '*.asi' -ErrorAction SilentlyContinue)) {
+        if ($file.Extension -ine '.asi') { continue }
+        if (($file.Name -ieq 'BogdyMenu.asi') -or ($file.Name -like 'vise-*')) { continue }
+        if (-not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $file.FullName)) { continue }
+        [void]$found.Add($file)
+    }
+    if ($found.Count -eq 0) { return @() }
+    return @($found | Sort-Object Name)
+}
+
+function Move-InstallerPathTracked {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$Source,
+        [Parameter(Mandatory = $true)][string]$Destination,
+        [bool]$IsDirectory = $false,
+        [Parameter(Mandatory = $true)][System.Collections.Stack]$Journal
+    )
+    if (-not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $Source) -or
+        -not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $Destination)) {
+        throw "Refusing to move '$Source' through a symlink."
+    }
+    if (Test-Path -LiteralPath $Destination) { throw "Refusing to overwrite '$Destination'." }
+    Ensure-Directory -DirPath (Split-Path -Parent $Destination)
+    if ($IsDirectory) {
+        [System.IO.Directory]::Move($Source, $Destination)
+    } else {
+        [System.IO.File]::Move($Source, $Destination)
+    }
+    $Journal.Push(@{ Path = $Source; Backup = $null; MovedTo = $Destination; MovedDir = $IsDirectory })
+}
+
+# Moves a mod's data folder (mods\Kerosene\ -> plugins\Kerosene\). An existing
+# destination only receives files it is missing; nothing is overwritten.
+function Move-VodkaModsDataFolder {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [Parameter(Mandatory = $true)][string]$Name,
+        [Parameter(Mandatory = $true)][System.Collections.Stack]$Journal
+    )
+    $src = Join-Path $TargetDir "mods\$Name"
+    if (-not [System.IO.Directory]::Exists($src) -or -not (Test-SafeRealPath -BaseDir $TargetDir -Candidate $src)) { return }
+    $dest = Join-Path $TargetDir "plugins\$Name"
+    if (-not (Test-Path -LiteralPath $dest)) {
+        Move-InstallerPathTracked -TargetDir $TargetDir -Source $src -Destination $dest -IsDirectory $true -Journal $Journal
+        Write-Ok "Moved mods\$Name\ to plugins\$Name\"
+        return
+    }
+    if (-not [System.IO.Directory]::Exists($dest)) { return }
+    $srcRoot = (Normalize-DirPath $src).TrimEnd('\') + '\'
+    $moved = 0
+    $kept = 0
+    foreach ($file in @(Get-ChildItem -LiteralPath $src -File -Recurse -Force -ErrorAction SilentlyContinue)) {
+        $rel = $file.FullName.Substring($srcRoot.Length)
+        $target = Join-Path $dest $rel
+        if (Test-Path -LiteralPath $target) { $kept++; continue }
+        Move-InstallerPathTracked -TargetDir $TargetDir -Source $file.FullName -Destination $target -Journal $Journal
+        $moved++
+    }
+    Write-Ok "Merged mods\$Name\ into plugins\$Name\ ($moved file(s) added)"
+    if ($kept -gt 0) {
+        Write-Warn "plugins\$Name\ already had $kept of those file(s), so they stay in mods\$Name\ untouched."
+    }
+}
+
+function Invoke-MigrateVodkaModsAsi {
+    param(
+        [Parameter(Mandatory = $true)][string]$TargetDir,
+        [string[]]$RunnerExes = @(),
+        [bool]$Interactive = $true,
+        [bool]$Migrate = $false,
+        [Parameter(Mandatory = $true)][System.Collections.Stack]$Journal
+    )
+    $isVodka = [bool]($RunnerExes -like 'vodka*.exe')
+    if (-not $isVodka -and -not $Migrate) { return }
+    $candidates = @(Get-VodkaModsAsiCandidates -TargetDir $TargetDir)
+    if ($candidates.Count -eq 0) { return }
+    $names = ($candidates | ForEach-Object { $_.Name }) -join ', '
+    if (-not $Migrate) {
+        Write-Warn "Found .asi mod(s) in mods\: $names. VISE loads .asi mods from plugins\, not mods\."
+        Write-Warn 'Do not just delete them (they would stop working). VISE can move them into plugins\ with their data folders.'
+        if (-not $Interactive) {
+            Write-Warn 'Re-run with -MigrateModsAsi (or --migrate-mods-asi) to move them into plugins\ and park mods\ViceHook.dll in mods_disabled_external\.'
+            return
+        }
+        $answer = Read-PromptLine '  [Y/n] Move these mods into plugins\ (and park mods\ViceHook.dll in mods_disabled_external\)? '
+        if ($null -ne $answer -and $answer.Trim() -match '^n(o)?$') {
+            Write-Warn 'Leaving .asi mods in mods\. They may conflict with VISE or stop loading.'
+            return
+        }
+    }
+
+    $parkRoot = Join-Path $TargetDir 'mods_disabled_external'
+    $handled = 0
+    foreach ($file in $candidates) {
+        $dest = Join-Path $TargetDir "plugins\$($file.Name)"
+        $base = [System.IO.Path]::GetFileNameWithoutExtension($file.Name)
+        if (Test-Path -LiteralPath $dest) {
+            $same = [System.IO.File]::Exists($dest) -and
+                ((Get-FileSha256Lower -LiteralPath $dest) -ceq (Get-FileSha256Lower -LiteralPath $file.FullName))
+            $parked = Get-UniqueExternalDisabledPath -Directory $parkRoot -Name $file.Name
+            Move-InstallerPathTracked -TargetDir $TargetDir -Source $file.FullName -Destination $parked -Journal $Journal
+            if ($same) {
+                Write-Ok "mods\$($file.Name) duplicates plugins\$($file.Name); parked the extra copy in mods_disabled_external\$(Split-Path -Leaf $parked)"
+            } else {
+                Write-Warn "plugins\$($file.Name) already exists and differs; kept it and parked your mods\$($file.Name) in mods_disabled_external\$(Split-Path -Leaf $parked)"
+            }
+        } else {
+            Move-InstallerPathTracked -TargetDir $TargetDir -Source $file.FullName -Destination $dest -Journal $Journal
+            Write-Ok "Moved mods\$($file.Name) to plugins\$($file.Name)"
+        }
+        if ($base -ine 'stream') {
+            Move-VodkaModsDataFolder -TargetDir $TargetDir -Name $base -Journal $Journal
+        }
+        $handled++
+    }
+
+    $hook = Join-Path $TargetDir 'mods\ViceHook.dll'
+    $hasBridge = (Test-RegularPayloadFile (Join-Path $TargetDir 'ViceHook.dll')) -or
+        (Test-RegularPayloadFile (Join-Path $TargetDir 'plugins\ViceHook.dll'))
+    if (Test-RegularPayloadFile $hook) {
+        if ($hasBridge) {
+            $parked = Get-UniqueExternalDisabledPath -Directory $parkRoot -Name 'ViceHook.dll'
+            Move-InstallerPathTracked -TargetDir $TargetDir -Source $hook -Destination $parked -Journal $Journal
+            Write-Ok "Parked standalone mods\ViceHook.dll in mods_disabled_external\$(Split-Path -Leaf $parked); VISE's ViceHook.dll bridge serves plugins\ now"
+        } else {
+            Write-Warn 'Left mods\ViceHook.dll in place because this install has no VISE ViceHook.dll bridge to replace it.'
+        }
+    }
+    Write-Info "Moved $handled mod(s) out of mods\. Nothing was deleted; to return to VODKA's own loader, move them back into mods\."
+}
+
 function Test-IsPureGameDataFolder {
     param([Parameter(Mandatory = $true)][string]$Dir)
     return ([System.IO.Directory]::Exists((Join-Path $Dir 'bin')) -or (Test-HasRawGameFiles $Dir) -or
@@ -1108,6 +1249,7 @@ function Read-BundleChecksums {
 function Assert-BundleChecksums {
     if (-not [System.IO.File]::Exists((Join-Path $BundleDir 'SHA256SUMS.txt'))) { return }
     $expected = Read-BundleChecksums
+    $unlisted = [System.Collections.Generic.List[string]]::new()
     foreach ($file in Get-ChildItem -LiteralPath $BundleDir -File -Recurse -Force -ErrorAction Stop) {
         $rel = $file.FullName.Substring($BundleDir.Length).TrimStart('\', '/') -replace '\\', '/'
         if ($rel -ieq 'SHA256SUMS.txt') { continue }
@@ -1117,8 +1259,16 @@ function Assert-BundleChecksums {
             }
             $expected.Remove($rel)
         } elseif ($rel -match '^(xinput1_4\.dll$|vise_core\.dll$|ViceHook\.dll$|vise\.ini$|vise-bundle\.json$|(profiles|plugins|scripts|mods|tools)/)') {
-            throw "SHA256SUMS.txt has no checksum for $rel"
+            $unlisted.Add($rel)
         }
+    }
+    if ($unlisted.Count) {
+        # The bundle folder holds files VISE did not ship (another mod's .asi, personal scripts).
+        # Installing them unverified is unsafe, so stop and say exactly how to proceed.
+        $shown = @($unlisted | Select-Object -First 5) -join ', '
+        $more = if ($unlisted.Count -gt 5) { " (+$($unlisted.Count - 5) more)" } else { '' }
+        $hint = "Bundle folder '$BundleDir' contains files that are not part of the VISE release. Extract the VISE ZIP into its own empty folder (not the game's mods folder) and run Install-VISE.cmd from there; your own .asi mods belong in the runner's plugins\ folder afterwards."
+        throw "SHA256SUMS.txt has no checksum for $shown$more. $hint"
     }
     if ($expected.Count) { throw "Missing files from SHA256SUMS.txt: $($expected.Keys -join ', ')" }
     Write-Ok 'Verified bundle SHA-256 checksums'
@@ -2570,6 +2720,7 @@ function Parse-InstallOptions {
         MenuChoice              = ''
         KeroseneSource          = ''
         DisableBundledViceHook  = $false
+        MigrateModsAsi          = $false
         KeepKeroseneHotkeys     = $false
         Error                   = ''
     }
@@ -2588,6 +2739,11 @@ function Parse-InstallOptions {
                 '-replacebundledvicehook', '--replace-bundled-vicehook', '/replacebundledvicehook',
                 '-disablebundledvicehook', '--disable-bundled-vicehook', '/disablebundledvicehook')) {
             $result.DisableBundledViceHook = $true
+            $i++
+            continue
+        }
+        if ($lower -in @('-migratemodsasi', '--migrate-mods-asi', '/migratemodsasi')) {
+            $result.MigrateModsAsi = $true
             $i++
             continue
         }
@@ -2965,7 +3121,8 @@ function Invoke-InstallCore {
         [ValidateSet('vise', 'kerosene', 'kerosene-only', 'none')][string]$MenuChoice = 'vise',
         [string]$KeroseneSource = '',
         [bool]$DisableBundledViceHook = $false,
-        [bool]$KeepKeroseneHotkeys = $false
+        [bool]$KeepKeroseneHotkeys = $false,
+        [bool]$MigrateModsAsi = $false
     )
 
     if (-not (Test-BundleReady)) {
@@ -2995,7 +3152,15 @@ function Invoke-InstallCore {
     $keroseneArchive = $null
 
     try {
-        if (-not $sameFolder) { Assert-BundleChecksums }
+        if (-not $sameFolder) {
+            foreach ($liveSub in @('mods', 'plugins', 'scripts')) {
+                $livePath = Join-Path $TargetDir $liveSub
+                if (Test-PathContainedIn -BaseDir $livePath -Candidate $BundleDir) {
+                    throw "Bundle folder '$BundleDir' is inside the target runner's $liveSub\ folder. Extract the VISE ZIP into its own separate empty folder (for example Downloads\VISE) and run Install-VISE.cmd from there; do not extract VISE into $liveSub\."
+                }
+            }
+            Assert-BundleChecksums
+        }
         Resolve-BundledBogdyConflict -TargetDir $TargetDir -Interactive $Interactive -DisableBundledViceHook $DisableBundledViceHook -Journal $journal
 
         if ($effectiveMenu -in @('kerosene', 'kerosene-only')) {
@@ -3073,8 +3238,9 @@ function Invoke-InstallCore {
                     throw "SHA256SUMS.txt mismatch for $rel. Install from a clean VISE bundle in a separate folder."
                 }
             }
-            if ([System.IO.File]::Exists((Join-Path $TargetDir 'mods/ViceHook.dll'))) {
-                Write-Warn 'An external mods/ViceHook.dll may load before the VISE bridge. Disable the standalone loader if Kerosene fails to start.'
+            if (-not $MigrateModsAsi -and -not $DisableBundledViceHook -and
+                [System.IO.File]::Exists((Join-Path $TargetDir 'mods/ViceHook.dll'))) {
+                Write-Warn 'An external mods/ViceHook.dll may load before the VISE bridge. Re-run with -MigrateModsAsi to move mods\*.asi into plugins\ and park mods\ViceHook.dll cleanly.'
             }
         }
 
@@ -3307,6 +3473,9 @@ function Invoke-InstallCore {
                 }
             }
         }
+
+        # Disabling the standalone hook without moving the mods that rely on it would strand them.
+        Invoke-MigrateVodkaModsAsi -TargetDir $TargetDir -RunnerExes $RunnerExes -Interactive $Interactive -Migrate ($MigrateModsAsi -or $DisableBundledViceHook) -Journal $journal
 
         Update-KeroseneAutoHotkeys -TargetDir $TargetDir -Journal $journal -TrackedFiles $trackedFiles -NewHashes $newHashes -Keep $KeepKeroseneHotkeys
 
@@ -3826,7 +3995,7 @@ function Invoke-UninstallViseInteractive {
 function Show-CliUsage {
     Write-Host 'VISE 1-Click Installer CLI Usage:' -ForegroundColor Cyan
     Write-Host '  Install-VISE.cmd                           Launch interactive installer menu'
-    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|kerosene-only|none | --no-trainer] [-DisableExternalViceHook] [--keep-kerosene-hotkeys]'
+    Write-Host '  Install-VISE.cmd /install   "<runner_dir>" [-Menu vise|kerosene|kerosene-only|none | --no-trainer] [-DisableExternalViceHook] [-MigrateModsAsi] [--keep-kerosene-hotkeys]'
     Write-Host '  Install-VISE.cmd /uninstall "<runner_dir>" Non-interactive clean uninstall'
     Write-Host '  Install-VISE.cmd /help                     Show this help text'
     Write-Host ''
@@ -3881,7 +4050,7 @@ if (-not [string]::IsNullOrWhiteSpace($arg1)) {
             if ($null -eq $sel) {
                 exit 1
             }
-            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -MenuChoice $menuChoice -KeroseneSource $opts.KeroseneSource -DisableBundledViceHook $opts.DisableBundledViceHook -KeepKeroseneHotkeys $opts.KeepKeroseneHotkeys
+            $code = Invoke-InstallCore -TargetDir $sel.DirPath -RunnerExes $sel.RunnerExes -Interactive $false -MenuChoice $menuChoice -KeroseneSource $opts.KeroseneSource -DisableBundledViceHook $opts.DisableBundledViceHook -KeepKeroseneHotkeys $opts.KeepKeroseneHotkeys -MigrateModsAsi $opts.MigrateModsAsi
             exit $code
         }
         '^(/|\-\-?)uninstall$' {

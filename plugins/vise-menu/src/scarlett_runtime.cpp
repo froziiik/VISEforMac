@@ -269,9 +269,67 @@ bool safe_read_cached(uintptr_t addr, T& out, ReadableRegionCache& cache) noexce
     return safe_read_bytes_cached(addr, &out, sizeof(T), cache);
 }
 
+struct WritableRegionCache {
+    uintptr_t base = 0u;
+    uintptr_t end = 0u;
+};
+
+bool is_writable_region_cached(uintptr_t addr, size_t bytes, WritableRegionCache& cache) noexcept {
+    if (!is_canonical_user_ptr(addr) || bytes == 0u ||
+        addr > std::numeric_limits<uintptr_t>::max() - bytes ||
+        (addr + bytes) > (kMaxUserAddress + 1u)) {
+        return false;
+    }
+    if (addr >= cache.base && (addr + bytes) <= cache.end) {
+        return true;
+    }
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
+        return false;
+    }
+    constexpr DWORD kWriteMask = PAGE_READWRITE | PAGE_WRITECOPY |
+                                 PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+    if (mbi.State != MEM_COMMIT ||
+        (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+        (mbi.Protect & kWriteMask) == 0u) {
+        return false;
+    }
+    const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+    const uintptr_t region_end = region_base + mbi.RegionSize;
+    if ((addr + bytes) > region_end) {
+        return false;
+    }
+    cache.base = region_base;
+    cache.end = region_end;
+    return true;
+}
+
+bool safe_write_bytes_cached(uintptr_t addr, const void* src, size_t len, WritableRegionCache& cache) noexcept {
+    if (!is_writable_region_cached(addr, len, cache)) {
+        return false;
+    }
+#if defined(_MSC_VER)
+    __try {
+        std::memcpy(reinterpret_cast<void*>(addr), src, len);
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        cache = {};
+        return false;
+    }
+#else
+    std::memcpy(reinterpret_cast<void*>(addr), src, len);
+    return true;
+#endif
+}
+
 template <typename T>
 bool safe_write(uintptr_t addr, const T& value) noexcept {
     return safe_write_bytes(addr, &value, sizeof(T));
+}
+
+template <typename T>
+bool safe_write_cached(uintptr_t addr, const T& value, WritableRegionCache& cache) noexcept {
+    return safe_write_bytes_cached(addr, &value, sizeof(T), cache);
 }
 
 bool check_pe_matches_scarlett_in_region(uintptr_t base, size_t region_size) noexcept {
@@ -2307,9 +2365,20 @@ bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcep
     if (base == 0u || !is_exec_rva(kRvaEntityResolve) || !is_exec_rva(kRvaGetPlayerInfoByEntId)) {
         return false;
     }
+    struct ResetFlagRegions {
+        uintptr_t base = 0u;
+        ReadableRegionCache ent{};
+        ReadableRegionCache pinfo_read{};
+        WritableRegionCache pinfo_write{};
+    };
+    thread_local ResetFlagRegions tl_regions{};
+    if (tl_regions.base != base) {
+        tl_regions = {};
+        tl_regions.base = base;
+    }
     const uintptr_t ent_ptr = seh_resolve_entity(base, kRvaEntityResolve, ped);
     uint32_t entity_id = 0u;
-    if (ent_ptr == 0u || !safe_read(ent_ptr + 0x9Cu, entity_id)) {
+    if (ent_ptr == 0u || !safe_read_cached(ent_ptr + 0x9Cu, entity_id, tl_regions.ent)) {
         return false;
     }
     const uintptr_t player_info = seh_call_u32_to_ptr(base, kRvaGetPlayerInfoByEntId, entity_id);
@@ -2317,10 +2386,10 @@ bool apply_player_reset_flags(vise::NativeHandle ped, uint8_t flag_mask) noexcep
         return false;
     }
     uint8_t cur = 0u;
-    if (!safe_read(player_info + 0x14u, cur)) {
+    if (!safe_read_cached(player_info + 0x14u, cur, tl_regions.pinfo_read)) {
         return false;
     }
-    return safe_write(player_info + 0x14u, static_cast<uint8_t>(cur | flag_mask));
+    return safe_write_cached(player_info + 0x14u, static_cast<uint8_t>(cur | flag_mask), tl_regions.pinfo_write);
 }
 
 bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
@@ -2346,9 +2415,19 @@ bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
         }
         s_move_comp_verified_base.store(base, std::memory_order_release);
     }
+    struct MoveRateRegions {
+        uintptr_t base = 0u;
+        ReadableRegionCache ent{};
+        WritableRegionCache move_comp{};
+    };
+    thread_local MoveRateRegions tl_regions{};
+    if (tl_regions.base != base) {
+        tl_regions = {};
+        tl_regions.base = base;
+    }
     const uintptr_t ent_ptr = seh_resolve_entity(base, kRvaEntityResolve, ped);
     uint32_t entity_id = 0u;
-    if (ent_ptr == 0u || !safe_read(ent_ptr + 0x9Cu, entity_id)) {
+    if (ent_ptr == 0u || !safe_read_cached(ent_ptr + 0x9Cu, entity_id, tl_regions.ent)) {
         return false;
     }
     const uintptr_t move_comp = seh_call_u32_to_ptr(base, kRvaGetPedMoveComp, entity_id);
@@ -2357,8 +2436,8 @@ bool set_ped_move_rate_unclamped(vise::NativeHandle ped,
     }
     const float clamped = active ? std::clamp(rate, 0.25f, 4.0f) : 1.0f;
     const uint8_t latch = active ? 1u : 0u;
-    return safe_write(move_comp + 0x1D1Cu, clamped) &&
-           safe_write(move_comp + 0x1D20u, latch);
+    return safe_write_cached(move_comp + 0x1D1Cu, clamped, tl_regions.move_comp) &&
+           safe_write_cached(move_comp + 0x1D20u, latch, tl_regions.move_comp);
 }
 
 // ---------------------------------------------------------------------------
@@ -5497,14 +5576,26 @@ struct CollectionView {
     uintptr_t pairs = 0u;
 };
 
+struct OutfitPoolRegions {
+    uintptr_t base = 0u;
+    ReadableRegionCache pool{};
+    ReadableRegionCache pairs{};
+};
+
+thread_local OutfitPoolRegions g_outfit_pool_regions{};
+
 bool read_collection_pairs(uint32_t coll, CollectionView& out) noexcept {
     out = {};
     const uintptr_t base = game_image_base();
     if (base == 0u || !natives::is_valid_outfit_collection(coll)) {
         return false;
     }
+    if (g_outfit_pool_regions.base != base) {
+        g_outfit_pool_regions = {};
+        g_outfit_pool_regions.base = base;
+    }
     uint32_t pool_count = 0u;
-    if (!safe_read(base + kRvaOutfitCollectionPool + 0x4u, pool_count)) {
+    if (!safe_read_cached(base + kRvaOutfitCollectionPool + 0x4u, pool_count, g_outfit_pool_regions.pool)) {
         return false;
     }
     const uint32_t index = coll & 0xFFFFu;
@@ -5513,19 +5604,20 @@ bool read_collection_pairs(uint32_t coll, CollectionView& out) noexcept {
         return false;
     }
     const uintptr_t entry = base + kRvaOutfitCollectionPool + 0x8u + static_cast<uintptr_t>(index) * 0x80u;
+    alignas(8) uint8_t raw[0x80]{};
+    if (!safe_read_bytes_cached(entry, raw, sizeof(raw), g_outfit_pool_regions.pool)) {
+        return false;
+    }
     uint16_t gen = 0u;
     uint32_t item_count = 0u;
     uintptr_t pairs = 0u;
-    uint8_t ready = 0u;
-    if (!safe_read(entry + 0x78u, gen) || gen != static_cast<uint16_t>(generation)) {
+    std::memcpy(&gen, raw + 0x78u, sizeof(gen));
+    const uint8_t ready = raw[0x7Bu];
+    if (gen != static_cast<uint16_t>(generation) || ready != 1u) {
         return false;
     }
-    if (!safe_read(entry + 0x7Bu, ready) || ready != 1u) {
-        return false;
-    }
-    if (!safe_read(entry + 0x4Cu, item_count) || !safe_read(entry + 0x50u, pairs)) {
-        return false;
-    }
+    std::memcpy(&item_count, raw + 0x4Cu, sizeof(item_count));
+    std::memcpy(&pairs, raw + 0x50u, sizeof(pairs));
     // Pair records are 8 bytes (REMOVE_OUTFIT_COLLECTION_ITEM walks [ptr, ptr+count*8)).
     if (item_count > 64u) {
         item_count = 64u;
@@ -5549,8 +5641,12 @@ AppearanceArm read_collection_appearance(uint32_t coll, uint64_t& lo, uint32_t& 
     if (base == 0u || !natives::is_valid_outfit_collection(coll)) {
         return AppearanceArm::NoPool;
     }
+    if (g_outfit_pool_regions.base != base) {
+        g_outfit_pool_regions = {};
+        g_outfit_pool_regions.base = base;
+    }
     uint32_t pool_count = 0u;
-    if (!safe_read(base + kRvaOutfitCollectionPool + 0x4u, pool_count)) {
+    if (!safe_read_cached(base + kRvaOutfitCollectionPool + 0x4u, pool_count, g_outfit_pool_regions.pool)) {
         return AppearanceArm::NoPool;
     }
     const uint32_t index = coll & 0xFFFFu;
@@ -5559,20 +5655,21 @@ AppearanceArm read_collection_appearance(uint32_t coll, uint64_t& lo, uint32_t& 
         return AppearanceArm::NoPool;
     }
     const uintptr_t entry = base + kRvaOutfitCollectionPool + 0x8u + static_cast<uintptr_t>(index) * 0x80u;
-    uint16_t gen = 0u;
-    if (!safe_read(entry + 0x78u, gen) || gen != static_cast<uint16_t>(generation)) {
+    alignas(8) uint8_t raw[0x80]{};
+    if (!safe_read_bytes_cached(entry, raw, sizeof(raw), g_outfit_pool_regions.pool)) {
         return AppearanceArm::NoPool;
     }
-    uint8_t armed_c = 0u;
-    uint8_t armed_d = 0u;
-    if (!safe_read(entry + 0x7Cu, armed_c) || !safe_read(entry + 0x7Du, armed_d) ||
-        armed_c != 1u || armed_d != 1u) {
+    uint16_t gen = 0u;
+    std::memcpy(&gen, raw + 0x78u, sizeof(gen));
+    if (gen != static_cast<uint16_t>(generation)) {
+        return AppearanceArm::NoPool;
+    }
+    if (raw[0x7Cu] != 1u || raw[0x7Du] != 1u) {
         return AppearanceArm::NotArmed;
     }
     uint32_t hi32 = 0u;
-    if (!safe_read(entry, lo) || !safe_read(entry + 0x8u, hi32)) {
-        return AppearanceArm::NotArmed;
-    }
+    std::memcpy(&lo, raw + 0x00u, sizeof(lo));
+    std::memcpy(&hi32, raw + 0x08u, sizeof(hi32));
     hi = hi32;
     if (lo == 0u && hi == 0u) {
         return AppearanceArm::NotArmed;
@@ -5768,7 +5865,8 @@ bool read_live_ped_outfit_items(const natives::Invoker& inv,
             const uint32_t n = view.count;
             if (n > 0u) {
                 alignas(8) uint8_t pair_buf[64u * 8u]{};
-                if (safe_read_bytes(view.pairs, pair_buf, static_cast<size_t>(n) * 8u)) {
+                if (safe_read_bytes_cached(view.pairs, pair_buf, static_cast<size_t>(n) * 8u,
+                                           g_outfit_pool_regions.pairs)) {
                     out_items.reserve(n);
                     for (uint32_t i = 0u; i < n; ++i) {
                         uint32_t item_hash = 0u;
@@ -6209,12 +6307,14 @@ uintptr_t fp_win32_read_captured_component(void* ctx) noexcept {
     return static_cast<uintptr_t>(fp_slot_ptr(backend).load(std::memory_order_acquire));
 }
 
+thread_local ReadableRegionCache g_fp_read_region{};
+
 bool fp_win32_read_u64(void* /*ctx*/, uintptr_t addr, uint64_t& out) noexcept {
-    return safe_read(addr, out);
+    return safe_read_cached(addr, out, g_fp_read_region);
 }
 
 bool fp_win32_read_i32(void* /*ctx*/, uintptr_t addr, int32_t& out) noexcept {
-    return safe_read(addr, out);
+    return safe_read_cached(addr, out, g_fp_read_region);
 }
 
 bool fp_win32_write_i32(void* /*ctx*/, uintptr_t addr, int32_t val) noexcept {

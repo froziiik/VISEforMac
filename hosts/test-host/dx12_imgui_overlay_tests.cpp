@@ -15,6 +15,7 @@
 #include <wrl/client.h>
 
 #include <vise/dx12_imgui_overlay.hpp>
+#include <vise/overlay_asset_validation.hpp>
 #include <vise/offline_core.hpp>
 #include <vise.hpp>
 
@@ -686,11 +687,53 @@ int test_swapchain_edge_policy()
     return 0;
 }
 
+int test_game_atlas_upload_is_one_shot()
+{
+    using vise::core::Dx12ImGuiOverlay;
+    using vise::core::kMaxLiveCanvases;
+    Dx12ImGuiOverlay overlay;
+    if (overlay.upload_game_atlas(nullptr, 2u, 2u))
+        return fail("a null atlas must be rejected");
+    if (overlay.upload_game_atlas(nullptr, 0u, 2u) || overlay.create_canvas(2048u, 32u) != 0u)
+        return fail("a live canvas must still reject 2048");
+    std::vector<uint8_t> pixels(4u * 4u, 0x11u);
+    if (!overlay.upload_game_atlas(pixels.data(), 2u, 2u))
+        return fail("a 2x2 atlas must be stored");
+    pixels[0] = 0x22u;
+    if (!overlay.upload_game_atlas(pixels.data(), 2u, 2u) || overlay.game_atlas_stores() != 1u)
+        return fail("the same atlas size must not be copied again");
+    std::vector<uint8_t> bigger(4u * 3u * 2u, 0x33u);
+    if (!overlay.upload_game_atlas(bigger.data(), 3u, 2u) || overlay.game_atlas_stores() != 2u)
+        return fail("a new atlas size must replace the stored picture");
+    if (overlay.draw_game_atlas(0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f))
+        return fail("draw_game_atlas must wait for a frame");
+    if (overlay.draw_game_atlas(0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.2f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f))
+        return fail("UV outside 0..1 must be rejected");
+    for (std::size_t i = 0u; i < kMaxLiveCanvases; ++i) {
+        if (overlay.create_canvas(8u, 8u) == 0u)
+            return fail("the static atlas must not use a live canvas slot");
+    }
+    if (overlay.create_canvas(8u, 8u) != 0u)
+        return fail("the live canvas cap must still hold");
+    const auto bridge = vise::core::make_imgui_ui_draw_bridge();
+    if (bridge.draw_game_atlas == nullptr ||
+        bridge.size < offsetof(vise::core::ViseUiDrawBridge, draw_game_atlas) +
+                          sizeof(bridge.draw_game_atlas))
+        return fail("the UI bridge must publish draw_game_atlas");
+    if (bridge.draw_game_atlas(nullptr, 0.0f, 0.0f, 8.0f, 8.0f, 0.0f, 0.0f, 1.0f, 1.0f,
+                               1.0f, 1.0f, 1.0f, 1.0f) != 0)
+        return fail("draw_game_atlas without an installed overlay must no-op");
+    std::printf("VISE game atlas overlay upload: one-shot store, UV reject, canvas cap passed\n");
+    return 0;
+}
+
 int run()
 {
 #if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
     return fail("VISE_HAS_IMGUI_OVERLAY is not enabled");
 #else
+    if (const int rc = test_game_atlas_upload_is_one_shot(); rc != 0)
+        return rc;
     if (const int rc = test_present_reentrancy(); rc != 0)
         return rc;
     if (const int rc = test_swapchain_edge_policy(); rc != 0)

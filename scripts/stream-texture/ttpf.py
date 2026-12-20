@@ -283,9 +283,13 @@ def level_pieces(layout: Layout) -> list[int]:
 # ---- PNG -> BC mip payloads -----------------------------------------------------------------------
 def _compress_bc(image, kind: str) -> bytes:
     import io
+    from PIL import Image
     if kind == "BC1":
         buf = io.BytesIO()
-        image.convert("RGB").save(buf, format="DDS", pixel_format="DXT1")
+        # Drop alpha instead of compositing onto black: a cutout's empty texels
+        # have already been filled by _mip_chain, and compositing would grey them.
+        rgb = image.convert("RGBA")
+        Image.merge("RGB", rgb.split()[:3]).save(buf, format="DDS", pixel_format="DXT1")
         return buf.getvalue()[128:]
     if kind == "BC3":
         buf = io.BytesIO()
@@ -298,12 +302,63 @@ def _compress_bc(image, kind: str) -> bytes:
     raise ValueError(kind)
 
 
+def _bleed_rgb(image):
+    """Copy the nearest drawn colour into texels whose alpha is 0.
+
+    Empty texels are stored as black. A mip at or below 128px is coarse enough
+    that every BC block mixes those texels in and quantises to flat grey, while
+    the 256px level is still mostly the drawn colour. Coverage (alpha) is left
+    alone so BC3/BC7 keep the cutout.
+    """
+    from collections import deque
+    from PIL import Image
+
+    rgba = image.convert("RGBA")
+    w, h = rgba.size
+    raw = bytearray(rgba.tobytes())
+    seen = bytearray(w * h)
+    queue = deque()
+    for i in range(w * h):
+        if raw[i * 4 + 3] != 0:
+            seen[i] = 1
+            queue.append(i)
+    if not queue or len(queue) == w * h:
+        return rgba
+    while queue:
+        i = queue.popleft()
+        x, y = i % w, i // w
+        colour = raw[i * 4:i * 4 + 3]
+        for nx, ny in ((x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)):
+            if nx < 0 or ny < 0 or nx >= w or ny >= h:
+                continue
+            j = ny * w + nx
+            if seen[j]:
+                continue
+            seen[j] = 1
+            raw[j * 4:j * 4 + 3] = colour
+            queue.append(j)
+    return Image.frombytes("RGBA", (w, h), bytes(raw))
+
+
 def _mip_chain(image, mips: int):
     from PIL import Image
-    levels = [image]
+    base = image.convert("RGBA")
+    levels = [base]
     for _ in range(1, mips):
         prev = levels[-1]
         levels.append(prev.resize((max(1, prev.width // 2), max(1, prev.height // 2)), Image.LANCZOS))
+    # Opaque images already keep their colour at every level. A cutout does not:
+    # rebuild only the <=128px levels from a colour-filled copy so the 256px
+    # level (the one the game samples up close) stays byte for byte.
+    if base.getchannel("A").getextrema()[0] == 255:
+        return levels
+    # Resize the filled colour with alpha discarded. Lanczos on RGBA
+    # premultiplies, which would turn the filled texels black again.
+    src = _bleed_rgb(base).convert("RGB")
+    for i in range(1, mips):
+        src = src.resize((levels[i].width, levels[i].height), Image.LANCZOS)
+        if levels[i].width <= 128 or levels[i].height <= 128:
+            levels[i] = Image.merge("RGBA", (*src.split(), levels[i].getchannel("A")))
     return levels
 
 

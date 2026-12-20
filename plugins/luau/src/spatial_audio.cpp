@@ -241,7 +241,26 @@ struct Sound {
     double y = 0.0;
     double z = 0.0;
     Reach reach;
+    bool looping = false;
+    float gain_scale = 1.0f;
+    float pitch = 1.0f;
 };
+
+constexpr float kLoopMaxFreqRatio = 4.0f;
+
+float sanitize_gain_scale(float gain) noexcept
+{
+    if (!std::isfinite(gain) || gain <= 0.0f)
+        return 0.0f;
+    return std::min(gain, 4.0f);
+}
+
+float sanitize_pitch_ratio(float ratio) noexcept
+{
+    if (!std::isfinite(ratio))
+        return 1.0f;
+    return std::clamp(ratio, 0.25f, kLoopMaxFreqRatio);
+}
 
 struct Players {
     SRWLOCK lock = SRWLOCK_INIT;
@@ -384,7 +403,9 @@ void apply(const Players& p, Sound& s) noexcept
         }
     }
     s.voice->SetOutputMatrix(nullptr, in, p.out_channels, matrix.data());
-    s.voice->SetVolume(mix.gain);
+    s.voice->SetVolume(mix.gain * s.gain_scale);
+    if (s.looping)
+        s.voice->SetFrequencyRatio(s.pitch);
     const XAUDIO2_FILTER_PARAMETERS filter{LowPassFilter, filter_frequency(mix.cutoff_hz, p.out_rate), 1.0f};
     s.voice->SetFilterParameters(&filter);
 }
@@ -406,15 +427,19 @@ bool spatial_audio_available() noexcept
     return open_players(locked.p);
 }
 
-bool spatial_has_room() noexcept
+bool spatial_has_room(std::size_t needed) noexcept
 {
+    if (needed == 0u || needed > max_spatial_sounds)
+        return false;
     Locked locked;
     reap(locked.p);
-    return locked.p.sounds.size() < max_spatial_sounds;
+    return locked.p.sounds.size() <= max_spatial_sounds - needed;
 }
 
-std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
-                           const Reach& reach) noexcept
+namespace {
+
+std::uint32_t start_voice(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
+                          const Reach& reach, bool looping, float gain_scale, float frequency_ratio) noexcept
 {
     const std::optional<PcmFormat> format = parse_wav(wav);
     if (!format || format->data_bytes > 0xFFFFFFFFu)
@@ -438,8 +463,9 @@ std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, dou
     wave.nAvgBytesPerSec = format->sample_rate * format->block_align;
     wave.wBitsPerSample = format->bits;
     IXAudio2SourceVoice* voice = nullptr;
-    if (FAILED(p.engine->CreateSourceVoice(&voice, &wave, XAUDIO2_VOICE_USEFILTER, XAUDIO2_DEFAULT_FREQ_RATIO,
-                                           nullptr, nullptr, nullptr)) ||
+    const float max_freq = looping ? kLoopMaxFreqRatio : XAUDIO2_DEFAULT_FREQ_RATIO;
+    if (FAILED(p.engine->CreateSourceVoice(&voice, &wave, XAUDIO2_VOICE_USEFILTER, max_freq, nullptr, nullptr,
+                                           nullptr)) ||
         voice == nullptr)
         return 0u;
 
@@ -454,18 +480,68 @@ std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, dou
     s.y = y;
     s.z = z;
     s.reach = reach;
+    s.looping = looping;
+    s.gain_scale = looping ? sanitize_gain_scale(gain_scale) : 1.0f;
+    s.pitch = looping ? sanitize_pitch_ratio(frequency_ratio) : 1.0f;
     apply(p, s);
 
     XAUDIO2_BUFFER buffer{};
-    buffer.Flags = XAUDIO2_END_OF_STREAM;
+    buffer.Flags = looping ? 0u : XAUDIO2_END_OF_STREAM;
     buffer.AudioBytes = static_cast<UINT32>(format->data_bytes);
     buffer.pAudioData = s.wav.data() + format->data_offset;
+    if (looping)
+        buffer.LoopCount = XAUDIO2_LOOP_INFINITE;
     if (FAILED(voice->SubmitSourceBuffer(&buffer)) || FAILED(voice->Start(0u))) {
         voice->DestroyVoice();
         p.sounds.pop_back();
         return 0u;
     }
     return s.id;
+}
+
+} // namespace
+
+std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
+                           const Reach& reach) noexcept
+{
+    return start_voice(owner, std::move(wav), x, y, z, reach, false, 1.0f, 1.0f);
+}
+
+std::uint32_t spatial_play_loop(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
+                                const Reach& reach, float gain_scale, float frequency_ratio) noexcept
+{
+    return start_voice(owner, std::move(wav), x, y, z, reach, true, gain_scale, frequency_ratio);
+}
+
+bool spatial_update_loop(const void* owner, std::uint32_t id, double x, double y, double z, float gain_scale,
+                         float frequency_ratio) noexcept
+{
+    Locked locked;
+    reap(locked.p);
+    Sound* s = find_sound(locked.p, owner, id);
+    if (s == nullptr || !s->looping)
+        return false;
+    if (std::isfinite(x) && std::isfinite(y) && std::isfinite(z)) {
+        s->x = x;
+        s->y = y;
+        s->z = z;
+    }
+    s->gain_scale = sanitize_gain_scale(gain_scale);
+    s->pitch = sanitize_pitch_ratio(frequency_ratio);
+    apply(locked.p, *s);
+    return true;
+}
+
+bool spatial_set_loop_gain(const void* owner, std::uint32_t id, float gain_scale) noexcept
+{
+    Locked locked;
+    reap(locked.p);
+    Sound* s = find_sound(locked.p, owner, id);
+    if (s == nullptr || !s->looping)
+        return false;
+    s->gain_scale = sanitize_gain_scale(gain_scale);
+    apply(locked.p, *s);
+    return true;
 }
 
 bool spatial_move(const void* owner, std::uint32_t id, double x, double y, double z) noexcept
@@ -556,7 +632,7 @@ bool spatial_audio_available() noexcept
     return false;
 }
 
-bool spatial_has_room() noexcept
+bool spatial_has_room(std::size_t) noexcept
 {
     return false;
 }
@@ -566,6 +642,22 @@ void spatial_shutdown() noexcept {}
 std::uint32_t spatial_play(const void*, std::vector<std::uint8_t>, double, double, double, const Reach&) noexcept
 {
     return 0u;
+}
+
+std::uint32_t spatial_play_loop(const void*, std::vector<std::uint8_t>, double, double, double, const Reach&, float,
+                                float) noexcept
+{
+    return 0u;
+}
+
+bool spatial_update_loop(const void*, std::uint32_t, double, double, double, float, float) noexcept
+{
+    return false;
+}
+
+bool spatial_set_loop_gain(const void*, std::uint32_t, float) noexcept
+{
+    return false;
 }
 
 bool spatial_move(const void*, std::uint32_t, double, double, double) noexcept

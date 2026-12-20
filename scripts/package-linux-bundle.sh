@@ -515,6 +515,7 @@ cat <<EOF > "${BUNDLE_ROOT}/vise-bundle.json"
   "platform": "linux-x64",
   "target_build": "1.0.2.1",
   "abi": "1.1",
+  "features": ["packages"],
   "entry_proxy": "libvise_core.so",
   "core_library": "libvise_core.so",
   "bundled_plugins": ${BUNDLED_PLUGINS_JSON},

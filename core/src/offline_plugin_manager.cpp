@@ -32,16 +32,7 @@ std::u8string ascii_lower(std::u8string value)
 
 bool is_bridge(const std::filesystem::path& path)
 {
-    auto name = ascii_lower(path.filename().u8string());
-    if (name.ends_with(u8".asi")) {
-        name.resize(name.size() - 4);
-    } else if (name.starts_with(u8"lib") && name.ends_with(u8".so")) {
-        name = name.substr(3, name.size() - 6);
-    } else {
-        return false;
-    }
-    return name == u8"vise-menu" || name == u8"vise-luau" ||
-           name == u8"vise-vfs" || name == u8"vise-mnk";
+    return mod_package::is_bridge_plugin_name(plugin_display_name(path));
 }
 
 std::filesystem::path normalized_path(const std::filesystem::path& path)
@@ -118,6 +109,16 @@ bool stale_shadow(const std::filesystem::path& path)
     uint32_t pid = 0;
     const auto match = std::from_chars(first, last, pid);
     return match.ec == std::errc{} && match.ptr == last && process_has_exited(pid);
+}
+
+bool excluded_path(const std::vector<PluginManager::ExcludedPlugin>& exclusions,
+                   const std::filesystem::path& path)
+{
+    const auto filename = plugin_display_name(path);
+    return std::any_of(exclusions.begin(), exclusions.end(),
+                       [&filename](const PluginManager::ExcludedPlugin& item) {
+                           return mod_package::same_plugin_filename(filename, item.filename);
+                       });
 }
 
 } // namespace
@@ -215,12 +216,15 @@ PluginManager::LoadedPlugin* PluginManager::find_path(const std::filesystem::pat
     return found != plugins_.end() ? &*found : nullptr;
 }
 
-PluginManager::LoadedPlugin& PluginManager::add_plugin(const std::filesystem::path& path)
+PluginManager::LoadedPlugin& PluginManager::add_plugin(
+    const std::filesystem::path& path,
+    std::vector<std::filesystem::path> dependency_dirs)
 {
     LoadedPlugin plugin{};
     plugin.path = path;
     plugin.display_name = plugin_display_name(path);
     plugin.protected_bridge = is_bridge(path);
+    plugin.dependency_dirs = std::move(dependency_dirs);
     return plugins_.emplace_back(std::move(plugin));
 }
 
@@ -318,8 +322,17 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
                      "required ViceHook compatibility bridge is unavailable");
     }
 
-    const auto parent_dir = source.parent_path().parent_path();
-    auto module = std::make_unique<OfflineModule>(target, shadow, parent_dir);
+    auto dependency_dirs = plugin.dependency_dirs;
+    std::filesystem::path flat_dll_dir;
+    if (dependency_dirs.empty()) {
+        // Flat loads keep their pre-packages behavior: the runner root is a DLL
+        // search directory on Windows and is ignored on Linux, where only
+        // package dependency roots participate in the preload fallback.
+        const auto parent_dir = source.parent_path().parent_path();
+        if (!parent_dir.empty())
+            flat_dll_dir = parent_dir;
+    }
+    auto module = std::make_unique<OfflineModule>(target, shadow, flat_dll_dir, dependency_dirs);
     if (!module->loaded())
         return make_load_error(*module, source);
     const auto entry = plain ? nullptr : module->own_symbol<vise_plugin_entry_fn>("vise_plugin_init");
@@ -368,7 +381,9 @@ PluginLoadDiagnostic PluginManager::load(LoadedPlugin& plugin, bool use_shadow, 
     return result;
 }
 
-PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& path)
+PluginLoadDiagnostic PluginManager::load_plugin(
+    const std::filesystem::path& path,
+    const std::vector<std::filesystem::path>& dependency_dirs, bool use_shadow)
 {
     std::error_code ec;
     const auto status = std::filesystem::symlink_status(path, ec);
@@ -387,12 +402,18 @@ PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& pat
                 return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED,
                              "already loaded");
         }
-        plugin = &add_plugin(normalized);
+        plugin = &add_plugin(normalized, dependency_dirs);
+    } else if (plugin->dependency_dirs.empty() && !dependency_dirs.empty()) {
+        plugin->dependency_dirs = dependency_dirs;
     }
     if (plugin->generation)
         return error(path, PluginLoadError::init_failed, VISE_ERR_ALREADY_REGISTERED, "already loaded");
 
-    const bool shadow = shadow_copy_ && !plugin->protected_bridge;
+    const bool shadow = use_shadow && shadow_copy_ && !plugin->protected_bridge;
+    // `use_shadow == false` is the package-native path: the file loads where it
+    // lives, so no later reload may copy it into a `.vise-hot` inside the package.
+    if (!use_shadow)
+        plugin->restart_only = true;
     const auto stamp = shadow ? file_stamp(normalized) : std::nullopt;
     auto result = load(*plugin, shadow, true, stamp);
     if (watch_ && stamp && !result.plain) {
@@ -402,16 +423,29 @@ PluginLoadDiagnostic PluginManager::load_plugin(const std::filesystem::path& pat
     return result;
 }
 
-DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& directory)
+DirectoryLoadReport PluginManager::load_directory(
+    const std::filesystem::path& directory,
+    const std::vector<ExcludedPlugin>& exclusions)
 {
     const auto root = normalized_path(directory);
     if (shadow_copy_)
         (void)shadow_directory(root);
-    if (watch_)
+    if (watch_) {
         watch_directory_ = root;
+        watch_exclusions_ = exclusions;
+    }
 
     DirectoryLoadReport report{};
     for (const auto& path : scan(root)) {
+        const auto filename = plugin_display_name(path);
+        const auto excluded = std::find_if(
+            exclusions.begin(), exclusions.end(), [&filename](const ExcludedPlugin& item) {
+                return mod_package::same_plugin_filename(filename, item.filename);
+            });
+        if (excluded != exclusions.end()) {
+            report.excluded.push_back(*excluded);
+            continue;
+        }
         auto result = load_plugin(path);
         if (record_load_)
             record_load_(result);
@@ -425,12 +459,101 @@ DirectoryLoadReport PluginManager::load_directory(const std::filesystem::path& d
     return report;
 }
 
+PackageLoadReport PluginManager::load_package_plugins(
+    const mod_package::PackageScan& scan,
+    const std::filesystem::path& runner_root)
+{
+    PackageLoadReport report{};
+    // Declared native filenames are globally unique across packages. The first
+    // package in (load_order, id, relative path) order wins; a later duplicate
+    // is logged and skipped instead of being loaded twice.
+    std::vector<std::pair<std::string, std::string>> claimed_filenames;
+    for (const auto& ref : mod_package::package_plugin_load_list(scan)) {
+        const auto filename = plugin_display_name(ref.path);
+        if (mod_package::is_bridge_plugin_name(filename)) {
+            auto diagnostic = error(ref.path, PluginLoadError::invalid_metadata,
+                                    VISE_ERR_NOT_SUPPORTED,
+                                    "bridge plugins load only from the flat plugins directory");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': " + diagnostic.message;
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+
+        const auto clash = std::find_if(
+            claimed_filenames.begin(), claimed_filenames.end(),
+            [&filename](const std::pair<std::string, std::string>& item) {
+                return mod_package::same_plugin_filename(item.first, filename);
+            });
+        if (clash != claimed_filenames.end()) {
+            auto diagnostic = error(ref.path, PluginLoadError::module_load_failed,
+                                    VISE_ERR_ALREADY_REGISTERED,
+                                    "another package already declares this filename");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': skipped: filename '" + filename +
+                                 "' is already declared by package '" + clash->second + "'";
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+        claimed_filenames.emplace_back(filename, ref.package_id);
+
+        std::error_code existence_ec;
+        const auto status = std::filesystem::symlink_status(ref.path, existence_ec);
+        const bool missing = existence_ec == std::errc::no_such_file_or_directory ||
+                             (!existence_ec &&
+                              status.type() == std::filesystem::file_type::not_found);
+        if (missing) {
+            // Packages may ship optional natives; the entry and the rest of the
+            // package stay loadable.
+            auto diagnostic = error(ref.path, PluginLoadError::module_load_failed,
+                                    VISE_ERR_NOT_FOUND,
+                                    "declared native file is missing; skipped");
+            diagnostic.message = "package '" + ref.package_id + "' plugin '" +
+                                 ref.relative_path + "': " + diagnostic.message;
+            report.rejected.push_back(std::move(diagnostic));
+            continue;
+        }
+
+        std::vector<std::filesystem::path> dependency_dirs;
+        if (!runner_root.empty())
+            dependency_dirs.push_back(runner_root);
+        const auto package_plugins_dir = ref.path.parent_path();
+        if (!package_plugins_dir.empty() &&
+            std::find(dependency_dirs.begin(), dependency_dirs.end(), package_plugins_dir) ==
+                dependency_dirs.end()) {
+            dependency_dirs.push_back(package_plugins_dir);
+        }
+
+        // Package directories are read-only: never shadow into
+        // `packages/<id>/plugins/.vise-hot`. Loading in place keeps the
+        // package untouched and makes package natives restart-scoped.
+        auto result = load_plugin(ref.path, dependency_dirs, false);
+        if (result.plain) {
+            report.plain.push_back(ref.package_id + "/" + ref.relative_path);
+        } else if (result.status == VISE_OK) {
+            ++report.loaded;
+        } else {
+            result.message = "package '" + ref.package_id + "' plugin '" + ref.relative_path +
+                             "': " + result.message;
+            report.failures.push_back(std::move(result));
+        }
+    }
+    return report;
+}
+
 PluginLoadDiagnostic PluginManager::reload(LoadedPlugin& plugin,
                                             const std::optional<FileStamp>& stamp, bool automatic)
 {
     if (plugin.protected_bridge || plugin.plain)
         return error(plugin.path, PluginLoadError::init_failed, VISE_ERR_NOT_SUPPORTED,
                      "this module is ineligible for reload");
+    if (plugin.restart_only) {
+        auto result = error(plugin.path, PluginLoadError::init_failed, VISE_ERR_NOT_SUPPORTED,
+                            "package natives are restart-scoped and cannot be reloaded in place");
+        if (!automatic)
+            core_.log(VISE_LOG_INFO, "plugin '" + plugin.display_name + "' is restart-scoped");
+        return result;
+    }
     auto result = stamp ? load(plugin, true, false, stamp) :
                           error(plugin.path, PluginLoadError::module_load_failed, VISE_ERR_UNAVAILABLE,
                                 "source is missing or is not a regular file");
@@ -467,8 +590,10 @@ PluginLoadDiagnostic PluginManager::reload_plugin(const std::filesystem::path& n
     if (plugin) {
         const auto stamp = file_stamp(plugin->path);
         auto result = reload(*plugin, stamp, false);
-        if (watch_ && stamp && result.error != PluginLoadError::source_busy)
+        if (watch_ && stamp && !plugin->restart_only &&
+            result.error != PluginLoadError::source_busy) {
             observations_.insert_or_assign(plugin->path, Observation{*stamp, Clock::now(), true});
+        }
         return result;
     }
     const auto result = error(name_or_path, PluginLoadError::init_failed, VISE_ERR_NOT_FOUND,
@@ -480,7 +605,7 @@ PluginLoadDiagnostic PluginManager::reload_plugin(const std::filesystem::path& n
 void PluginManager::reload_all_eligible()
 {
     for (auto& plugin : plugins_) {
-        if (!plugin.protected_bridge && !plugin.plain)
+        if (!plugin.protected_bridge && !plugin.plain && !plugin.restart_only)
             (void)reload_plugin(plugin.path);
     }
 }
@@ -514,6 +639,10 @@ void PluginManager::poll(Clock::time_point now)
         return !std::binary_search(paths.begin(), paths.end(), observation.first);
     });
     for (const auto& path : paths) {
+        // A flat file whose filename a package declares stays skipped for the
+        // whole session, not just the startup scan.
+        if (excluded_path(watch_exclusions_, path))
+            continue;
         auto* plugin = find_path(path);
         if (is_bridge(path) || (plugin && plugin->plain))
             continue;
@@ -583,6 +712,7 @@ void PluginManager::unload_all() noexcept
     observations_.clear();
     skipped_links_.clear();
     watch_directory_.clear();
+    watch_exclusions_.clear();
     cleaned_directories_.clear();
 }
 
@@ -597,7 +727,7 @@ PluginManager::Counts PluginManager::counts() const
             ++result.loaded;
         else
             ++result.failed;
-        if (!plugin.protected_bridge)
+        if (!plugin.protected_bridge && !plugin.restart_only)
             ++result.reloadable;
     }
     return result;

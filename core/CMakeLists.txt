@@ -33,6 +33,7 @@ add_library(vise_offline_core STATIC
     src/model_outfits.cpp
     src/outfit_items.cpp
     src/vehicle_create.cpp
+    src/vehicle_mod_shop.cpp
     src/timecycle_vars.cpp
     src/inline_hook.cpp
     src/jump_hook.cpp

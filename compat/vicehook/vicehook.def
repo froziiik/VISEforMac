@@ -157,3 +157,47 @@ EXPORTS
     rpfModJobState @155
     rpfModJobOutput @156
     rpfModInfo @157
+    drawImagePart @158
+    gameAtlas @159
+    gameAtlasError @160
+    gameAtlasFont @161
+    gameAtlasGlyph @162
+    gameAtlasIcon @163
+    gameAtlasIconName @164
+    gameAtlasAt @165
+    gameAtlasAtError @166
+    gameAtlasAtGlyph @167
+    gameAtlasAtIcon @168
+    gameAtlasSdf @169
+    gameAtlasSdfError @170
+    gameAtlasSdfGlyph @171
+    drawImagePartSdf @172
+    pedBoneRotationSet @173
+    pedBoneRotationClear @174
+    pictureDictionaryLoad @175
+    mapSpriteAdd @176
+    mapSpriteSwap @177
+    mapSpriteRestore @178
+    uiPictureSwap @179
+    uiPictureRestore @180
+    itemCount @181
+    itemAwardGrant @182
+    shopItemAdd @183
+    shopItemRemove @184
+    shopItems @185
+    streamFiles @186
+    timecycleVarGet @187
+    timecycleVarSet @188
+    timecycleVarClear @189
+    scriptList @190
+    scriptStatics @191
+    scriptFunctionCall @192
+    scriptNativeAs @193
+    gameFn @194
+    gameFieldInfo @195
+    gameFieldGet @196
+    gameFieldSet @197
+    inputClaim @198
+    inputRelease @199
+    inputConflicts @200
+    inputClaimsText @201

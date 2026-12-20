@@ -4,6 +4,7 @@
 
 #include <vise/script_program_1021.hpp>
 
+#include <atomic>
 #include <cstring>
 
 #if defined(_WIN32)
@@ -22,6 +23,9 @@ namespace {
 
 #if defined(_WIN32)
 constexpr uintptr_t kMissionFlagSetterRva        = 0x03E95DE0u; // MISC::SET_MISSION_FLAG core setter
+
+std::atomic<uintptr_t> g_mission_flag_cached_base{0u};
+std::atomic<uintptr_t> g_mission_flag_cached_addr{0u};
 
 [[nodiscard]] bool is_readable_range(uintptr_t addr, size_t len) noexcept {
     if (addr < 0x10000u || len == 0u) {
@@ -46,7 +50,8 @@ constexpr uintptr_t kMissionFlagSetterRva        = 0x03E95DE0u; // MISC::SET_MIS
     return addr + len <= region_end;
 }
 
-bool read_mission_flag_seh(uintptr_t setter_addr, bool& out_active) noexcept {
+bool resolve_mission_flag_addr_seh(uintptr_t setter_addr, uintptr_t& out_flag_addr) noexcept {
+    out_flag_addr = 0u;
     __try {
         if (!is_readable_range(setter_addr, 15u)) {
             return false;
@@ -68,6 +73,16 @@ bool read_mission_flag_seh(uintptr_t setter_addr, bool& out_active) noexcept {
         if (flag_addr != flag_addr2 || !is_readable_range(flag_addr, 1u)) {
             return false;
         }
+        out_flag_addr = flag_addr;
+        return true;
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        out_flag_addr = 0u;
+        return false;
+    }
+}
+
+bool read_mission_flag_cached_seh(uintptr_t flag_addr, bool& out_active) noexcept {
+    __try {
         out_active = (*reinterpret_cast<const volatile uint8_t*>(flag_addr) != 0u);
         return true;
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -87,7 +102,23 @@ bool read_mission_flag_1021(bool& out_active) noexcept {
     if (base == 0u || !scarlett::is_exec_rva(kMissionFlagSetterRva)) {
         return false;
     }
-    return read_mission_flag_seh(base + kMissionFlagSetterRva, out_active);
+    uintptr_t flag_addr = 0u;
+    if (g_mission_flag_cached_base.load(std::memory_order_acquire) == base) {
+        flag_addr = g_mission_flag_cached_addr.load(std::memory_order_acquire);
+    }
+    if (flag_addr == 0u) {
+        if (!resolve_mission_flag_addr_seh(base + kMissionFlagSetterRva, flag_addr)) {
+            return false;
+        }
+        g_mission_flag_cached_addr.store(flag_addr, std::memory_order_release);
+        g_mission_flag_cached_base.store(base, std::memory_order_release);
+    }
+    if (!read_mission_flag_cached_seh(flag_addr, out_active)) {
+        g_mission_flag_cached_base.store(0u, std::memory_order_release);
+        g_mission_flag_cached_addr.store(0u, std::memory_order_release);
+        return false;
+    }
+    return true;
 #else
     return false;
 #endif

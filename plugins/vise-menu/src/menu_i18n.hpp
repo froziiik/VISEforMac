@@ -128,6 +128,17 @@ public:
     [[nodiscard]] std::string translate(std::string_view key) const;
     [[nodiscard]] std::string translate_in(std::string_view code, std::string_view key) const;
 
+    // Looks `key` up in the active language without the embedded-ID expansion that
+    // translate() applies to unresolved text. Returns false (and leaves `out`
+    // untouched) when the key has no translation, so callers can tell a scoped
+    // hit from a miss that merely got rewritten.
+    [[nodiscard]] bool translate_scoped(std::string_view key, std::string& out) const;
+
+    // Built-in translation only: ignores locale packs so safety-critical wording
+    // (for example the save-while-disguised warning) cannot be replaced by an
+    // installed override. Falls back to the English `key`.
+    [[nodiscard]] std::string translate_builtin(std::string_view key) const;
+
     // Collects all UTF-8 strings belonging to the active language (plus all locale
     // display names) so font atlas builders guarantee complete glyph coverage.
     [[nodiscard]] std::string collect_active_utf8_corpus() const;

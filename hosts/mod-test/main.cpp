@@ -463,6 +463,8 @@ constexpr std::pair<uint64_t, const char*> vise_builtin_natives[] = {
     {vise::core::cash_native_hash, vise::core::cash_native_name},
     {vise::core::bank_balance_native_hash, vise::core::bank_balance_native_name},
     {vise::core::lx_bank_native_hash, vise::core::lx_bank_native_name},
+    {vise::core::bank_credit_native_hash, vise::core::bank_credit_native_name},
+    {vise::core::bank_room_native_hash, vise::core::bank_room_native_name},
     {vise::core::gps_route_native_hash, vise::core::gps_route_native_name},
     {vise::core::hud_hint_native_hash, vise::core::hud_hint_native_name},
     {vise::core::interaction_text_native_hash, vise::core::interaction_text_native_name},
@@ -600,12 +602,13 @@ vise_status_t fake_picture_store(Game& game, std::string_view name, fs::path fil
             return VISE_ERR_INVALID_ARG;
         existing->second.file = std::move(file);
     } else {
-        if (game.pictures.size() >= 16u)
-            return VISE_ERR_OUT_OF_MEMORY;
+        // The game refuses a file it already holds before it looks for room.
         if (!file.empty() && std::any_of(game.pictures.begin(), game.pictures.end(), [&](const auto& entry) {
                 return entry.second.file == file;
             }))
             return VISE_ERR_INVALID_ARG;
+        if (game.pictures.size() >= vise::core::GameUiRuntime::max_pictures)
+            return VISE_ERR_OUT_OF_MEMORY;
         game.pictures.emplace(key, FakePicture{std::string(name), std::move(file)});
     }
     *out_key = key;

@@ -525,7 +525,8 @@ typedef struct vise_gameui_api_v1 {
      * when it unloads. NOT_FOUND: no set by that key; INVALID_ARG: a zero
      * key, or one of VISE's own pictures; OUT_OF_MEMORY: no hold is free, or
      * the game has no room for another single picture (nothing is held);
-     * NOT_SUPPORTED: the dictionary loader did not match this build;
+     * NOT_SUPPORTED: the loader did not match this build (also for a key that
+     * is no dictionary when only the single pictures' part did not);
      * UNAVAILABLE: off the game thread, or VISE is unloading; INTERNAL: a game
      * call failed, texture sets are off until the game restarts. */
     vise_status_t (VISE_CALL* texture_set_request)(void* ctx, uint64_t set_key, int32_t* out_loaded);

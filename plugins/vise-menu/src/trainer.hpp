@@ -18,6 +18,7 @@
 #include "mission_replay.hpp"
 #include "natives.hpp"
 #include "object_ped_catalog.hpp"
+#include "pause_quit_logic.hpp"
 #include "ped_catalog_data.hpp"
 #include "perf_profiler.hpp"
 #include "plugin_menu_registry.hpp"
@@ -27,6 +28,7 @@
 #include "sandbox_toys.hpp"
 #include "saved_locations.hpp"
 #include "scarlett_runtime.hpp"
+#include "tick_poll_guards.hpp"
 #include "hid_gamepad.hpp"
 #include "training_levels.hpp"
 #include "vehicle_favorites.hpp"
@@ -55,9 +57,10 @@
 
 namespace vise_menu {
 
-// Vehicle Cannon launch pose. Spawn sits ahead of the ped along the camera
-// yaw. A ray hit pulls the shell back so it does not embed in a wall, and a
-// blocked muzzle lifts it instead of stacking hulls on Jason.
+// Vehicle Cannon launch pose. Spawn sits along the camera aim ray relative to
+// camera height and upward aim pitch, with ground clearance so low cameras do
+// not clip hulls into the road. A ray hit pulls the shell back so it does not
+// embed in a wall, and a blocked muzzle lifts it instead of stacking hulls on Jason.
 struct VehicleCannonLaunch {
     vise::Vec3 spawn_pos{};
     vise::Vec3 launch_dir{};
@@ -67,22 +70,26 @@ struct VehicleCannonLaunch {
 [[nodiscard]] inline VehicleCannonLaunch compute_vehicle_cannon_launch(
     vise::Vec3 ped_pos, vise::Vec3 cam_pos, vise::Vec3 cam_rot_rad,
     float obstacle_dist = -1.0f) noexcept {
-    constexpr float kAheadOfPed = 14.0f;
-    constexpr float kPastPedOnCamRay = 12.0f;
-    constexpr float kLift = 1.35f;
+    constexpr float kAheadOfPed = 10.0f;
+    constexpr float kMinGroundLift = 1.0f;
     constexpr float kHullClear = 4.5f;
     constexpr float kMinAhead = 6.0f;
     constexpr float kClearanceLift = 3.5f;
+    constexpr float kMaxUpPitchRad = 1.22f; // ~70 deg max upward pitch
 
     const float yaw = std::isfinite(cam_rot_rad.z) ? cam_rot_rad.z : 0.0f;
     const float hx = -std::sin(yaw);
     const float hy = std::cos(yaw);
 
-    const float cx = std::cos(std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f);
+    // Downward aim flattens to horizontal so shells never drive into the ped;
+    // upward aim raises both spawn height and launch trajectory along the camera ray.
+    const float raw_pitch = std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f;
+    const float pitch = std::clamp(raw_pitch, 0.0f, kMaxUpPitchRad);
+    const float cx = std::cos(pitch);
     vise::Vec3 aim{
         hx * cx,
         hy * cx,
-        std::sin(std::isfinite(cam_rot_rad.x) ? cam_rot_rad.x : 0.0f),
+        std::sin(pitch),
     };
     const float aim_len = std::sqrt(aim.x * aim.x + aim.y * aim.y + aim.z * aim.z);
     if (aim_len > 1.0e-4f) {
@@ -92,37 +99,38 @@ struct VehicleCannonLaunch {
     } else {
         aim = {hx, hy, 0.0f};
     }
-    // A downward aim drives the shell into the ped. Keep the horizontal launch.
-    if (aim.z < 0.0f) {
-        aim.z = 0.0f;
-        const float hlen = std::sqrt(aim.x * aim.x + aim.y * aim.y);
-        if (hlen > 1.0e-4f) {
-            aim.x /= hlen;
-            aim.y /= hlen;
-        } else {
-            aim = {hx, hy, 0.0f};
-        }
-    }
 
-    const float cam_dx = ped_pos.x - cam_pos.x;
-    const float cam_dy = ped_pos.y - cam_pos.y;
-    const float cam_dist = std::sqrt(cam_dx * cam_dx + cam_dy * cam_dy);
-    const float travel = cam_dist + kPastPedOnCamRay;
-    const vise::Vec3 on_ray{
-        cam_pos.x + aim.x * travel,
-        cam_pos.y + aim.y * travel,
-        cam_pos.z + aim.z * travel,
-    };
-    const float ahead = (on_ray.x - ped_pos.x) * hx + (on_ray.y - ped_pos.y) * hy;
+    const bool cam_finite =
+        std::isfinite(cam_pos.x) && std::isfinite(cam_pos.y) && std::isfinite(cam_pos.z);
+    const float min_z = ped_pos.z + kMinGroundLift;
 
     VehicleCannonLaunch out{};
-    if (std::isfinite(cam_dist) && ahead >= kAheadOfPed) {
-        out.spawn_pos = {on_ray.x, on_ray.y, std::max(on_ray.z, ped_pos.z + kLift)};
+    if (cam_finite) {
+        const float cam_to_ped_ahead =
+            (ped_pos.x - cam_pos.x) * hx + (ped_pos.y - cam_pos.y) * hy;
+        const float travel = std::max(0.0f, cam_to_ped_ahead) + kAheadOfPed;
+        const vise::Vec3 on_ray{
+            cam_pos.x + aim.x * travel,
+            cam_pos.y + aim.y * travel,
+            cam_pos.z + aim.z * travel,
+        };
+        const float ahead = (on_ray.x - ped_pos.x) * hx + (on_ray.y - ped_pos.y) * hy;
+        const float ray_z = std::max(on_ray.z, min_z);
+        const float above = ray_z - ped_pos.z;
+        if (ahead >= kMinAhead || above >= kClearanceLift) {
+            out.spawn_pos = {on_ray.x, on_ray.y, ray_z};
+        } else {
+            out.spawn_pos = {
+                ped_pos.x + hx * kAheadOfPed,
+                ped_pos.y + hy * kAheadOfPed,
+                std::max(min_z, cam_pos.z + aim.z * kAheadOfPed),
+            };
+        }
     } else {
         out.spawn_pos = {
             ped_pos.x + hx * kAheadOfPed,
             ped_pos.y + hy * kAheadOfPed,
-            ped_pos.z + kLift,
+            std::max(min_z, ped_pos.z + kMinGroundLift + aim.z * kAheadOfPed),
         };
     }
     out.launch_dir = aim;
@@ -131,7 +139,7 @@ struct VehicleCannonLaunch {
     // obstacle_dist is metres from the camera along the aim. Pull the spawn
     // back to hull-clear of that hit. If that point is still on the ped, lift
     // over them and clip XY so the shell stays in front of the wall.
-    if (std::isfinite(obstacle_dist) && obstacle_dist > 1.0f) {
+    if (cam_finite && std::isfinite(obstacle_dist) && obstacle_dist > 1.0f) {
         const float safe_along = std::max(0.75f, obstacle_dist - kHullClear);
         const auto along_from_cam = [&](vise::Vec3 p) noexcept {
             return (p.x - cam_pos.x) * aim.x +
@@ -142,17 +150,17 @@ struct VehicleCannonLaunch {
             const vise::Vec3 pulled{
                 cam_pos.x + aim.x * safe_along,
                 cam_pos.y + aim.y * safe_along,
-                cam_pos.z + aim.z * safe_along,
+                std::max(cam_pos.z + aim.z * safe_along, min_z),
             };
             const float pulled_ahead =
                 (pulled.x - ped_pos.x) * hx + (pulled.y - ped_pos.y) * hy;
-            if (pulled_ahead >= kMinAhead) {
+            if (pulled_ahead >= kMinAhead || (pulled.z - ped_pos.z) >= kClearanceLift) {
                 out.spawn_pos = pulled;
             } else {
                 const vise::Vec3 high{
                     ped_pos.x + hx * kMinAhead,
                     ped_pos.y + hy * kMinAhead,
-                    ped_pos.z + kClearanceLift,
+                    std::max(ped_pos.z + kClearanceLift, cam_pos.z + aim.z * kMinAhead),
                 };
                 if (along_from_cam(high) > safe_along) {
                     out.spawn_pos = {
@@ -577,6 +585,7 @@ public:
     // uses it to skip story-node polling on every other menu.
     void set_open_menu_page(std::string_view page_id);
     void set_hover_preview_selection(HoverPreviewSelection selection);
+    void note_dev_state_requested() noexcept;
     [[nodiscard]] std::string dev_state_json() const;
     void set_active_gamepad_info(GamepadKind kind, GamepadBackend backend, std::string device_name);
     [[nodiscard]] GamepadKind active_gamepad_kind() const noexcept;
@@ -727,6 +736,10 @@ public:
     [[nodiscard]] bool save_toggles_enabled() const;
     void set_vehicle_cannon_model_index(int idx);
     [[nodiscard]] int vehicle_cannon_model_index() const;
+    void set_vehicle_cannon_launch_speed(float speed_mps);
+    [[nodiscard]] float vehicle_cannon_launch_speed() const;
+    void set_vehicle_cannon_pitch_lift(float lift_mps);
+    [[nodiscard]] float vehicle_cannon_pitch_lift() const;
 
     // True when a 16-byte script guid is safe to pass to DOES_ENTITY_EXIST.
     // All-ones lanes are the unsettled-entity sentinel: 0x00437490 treats them
@@ -787,6 +800,8 @@ private:
         bool infinite_focus = false;
         bool never_drown = false;
         bool infinite_breath = false;
+        bool sprint_indoors = false;
+        bool no_restricted_areas = false;
         bool noclip = false;
         float noclip_speed = 35.0f;
         int cash_bucket = 0; // 0 = Wallet (0x96F2DE61), 1 = Bank (0x545AA73A), 2 = Stash (0xA1768710)
@@ -845,6 +860,7 @@ private:
         bool auto_flip = false;
         bool no_gravity = false;
         bool horn_boost = false;
+        bool auto_drive = false;
         bool rainbow_paint = false;
         bool vehicle_invisible = false;
         bool infinite_nitrous = false;
@@ -893,6 +909,8 @@ private:
         bool vehicle_cannon = false;
         bool launch_gun = false;
         int vehicle_cannon_model_idx = 0;
+        float vehicle_cannon_speed_mps = sandbox::kVehicleCannonLaunchSpeedMps;
+        float vehicle_cannon_pitch_lift_mps = sandbox::kVehicleCannonUpArcMps;
         int explosion_type = kExplosionTagDefault; // Verified eExplosionTag range 0..67 (38 = Rocket)
         bool loadout_clear_existing = true;        // Clear existing carry slots before applying a Weapon Loadout preset
     };
@@ -1318,6 +1336,12 @@ private:
     void unsubscribe_custom_anim_events();
     static void VISE_CALL on_vfs_anim_event(void* user, vise_str_view_t name, vise_str_view_t payload);
     void handle_vfs_anim_event(std::string_view name, std::string_view payload);
+    // Opt-in native pause menu "Quit Game" row (Menu Settings > Pause Menu).
+    void sync_pause_quit_entry();
+    void release_pause_quit_entry();
+    static std::int32_t VISE_CALL on_pause_quit_select(void* user, vise_handle_t entry);
+    [[nodiscard]] std::int32_t handle_pause_quit_select();
+    void quit_game_now();
     void request_mission_stage_launch(std::size_t mission_idx, bool launch_when_ready);
     void sync_bookmark_blips();
     void clear_all_bookmark_blips();
@@ -1367,6 +1391,7 @@ private:
                                   float pre_swap_hdg,
                                   bool arm_post_verify);
     void advance_protag_bring(vise::NativeHandle ped);
+    void sync_cannon_preloaded_model(bool cannon_enabled, int model_idx);
     void advance_cannon_vehicle(vise::NativeHandle ped, double dt);
     void prune_invalid_spawned_objects();
     void sync_spawned_objects_cache();
@@ -1875,6 +1900,14 @@ private:
     anims::AnimRequestState anim_request_{};
     custom_anims::CustomAnimCatalog custom_anim_catalog_{};
     vise_handle_t anim_registered_event_{};
+    // Pause menu Quit Game row. The mutex only guards the handle and the confirm gate;
+    // host calls are never made while it is held (an unregister drains in-flight selects).
+    std::mutex pause_quit_mutex_;
+    vise_handle_t pause_quit_handle_{};
+    pause_quit::ConfirmGate pause_quit_gate_{};
+    std::atomic<bool> pause_quit_exiting_{false};
+    double pause_quit_next_attempt_ = 0.0; // script thread only
+    bool pause_quit_warned_ = false;       // script thread only
     vise_handle_t anim_catalog_event_{};
     missions::MissionStreamState mission_stream_{};
     double mission_poll_timer_sec_ = 0.0;
@@ -1906,6 +1939,8 @@ private:
     DevStateSnapshot dev_state_snapshot_{};
     double dev_outfit_poll_timer_sec_ = 0.0;
     uint64_t dev_outfit_last_event_sig_ = 0u;
+    std::atomic<int64_t> dev_state_requested_until_ns_{0};
+    bool prev_hud_menu_open_ = false;
 
     friend struct TrainerTestAccess;
 };

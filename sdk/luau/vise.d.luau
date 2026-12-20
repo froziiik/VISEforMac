@@ -7146,6 +7146,8 @@ type ViseBuiltinNativeName =
     | "VISE::_ADD_CASH"
     | "VISE::_GET_BANK_BALANCE"
     | "VISE::_LX_BANK"
+    | "VISE::_BANK_CREDIT"
+    | "VISE::_BANK_ROOM"
     | "VISE::_FLOW_RUN"
     | "VISE::_FLOW_STATUS"
     | "VISE::_FLOW_IS_RUNNING"
@@ -7337,7 +7339,8 @@ type ViseStorageApi = {
     -- Reads a persisted value for key from this script's sandboxed KV store, or nil if absent.
     get: (key: string) -> any,
     -- Persists a JSON-serializable value under key (or removes key when value is nil).
-    -- Stored atomically in <scripts_dir>/.data/<script_stem>.json (default 64 KiB cap; configurable via vise.ini max_storage_bytes).
+    -- Stored atomically in <scripts_dir>/.data/<script_stem>.json for flat scripts, or
+    -- <scripts_dir>/.data/<package_id>.json for package entries (default 64 KiB cap; configurable via vise.ini max_storage_bytes).
     set: (key: string, value: ViseStorageValue?) -> boolean,
     -- Removes a key from this script's KV store; returns true if the key existed.
     remove: (key: string) -> boolean,
@@ -7354,6 +7357,30 @@ type ViseMenuApi = {
     -- Polls %LOCALAPPDATA%\VISE\custom_menu_cmd.json (Windows) or $TMPDIR/VISE/custom_menu_cmd.json (Linux, <= 32 KiB) for the latest
     -- command or nil. Live publishers receive commands only for their own pages.
     poll_cmd: () -> string?,
+}
+
+type ViseEngineAudioLoop = {
+    -- Relative path to a .wav or .opus loop file inside the scripts directory.
+    path: string,
+    -- Nominal RPM center for this band (strictly ascending positive values).
+    rpm: number,
+}
+
+type ViseEngineAudioOptions = {
+    -- 1 to 4 looping layers in strictly ascending RPM order.
+    loops: { ViseEngineAudioLoop },
+    -- Optional pitch=1 reference RPM override; when omitted each band pitches
+    -- around its own recorded loop.rpm.
+    ref_rpm: number?,
+    -- Optional PAD control hash (uint32 or JOAAT name) polled via
+    -- PAD::GET_CONTROL_NORMAL(0, hash) for throttle presence scaling.
+    throttle_control: (number | string)?,
+    -- Master volume scale in [0, 4], default 1.
+    volume: number?,
+    -- Spatial full-volume radius in metres (> 0, default 3).
+    near: number?,
+    -- Spatial silence distance in metres (> near, default 60).
+    far: number?,
 }
 
 type ViseAudioApi = {
@@ -7383,6 +7410,24 @@ type ViseAudioApi = {
     -- radians as the game gives it (0 faces +Y, pi/2 faces -X). Until it is set,
     -- play_at sounds play centred at their volume.
     listener: (x: number, y: number, z: number, heading: number) -> (),
+    -- Registers a script audio bank via AUDIO::_REGISTER_SCRIPT_AUDIO_BANK
+    -- (string name hashed with JOAAT32, "0x..." hex, or uint32). Auto-unregisters
+    -- on script unload. Must be called inside vise.on_tick.
+    bank_register: (name: string | number) -> boolean,
+    -- Polls AUDIO::_IS_SCRIPT_AUDIO_BANK_LOADED for a registered audio bank.
+    -- Must be called inside vise.on_tick.
+    bank_loaded: (name: string | number) -> boolean,
+    -- Unregisters a script audio bank via AUDIO::_UNREGISTER_SCRIPT_AUDIO_BANK.
+    -- Must be called inside vise.on_tick.
+    bank_unregister: (name: string | number) -> boolean,
+    -- Binds 1 to 4 looping .wav / .opus engine layers to a vehicle handle and
+    -- drives pitch, equal-power crossfade, throttle presence, and 3D position
+    -- each tick from VEHICLE::GET_VEHICLE_ENVEFF_SCALE (engine RPM). Up to 4
+    -- active binds per script, sharing the 32-voice XAudio2 budget. Automatically
+    -- unbound on script unload. Returns the bind id, or nil on failure.
+    engine_bind: (vehicle: ViseHandle | number, opts: ViseEngineAudioOptions) -> number?,
+    -- Unbinds and stops all looping voices for an active engine_bind id.
+    engine_unbind: (id: number) -> boolean,
 }
 
 type ViseUiApi = {
@@ -7527,6 +7572,23 @@ type ViseUiApi = {
         rounding: number?,
         thickness: number?
     ) -> (),
+    -- One rectangle of the static game atlas (UV 0..1). The host keeps that
+    -- picture and uploads it once. False when it is not ready or this call is
+    -- outside a HUD callback. Tint channels default to 1.
+    draw_game_atlas: (
+        x: number,
+        y: number,
+        w: number,
+        h: number,
+        u0: number,
+        v0: number,
+        u1: number,
+        v1: number,
+        r: number?,
+        g: number?,
+        b: number?,
+        a: number?
+    ) -> boolean,
 }
 
 type ViseVersionInfo = {
@@ -8324,7 +8386,20 @@ type ViseWeaponApi = {
     default_ammo: (key: number | string) -> number?,
 }
 
+type ViseMod = {
+    -- Package id; equals the `packages/<id>/` folder name.
+    id: string,
+    -- Display name from the manifest (`id` when the manifest omits it).
+    name: string,
+    -- Free-form version string from the manifest (empty when omitted).
+    version: string,
+    -- Package-relative entry path, for example "scripts/main.luau".
+    entry: string,
+}
+
 type ViseApi = {
+    -- Read-only package identity; nil for flat scripts (absent outside packages).
+    mod: ViseMod?,
     -- Writes a UTF-8 message (max 256 bytes) to the VISE host log sink.
     log: (message: string) -> (),
     -- Registers a coroutine tick handler during script initialization (up to 8 per script).
@@ -8377,7 +8452,8 @@ type ViseApi = {
 -- Alias for vise.wait(ms); WAIT(0) yields until the next tick.
 declare function WAIT(ms: number): ()
 
--- Sandboxed module loader resolving strictly inside scripts/lib/<module_name>.luau.
+-- Sandboxed module loader: require("name") resolves <scripts_dir>/lib/<name>.luau;
+-- inside a package, require("@/name") resolves <package>/scripts/lib/<name>.luau.
 -- Caches loaded modules per VM, rejects path traversal, and guards circular requires.
 declare function require(module_name: string): any
 

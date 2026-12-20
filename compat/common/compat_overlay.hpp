@@ -43,6 +43,8 @@ public:
         line = 5,           // points = x1, y1, x2, y2; w = width in 0..1 of the viewport height
         mask_begin = 6,     // mask = mask_w x mask_h opacities stretched over the viewport
         mask_end = 7,
+        image_part = 8,     // sub-rectangle (src_x, src_y, src_w, src_h) in texture pixels
+        image_part_sdf = 9, // signed-distance-field sub-rectangle tinted with rgba and sdf_spread
     };
 
     static constexpr int32_t max_font = 5;
@@ -62,6 +64,11 @@ public:
         int32_t font = 0;
         // -1 follows the GIF clock (drawImage / drawImageAdd). >= 0 pins that frame.
         int32_t image_frame = -1;
+        float src_x = 0.0f;
+        float src_y = 0.0f;
+        float src_w = 0.0f;
+        float src_h = 0.0f;
+        float sdf_spread = 0.0f;
         uint16_t mask_w = 0u;
         uint16_t mask_h = 0u;
         std::string text;
@@ -114,6 +121,10 @@ public:
                    uint32_t rgba, int frame = -1) noexcept;
     bool add_image_additive(uint32_t texture_id, float x, float y, float w, float h,
                             uint32_t tint, int frame = -1) noexcept;
+    bool add_image_part(uint32_t texture_id, float sx, float sy, float sw, float sh,
+                        float x, float y, float w, float h, uint32_t rgba) noexcept;
+    bool add_image_part_sdf(uint32_t texture_id, float sx, float sy, float sw, float sh,
+                            float x, float y, float w, float h, uint32_t rgba, float spread) noexcept;
     void add_polygon(const float* xy, int count, uint32_t rgba) noexcept;
     void add_line(float x1, float y1, float x2, float y2, float width, uint32_t rgba) noexcept;
     void begin_mask(const uint8_t* alpha, int w, int h) noexcept;

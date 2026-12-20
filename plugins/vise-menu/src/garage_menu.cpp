@@ -70,14 +70,7 @@ void Trainer::save_current_garage_vehicle(const std::string& name, bool overwrit
         notify("Could not read current vehicle customization");
         return;
     }
-    bool strip_trackers = true;
-    {
-        std::lock_guard lock(state_mutex_);
-        strip_trackers = vehicle_.remove_trackers_on_spawn;
-    }
-    if (strip_trackers) {
-        std::erase_if(saved.mods, scarlett::is_tracker_mod_hash);
-    }
+    // Keep the original mod list. start_garage_spawn filters the copy for each spawn.
     if (const auto* model = find_catalog_vehicle_by_hash(saved.model_hash)) {
         saved.model_name = model->model;
     } else {

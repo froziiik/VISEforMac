@@ -503,6 +503,25 @@ struct SandboxConfig {
            static_cast<int>(c.gravity_gun);
 }
 
+[[nodiscard]] inline std::vector<const char*> active_toggle_names(const SandboxConfig& c) {
+    std::vector<const char*> names;
+    names.reserve(13u);
+    if (c.force_field)      names.push_back("force_field");
+    if (c.gravity_inverter) names.push_back("gravity_inverter");
+    if (c.tornado)          names.push_back("tornado");
+    if (c.black_hole)       names.push_back("black_hole");
+    if (c.super_punch)      names.push_back("super_punch");
+    if (c.earthquake)       names.push_back("earthquake");
+    if (c.low_grav_cars)    names.push_back("low_grav_cars");
+    if (c.chain_explosions) names.push_back("chain_explosions");
+    if (c.meteor_shower)    names.push_back("meteor_shower");
+    if (c.fire_trail)       names.push_back("fire_trail");
+    if (c.ignition_touch)   names.push_back("ignition_touch");
+    if (c.freeze_gun)       names.push_back("freeze_gun");
+    if (c.gravity_gun)      names.push_back("gravity_gun");
+    return names;
+}
+
 // ---------------------------------------------------------------------------
 // Script-thread-only runtime tracking state
 // ---------------------------------------------------------------------------
@@ -669,11 +688,44 @@ struct SandboxRuntime {
 
 inline constexpr int kVehicleCannonMaxActive = 8;
 inline constexpr double kVehicleCannonShotCooldownSec = 0.350;
+inline constexpr float kVehicleCannonMinLaunchSpeedMps = 20.0f;
+inline constexpr float kVehicleCannonMaxLaunchSpeedMps = 160.0f;
 inline constexpr float kVehicleCannonLaunchSpeedMps = 70.0f;
+inline constexpr float kVehicleCannonMinPitchLiftMps = 0.0f;
+inline constexpr float kVehicleCannonMaxPitchLiftMps = 40.0f;
 inline constexpr float kVehicleCannonUpArcMps = 8.0f;
 // Vehicle Cannon resolves its shell through the async create task. It must not
 // call snapshot_vehicle_pool / find_spawned_vehicle / find_nearby_vehicles.
 inline constexpr bool kVehicleCannonScansVehiclePool = false;
+
+inline constexpr std::array<uint64_t, 6> kVehicleCannonModelHashes = {{
+    0x81C17FD1616D25F4ULL, // akane
+    0x4892BE1F9E76DE37ULL, // banshee
+    0x9132B1FA6B156C7CULL, // emerus
+    0xF061C09618DF81F2ULL, // comet7
+    0x96F79E5E3405B7E9ULL, // coquette4
+    0x98616824B640027AULL, // thrax
+}};
+
+[[nodiscard]] inline uint64_t vehicle_cannon_model_hash(int idx) noexcept {
+    const std::size_t clamped = static_cast<std::size_t>(
+        std::clamp(idx, 0, static_cast<int>(kVehicleCannonModelHashes.size()) - 1));
+    return kVehicleCannonModelHashes[clamped];
+}
+
+[[nodiscard]] inline float sanitize_vehicle_cannon_speed(float speed_mps) noexcept {
+    return sanitize_float(speed_mps,
+                          kVehicleCannonMinLaunchSpeedMps,
+                          kVehicleCannonMaxLaunchSpeedMps,
+                          kVehicleCannonLaunchSpeedMps);
+}
+
+[[nodiscard]] inline float sanitize_vehicle_cannon_pitch_lift(float pitch_lift_mps) noexcept {
+    return sanitize_float(pitch_lift_mps,
+                          kVehicleCannonMinPitchLiftMps,
+                          kVehicleCannonMaxPitchLiftMps,
+                          kVehicleCannonUpArcMps);
+}
 
 // How many oldest shells to delete so one new shell still fits in the cap.
 [[nodiscard]] inline int cannon_slots_to_free(std::size_t active) noexcept {
@@ -700,9 +752,15 @@ inline constexpr bool kVehicleCannonScansVehiclePool = false;
     return kVehicleCannonScansVehiclePool;
 }
 
-// Horizontal aim, negative Z flattened, plus a small upward arc. A non-finite
-// direction falls back to world +Y so a bad camera cannot NaN the velocity.
-[[nodiscard]] inline vise::Vec3 compute_vehicle_cannon_velocity(vise::Vec3 dir) noexcept {
+// Launch along aim direction (negative Z flattened for ped safety), scaled by
+// launch_speed_mps plus pitch_lift_mps upward arc. A non-finite direction falls
+// back to world +Y so a bad camera cannot NaN the velocity.
+[[nodiscard]] inline vise::Vec3 compute_vehicle_cannon_velocity(
+    vise::Vec3 dir,
+    float launch_speed_mps = kVehicleCannonLaunchSpeedMps,
+    float pitch_lift_mps = kVehicleCannonUpArcMps) noexcept {
+    const float speed = sanitize_vehicle_cannon_speed(launch_speed_mps);
+    const float lift = sanitize_vehicle_cannon_pitch_lift(pitch_lift_mps);
     if (!finite_vec(dir)) {
         dir = {0.0f, 1.0f, 0.0f};
     }
@@ -718,9 +776,9 @@ inline constexpr bool kVehicleCannonScansVehiclePool = false;
         dir = {0.0f, 1.0f, 0.0f};
     }
     return {
-        dir.x * kVehicleCannonLaunchSpeedMps,
-        dir.y * kVehicleCannonLaunchSpeedMps,
-        dir.z * kVehicleCannonLaunchSpeedMps + kVehicleCannonUpArcMps,
+        dir.x * speed,
+        dir.y * speed,
+        dir.z * speed + lift,
     };
 }
 

@@ -4,9 +4,24 @@
 
 ## Pictures
 
-`picture_load(path, name?)` decodes a PNG/JPEG/BMP/GIF inside the scripts folder, inserts a texture
-dictionary into the title's TxdStore and returns a 64-bit key that `notice_show`/`hud_show` accept as
-`picture_key`.
+`picture_load(path, name?)` decodes a PNG/JPEG/BMP/GIF from the `scripts/` tree or a package's
+`assets/` directory, inserts a texture dictionary into the title's TxdStore and returns a 64-bit key
+that `notice_show`/`hud_show` accept as `picture_key`.
+
+Accepted paths are a path relative to `scripts/`, an absolute path inside `scripts/`, or a package
+asset. In package scripts, `"@/assets/icon.png"` resolves to `<runner>/packages/<id>/assets/icon.png`
+(`$VISE_ROOT_DIR/packages/<id>/assets/icon.png` on Linux), and the Luau plugin passes that absolute
+path to the bridge. Core accepts only `<packages root>/<id>/assets/<file>`: the target must be a
+regular file, stay inside the packages root after canonicalization, and not escape through a symlink.
+For a `@/assets/...` path, a default picture name is the package id plus the path below `assets/`
+minus its extension: `@/assets/icon.png` -> `<id>/icon`, `@/assets/ui/icon.png` -> `<id>/ui/icon`.
+A PNG drops its extension; another supported format keeps its lower-case extension
+(`@/assets/icon.jpg` -> `<id>/icon.jpg`), so same-stem formats and subdirectories stay distinct.
+Any other path inside a package uses the same rule on the file name (`<id>/icon`, or
+`<id>/icon.jpg`). A generated name over the dictionary's 255-byte limit is replaced with
+`<id>/<16-hex FNV-1a 64 hash of the full default name>`; deep paths keep working. An explicit `name` is passed through unchanged as the dictionary key; an empty string
+counts as no name and falls back to the bridge's stem-based name (without the package prefix), so pass
+a real name when two packages share a stem.
 
 `picture_rgba(name, width, height, pixels)` takes a Luau buffer or binary string of
 `width * height * 4` RGBA8 bytes. Rows run top to bottom with no padding, and each
@@ -18,7 +33,7 @@ Uploading again under the same name replaces the texture in its existing
 dictionary and keeps the key and its aliases. An image that already holds the
 previous texture can continue displaying it until it resolves the key again.
 If texture creation fails, the previous picture remains usable. Both kinds of
-picture share the 16 slots.
+picture share the 64 slots.
 
 `picture_release(key)` returns true when it removes a picture. The first
 result is false for an unknown key, an internal picture, or a picture still
@@ -51,7 +66,7 @@ consumer and retry on a subsequent frame.
   Drop the dictionary holder (`lock dec +0x18`, vtable slot 0 at zero), then
   `0x1425EFAF0(&store, slot)`. If either count is still higher the call answers `UNAVAILABLE`; retry
   after a frame or two.
-- **Ownership/cache:** at most 16 pictures, cached by canonical path and key. A second load of the same
+- **Ownership/cache:** at most 64 pictures, cached by canonical path and key. A second load of the same
   path returns the same key without creating again; the same file under a different name, or a key
   already in the TxdStore, is refused. Only entries the bridge inserted can be released.
 - **Threading:** the call runs on the game script thread under the scripts' UI lock, under the fault
@@ -126,6 +141,8 @@ How the two files are reached (GTA VI 1.0.2.1):
 vise.gameui.game_atlas() -> atlas | nil, reason
 ```
 
+The overlay draws one rectangle of that picture with `vise.ui.draw_game_atlas(x, y, w, h, u0, v0, u1, v1)`. The host keeps the pixels and uploads them once. It does not stream the atlas through a live canvas. UV values are 0 to 1. The call returns false until the atlas is uploaded and the HUD callback is running.
+
 - `nil, "building"` while it runs; call again on a later tick.
 - `atlas = { key, name, hash, width, height, fonts, shapes, icons }`: `fonts` is a list of
   `{ face, size, line, ascent, descent, pad, cap_top, cap, glyphs }` with `glyphs` flat, seven numbers
@@ -162,11 +179,12 @@ vise.gameui.texture_set_release(key) -> true | false, reason
 - A key that is not a non-zero 64-bit key (zero, negative, past 64 bits, text after the number)
   gets `nil` (`texture_set`) or `false` (`texture_set_release`) and the reason
   `"key must be a non-zero 64-bit key (number or 0x string)"`; nothing is asked of the game.
-- `texture_set` answers `nil, reason` with these reasons: `"not_found"`: the available loaders found no match.
+- `texture_set` answers `nil, reason` with these reasons: `"not_found"`: no set by that key.
   `"out_of_memory"`: see above.
   `"invalid_arg"`: a picture VISE added (`picture_load`, the kit atlas). `"unavailable"`: called off
-  the game thread, or VISE is unloading. `"not_supported"`: this game build's dictionary loader did
-  not match what VISE checks for. `"internal"`: a call into the game failed; texture sets stay off until
+  the game thread, or VISE is unloading. `"not_supported"`: this game build's loader did not match
+  what VISE checks for (when only its single-picture part did not, dictionaries still load and every
+  other key gets this answer). `"internal"`: a call into the game failed; texture sets stay off until
   the game restarts.
 - `texture_set_release` answers `false, reason`: `"not_found"`: this script holds no set by that key
   (a picture VISE added included). `"unavailable"`: called off the game thread. `"internal"`: the

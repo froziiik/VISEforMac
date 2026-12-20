@@ -93,6 +93,9 @@ typedef struct vise_vh_compat_services_v1 {
                                       vise_vh_native_post_fn post, void* post_ctx);
     /* Optional mapped title handoff; added after the original v1 fields. */
     void (VISE_CALL *set_game_image)(void* ctx, const void* base, uint64_t size);
+    /* Optional pose FK override bridge (vise_anim_pose_api_v1 from <vise.h>).
+     * Appended for binary compatibility; callers with older sizes omit it. */
+    const vise_anim_pose_api_v1* (VISE_CALL *get_anim_pose_api)(void* ctx);
 } vise_vh_compat_services_v1;
 
 typedef void (VISE_CALL *vise_vh_on_load_fn)(void);

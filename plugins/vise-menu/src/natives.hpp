@@ -184,6 +184,17 @@ inline constexpr uint64_t CLEAR_PED_TASKS_IMMEDIATELY        = 0x834CDF67555CB07
 inline constexpr uint64_t TASK_START_SCENARIO_IN_PLACE_HASH  = 0xEDD6EAB0ADB4ABC9ULL; // (Ped, u32 scenHash, i32 ms, b enter, u32 condHash, f32 hdg, b p6) -> void (8 -> 0)
 inline constexpr uint64_t IS_PED_RUNNING                     = 0xE890D75D3AD79003ULL; // (Ped) -> b (2 -> 1, 0x044C1430)
 inline constexpr uint64_t IS_PED_SPRINTING                   = 0xD3F03E97A81BA832ULL; // (Ped) -> b (2 -> 1, 0x044C14B0)
+// Sprint indoors: interior id from the entity, then the move-blend cap. Layouts are the
+// published 1.0.2.1 ones (GET_INTERIOR_FROM_ENTITY h->i32, IS_VALID_INTERIOR i32->b,
+// SET_PED_MAX_MOVE_BLEND_RATIO h,f32->, _CLEAR_PED_MAX_MOVE_BLEND_RATIO h->).
+inline constexpr uint64_t GET_INTERIOR_FROM_ENTITY           = 0xA89B909E4BE89767ULL;
+inline constexpr uint64_t IS_VALID_INTERIOR                  = 0xA6086093FE83E4CEULL;
+inline constexpr uint64_t SET_PED_MAX_MOVE_BLEND_RATIO       = 0xBD882D146BFE0D2DULL;
+inline constexpr uint64_t CLEAR_PED_MAX_MOVE_BLEND_RATIO     = 0x213B0A1D34B279B2ULL;
+// PLAYER::_REMOVE_ALL_AMBIENT_BLOCKING_SPHERES: no script cells (`->`).
+inline constexpr uint64_t REMOVE_ALL_AMBIENT_BLOCKING_SPHERES = 0xC450180DA3DD9F1FULL;
+// TASK::_TASK_VEHICLE_DRIVE_TO_COORD_2: h,v3,f32,i32,i32,f32,f32-> (no skipped cell).
+inline constexpr uint64_t TASK_VEHICLE_DRIVE_TO_COORD_2      = 0x04EFA25D0FEF70FEULL;
 inline constexpr uint64_t IS_PED_RAGDOLL                     = 0xA7E3A4AAB81B1688ULL; // (Ped) -> b (2 -> 1, 0x04BD1410)
 inline constexpr uint64_t IS_PED_FALLING                     = 0x0E3B205C046D5EFDULL; // (Ped) -> b (2 -> 1, 0x04BD0500)
 inline constexpr uint64_t IS_PED_USING_ACTION_MODE           = 0x2F7A08BAFF18CB97ULL; // (Ped) -> bool

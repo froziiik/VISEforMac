@@ -1082,6 +1082,7 @@ public:
                       "    \"gamepad_combo\": %d,\n"
                       "    \"sound_haptics\": %s,\n"
                       "    \"live_hover_previews\": %s,\n"
+                      "    \"pause_quit_row\": %s,\n"
                       "    \"save_warning_mode\": \"%s\",\n"
                       "    \"language\": \"%s\"\n"
                       "  },\n",
@@ -1100,6 +1101,7 @@ public:
                       ui.gamepad_combo,
                       ui.sound_haptics ? "true" : "false",
                       ui.live_hover_previews ? "true" : "false",
+                      ui.pause_quit_row ? "true" : "false",
                       warning_mode,
                       esc_lang.c_str());
 
@@ -1267,6 +1269,10 @@ public:
             }
             if (menu_settings_detail::find_json_bool(obj, "live_hover_previews", bval)) {
                 parsed.ui.live_hover_previews = bval;
+                recognized = true;
+            }
+            if (menu_settings_detail::find_json_bool(obj, "pause_quit_row", bval)) {
+                parsed.ui.pause_quit_row = bval;
                 recognized = true;
             }
             std::string sval;

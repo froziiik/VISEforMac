@@ -33,6 +33,9 @@ extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(
 #include <wincodec.h>
 
 namespace vise::core {
+
+Dx12ImGuiOverlay* g_active_overlay = nullptr;
+
 namespace {
 
 using Microsoft::WRL::ComPtr;
@@ -162,7 +165,6 @@ private:
 
 SRWLOCK g_overlay_hook_lock = SRWLOCK_INIT;
 CONDITION_VARIABLE g_overlay_detour_cv = CONDITION_VARIABLE_INIT;
-Dx12ImGuiOverlay* g_active_overlay = nullptr;
 #if defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY
 ImFont* g_draw_text_fonts[kTextWeightCount][std::size(kDrawTextSizesPx)]{};
 std::atomic<uint32_t> g_text_weights_wanted{1u};
@@ -836,6 +838,19 @@ void VISE_CALL bridge_draw_rect_outline(void*, float x, float y, float w, float 
         g_active_overlay->draw_rect_outline(x, y, w, h, r, g, b, a, rounding, thickness);
 }
 
+int VISE_CALL bridge_draw_game_atlas(void*, float x, float y, float w, float h,
+                                     float u0, float v0, float u1, float v1,
+                                     float r, float g, float b, float a)
+{
+    if (g_active_overlay == nullptr)
+        return 0;
+    try {
+        return g_active_overlay->draw_game_atlas(x, y, w, h, u0, v0, u1, v1, r, g, b, a) ? 1 : 0;
+    } catch (...) {
+        return 0;
+    }
+}
+
 ImFont* default_font()
 {
     ImFontAtlas* atlas = ImGui::GetIO().Fonts;
@@ -1071,6 +1086,9 @@ void VISE_CALL bridge_push_clip_rect(void*, float, float, float, float) {}
 void VISE_CALL bridge_pop_clip_rect(void*) {}
 void VISE_CALL bridge_draw_rect_outline(void*, float, float, float, float,
                                         float, float, float, float, float, float) {}
+int VISE_CALL bridge_draw_game_atlas(void*, float, float, float, float,
+                                     float, float, float, float,
+                                     float, float, float, float) { return 0; }
 
 void VISE_CALL public_draw_text(void*, float, float, vise_str_view_t,
                                 float, float, float, float, float, int32_t) {}
@@ -1148,7 +1166,19 @@ ViseUiDrawBridge make_imgui_ui_draw_bridge() noexcept
     bridge.push_clip_rect = &bridge_push_clip_rect;
     bridge.pop_clip_rect = &bridge_pop_clip_rect;
     bridge.draw_rect_outline = &bridge_draw_rect_outline;
+    bridge.draw_game_atlas = &bridge_draw_game_atlas;
     return bridge;
+}
+
+bool store_installed_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height) noexcept
+{
+    if (g_active_overlay == nullptr)
+        return true;
+    try {
+        return g_active_overlay->upload_game_atlas(rgba, width, height);
+    } catch (...) {
+        return false;
+    }
 }
 
 vise_draw_api_v1 make_public_overlay_draw_api(const Dx12ImGuiOverlay* overlay) noexcept
@@ -1711,8 +1741,13 @@ HRESULT Dx12ImGuiOverlay::frame_gen_skip_hr() noexcept
 
 void Dx12ImGuiOverlay::set_asset_root(const std::filesystem::path& root)
 {
+    set_asset_roots({root});
+}
+
+void Dx12ImGuiOverlay::set_asset_roots(const std::vector<std::filesystem::path>& roots)
+{
     std::lock_guard<std::mutex> lock(config_mutex_);
-    asset_root_ = root;
+    asset_roots_ = roots;
 }
 
 HRESULT Dx12ImGuiOverlay::install_auto_hook(const Config& config) noexcept
@@ -2377,14 +2412,14 @@ bool Dx12ImGuiOverlay::draw_image_texture(const std::string& relative_path,
     if (!are_finite_floats({x, y, w, h, r, g, b, a}))
         return false;
 
-    std::filesystem::path asset_root_copy;
+    std::vector<std::filesystem::path> asset_roots_copy;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        asset_root_copy = asset_root_;
+        asset_roots_copy = asset_roots_;
     }
 
     std::filesystem::path target;
-    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target))
+    if (!resolve_overlay_asset_path(asset_roots_copy, relative_path, target))
         return false;
     return draw_image_resolved(target, x, y, w, h, r, g, b, a);
 #endif
@@ -2432,13 +2467,13 @@ uint32_t Dx12ImGuiOverlay::load_font(const std::string& relative_path, float siz
     if (density > 4.0f)
         density = 4.0f;
 
-    std::filesystem::path asset_root_copy;
+    std::vector<std::filesystem::path> asset_roots_copy;
     {
         std::lock_guard<std::mutex> lock(config_mutex_);
-        asset_root_copy = asset_root_;
+        asset_roots_copy = asset_roots_;
     }
     std::filesystem::path target;
-    if (!resolve_contained_asset_path(asset_root_copy, relative_path, target) ||
+    if (!resolve_overlay_asset_path(asset_roots_copy, relative_path, target) ||
         !has_allowed_extension(target, {".ttf", ".otf"}))
         return 0u;
     std::error_code ec;
@@ -2577,7 +2612,9 @@ uint32_t Dx12ImGuiOverlay::create_canvas(uint32_t width, uint32_t height)
         return 0u;
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     const auto live = std::count_if(canvases_.begin(), canvases_.end(),
-                                    [](const LiveCanvas& c) { return !c.compat_layer; });
+                                    [](const LiveCanvas& c) {
+                                        return !c.compat_layer && !c.static_atlas;
+                                    });
     if (static_cast<std::size_t>(live) >= kMaxLiveCanvases)
         return 0u;
     const uint32_t id = next_canvas_id_locked();
@@ -2666,6 +2703,98 @@ bool Dx12ImGuiOverlay::draw_compat_layer(float x, float y, float w, float h)
 {
     const uint32_t id = compat_layer_id_.load(std::memory_order_acquire);
     return id != 0u && draw_canvas(id, x, y, w, h, 1.0f, 1.0f, 1.0f, 1.0f);
+}
+
+bool Dx12ImGuiOverlay::upload_game_atlas(const uint8_t* rgba, uint32_t width, uint32_t height)
+{
+    if (rgba == nullptr || !validate_static_atlas_dimensions(width, height))
+        return false;
+    const std::size_t bytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
+    std::lock_guard<std::mutex> lock(canvas_mutex_);
+    const auto found = std::find_if(canvases_.begin(), canvases_.end(),
+                                    [](const LiveCanvas& c) { return c.static_atlas; });
+    const bool have = found != canvases_.end();
+    if (have && found->width == width && found->height == height &&
+        (found->gpu_ready || !found->staging.empty())) {
+        return true;
+    }
+    std::vector<uint8_t> copy;
+    try {
+        copy.assign(rgba, rgba + bytes);
+        if (!have || (found->gpu_ready && (found->width != width || found->height != height)))
+            canvases_.reserve(canvases_.size() + 1u);
+    } catch (...) {
+        return false;
+    }
+    // reserve() invalidates iterators, so search again before inserting.
+    auto it = std::find_if(canvases_.begin(), canvases_.end(),
+                           [](const LiveCanvas& c) { return c.static_atlas; });
+    if (it != canvases_.end() && it->gpu_ready && (it->width != width || it->height != height)) {
+        retire_canvas_locked(it);
+        it = canvases_.end();
+    }
+    if (it == canvases_.end()) {
+        LiveCanvas canvas{};
+        canvas.id = next_canvas_id_locked();
+        canvas.static_atlas = true;
+        canvas.width = width;
+        canvas.height = height;
+        canvas.staging.swap(copy);
+        canvas.dirty = true;
+        canvases_.push_back(std::move(canvas));
+    } else {
+        it->width = width;
+        it->height = height;
+        it->staging.swap(copy);
+        it->dirty = true;
+        it->gpu_failed = false;
+    }
+    game_atlas_stores_.fetch_add(1u, std::memory_order_relaxed);
+    return true;
+}
+
+bool Dx12ImGuiOverlay::draw_game_atlas(float x, float y, float w, float h,
+                                       float u0, float v0, float u1, float v1,
+                                       float r, float g, float b, float a)
+{
+#if !(defined(VISE_HAS_IMGUI_OVERLAY) && VISE_HAS_IMGUI_OVERLAY)
+    (void)x; (void)y; (void)w; (void)h;
+    (void)u0; (void)v0; (void)u1; (void)v1;
+    (void)r; (void)g; (void)b; (void)a;
+    return false;
+#else
+    if (!imgui_in_frame_ || ImGui::GetCurrentContext() == nullptr ||
+        !are_finite_floats({x, y, w, h, u0, v0, u1, v1, r, g, b, a}) ||
+        w <= 0.0f || h <= 0.0f || u0 == u1 || v0 == v1 ||
+        u0 < 0.0f || u0 > 1.0f || u1 < 0.0f || u1 > 1.0f ||
+        v0 < 0.0f || v0 > 1.0f || v1 < 0.0f || v1 > 1.0f) {
+        return false;
+    }
+    D3D12_GPU_DESCRIPTOR_HANDLE srv_gpu{};
+    {
+        std::lock_guard<std::mutex> lock(canvas_mutex_);
+        auto it = std::find_if(canvases_.begin(), canvases_.end(),
+                               [](const LiveCanvas& c) { return c.static_atlas; });
+        if (it == canvases_.end() || !ensure_canvas_gpu_locked(*it))
+            return false;
+        srv_gpu = it->srv_gpu;
+        if (srv_gpu.ptr == 0u)
+            return false;
+    }
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    if (dl == nullptr)
+        return false;
+    const ImU32 tint = ImGui::ColorConvertFloat4ToU32(ImVec4(r, g, b, a));
+    dl->AddImage(static_cast<ImTextureID>(srv_gpu.ptr),
+                 ImVec2(x, y), ImVec2(x + w, y + h),
+                 ImVec2(u0, v0), ImVec2(u1, v1), tint);
+    return true;
+#endif
+}
+
+uint32_t Dx12ImGuiOverlay::game_atlas_stores() const noexcept
+{
+    return game_atlas_stores_.load(std::memory_order_relaxed);
 }
 
 bool Dx12ImGuiOverlay::update_canvas(uint32_t canvas_id, const uint8_t* rgba,
@@ -2900,7 +3029,7 @@ void Dx12ImGuiOverlay::destroy_canvas(uint32_t canvas_id)
         return;
     std::lock_guard<std::mutex> lock(canvas_mutex_);
     for (auto it = canvases_.begin(); it != canvases_.end(); ++it) {
-        if (it->id != canvas_id || it->compat_layer)
+        if (it->id != canvas_id || it->compat_layer || it->static_atlas)
             continue;
         if (it->gpu_ready)
             retired_canvases_.reserve(retired_canvases_.size() + 1u);
@@ -3071,6 +3200,8 @@ void Dx12ImGuiOverlay::flush_live_canvases(uint32_t frame_slot) noexcept
 
         canvas.resource_is_psr = true;
         canvas.dirty = false;
+        if (canvas.static_atlas)
+            std::vector<uint8_t>().swap(canvas.staging);
     }
 #endif
 }

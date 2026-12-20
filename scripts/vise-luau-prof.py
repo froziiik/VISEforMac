@@ -164,6 +164,16 @@ VISE_BUILTIN_NATIVES: dict[str, dict[str, str]] = {
         "hash": "0x4C5842414E4B3031",
         "signature": "u32->i64",
     },
+    "VISE::_BANK_CREDIT": {
+        "name": "VISE::_BANK_CREDIT",
+        "hash": "0x56495345424B4352",
+        "signature": "i64->i64",
+    },
+    "VISE::_BANK_ROOM": {
+        "name": "VISE::_BANK_ROOM",
+        "hash": "0x56495345424B524D",
+        "signature": "->i64",
+    },
     "VISE::_FLOW_RUN": {
         "name": "VISE::_FLOW_RUN",
         "hash": "0x5649534553544F01",

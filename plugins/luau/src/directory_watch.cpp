@@ -95,14 +95,16 @@ std::optional<DirectoryWatch::Snapshot> DirectoryWatch::read_snapshot(bool force
         const auto& path = it->path();
         if (path.extension() != ".luau")
             continue;
+        const std::u8string name = path.filename().u8string();
+        // A package owns this name: the flat copy neither loads nor takes a slot.
+        if (shadowed_.contains(flat_shadow_key(name)))
+            continue;
 
         const auto status = it->symlink_status(error);
         if (error)
             return std::nullopt;
         if (!std::filesystem::is_regular_file(status))
             continue;
-
-        const std::u8string name = path.filename().u8string();
         std::error_code size_ec;
         std::error_code time_ec;
         // directory_entry already has both from FindNextFileW / the cached stat.

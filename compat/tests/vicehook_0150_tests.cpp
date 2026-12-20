@@ -152,7 +152,7 @@ int test_vicehook_0150()
     CHECK(dll && GetModuleFileNameW(dll, file, MAX_PATH) > 0);
     const std::filesystem::path dll_dir = std::filesystem::path(file).parent_path();
 
-    CHECK(getHookVersion() == 0x001100u);
+    CHECK(getHookVersion() == 0x001400u);
     CHECK(getHookFeature("createFont") == 1);
     CHECK(getHookFeature("getTextWidthFont") == 1);
     CHECK(getHookFeature("getImageInfo") == 1);

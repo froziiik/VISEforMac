@@ -77,17 +77,31 @@ struct SpatialMix {
 // True where sounds can play: XAudio2 loads and a sound device opens.
 [[nodiscard]] bool spatial_audio_available() noexcept;
 
-// True while fewer than max_spatial_sounds play (sounds that ended do not
-// count), so a caller can skip reading a file that could not play. Always
-// false where there are no sounds. spatial_play still decides: another script
-// can take the last place in between.
-[[nodiscard]] bool spatial_has_room() noexcept;
+// True while at least `needed` places remain below max_spatial_sounds (sounds
+// that ended do not count), so a caller can skip reading a file that could not
+// play. Always false where there are no sounds. spatial_play still decides:
+// another script can take the last place in between.
+[[nodiscard]] bool spatial_has_room(std::size_t needed = 1u) noexcept;
 
 // Starts a WAV image (a .wav file, or an .opus file decoded to one) at
 // (x, y, z). Its id, never 0; 0 when it cannot play: not a WAV parse_wav
 // takes, no XAudio2 or sound device, or max_spatial_sounds already playing.
 [[nodiscard]] std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, double x, double y,
                                          double z, const Reach& reach) noexcept;
+
+// Starts an infinite-looping WAV voice sharing the same XAudio2 engine and
+// max_spatial_sounds voice budget, with dynamic gain_scale and frequency ratio
+// (up to 4x) for RPM-driven engine audio layers.
+[[nodiscard]] std::uint32_t spatial_play_loop(const void* owner, std::vector<std::uint8_t> wav, double x, double y,
+                                              double z, const Reach& reach, float gain_scale,
+                                              float frequency_ratio) noexcept;
+
+// Updates a looping voice's world position, dynamic gain multiplier, and pitch ratio.
+bool spatial_update_loop(const void* owner, std::uint32_t id, double x, double y, double z, float gain_scale,
+                         float frequency_ratio) noexcept;
+
+// Updates only a looping voice's dynamic gain multiplier (e.g. 0 to silence on engine off).
+bool spatial_set_loop_gain(const void* owner, std::uint32_t id, float gain_scale) noexcept;
 
 // Moves a playing sound. False once it has ended or was never the owner's.
 bool spatial_move(const void* owner, std::uint32_t id, double x, double y, double z) noexcept;

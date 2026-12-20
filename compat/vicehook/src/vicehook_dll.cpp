@@ -1,8 +1,10 @@
 #include <vicehook/main.h>
 #include <vise/compat/vicehook_bridge.h>
 #include <vise/compat/keyboard_poll.hpp>
-#include <vise/compat/vicehook_v017.h>
+#include <vise/compat/vicehook_v020.h>
+#include <vise/clothing_inventory.hpp>
 #include <vise/text_labels.hpp>
+#include <vise/timecycle_vars.hpp>
 #include "vh_audio.hpp"
 #include <vise/cash.hpp>
 #include <vise/game_ui.hpp>
@@ -44,7 +46,7 @@
 
 namespace {
 
-constexpr uint32_t kCompatHookVersion = 0x001100u;
+constexpr uint32_t kCompatHookVersion = 0x001400u;
 constexpr uint32_t kStoryBuild = 1794606036u;
 constexpr uint32_t kWalletPathset = 0x96F2DE61u;
 constexpr int64_t kStoryCashDelta = 250000;
@@ -1211,7 +1213,7 @@ int probe_hook_feature(const char* name) noexcept
         return -1;
     static constexpr const char* exports[] = {
 #define VH_EXPORT(symbol, since) #symbol,
-#include "../exports0170.inc"
+#include "../exports0200.inc"
 #undef VH_EXPORT
     };
     if (!name_is(name, exports, std::size(exports)))
@@ -1302,7 +1304,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_compat_vicehook_init(
         return VISE_ERR_ABI_MISMATCH;
 
     static constexpr char kName[] = "vise-compat-vicehook";
-    static constexpr char kVersion[] = "0.17.0-compat";
+    static constexpr char kVersion[] = "0.20.0-compat";
     static constexpr char kAuthor[] = "VISE";
 
     info->size = sizeof(vise_plugin_info_v1);
@@ -1500,6 +1502,8 @@ VISE_PLUGIN_EXPORT int VISE_CALL vise_compat_vicehook_configure(
         rt.services.native_watch_tap = nullptr;
     if (services->size < offsetof(vise_vh_compat_services_v1, set_game_image) + sizeof(rt.services.set_game_image))
         rt.services.set_game_image = nullptr;
+    if (services->size < offsetof(vise_vh_compat_services_v1, get_anim_pose_api) + sizeof(rt.services.get_anim_pose_api))
+        rt.services.get_anim_pose_api = nullptr;
     rt.services.layer = {};
     rt.services.log_path = {};
     rt.services.patterns = {};
@@ -2584,7 +2588,7 @@ VH_API int getPatterns(char* out, int cap)
 
 VH_API int getHookBuild(char* out, int cap)
 {
-    return copy_text("0.17.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
+    return copy_text("0.20.0 dev " VISE_VH_REVISION " (VISE)", out, cap);
 }
 
 VH_API void pluginsReload(void)

@@ -8,11 +8,34 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 
 ## [Unreleased]
 
-- **Planned (`vise-menu` Vehicle Cannon follow-up):** preload selected cannon vehicle model ahead of firing and add configurable aim pitch/height & launch style controls.
+### Changed
+
+- **64 pictures instead of 16 (`core/`):** `picture_load` and `picture_rgba` share 64 slots, for all scripts and plugins together. The UI kit's atlas and the game atlas take a slot each, and a phone-app mod such as Phone Kit holds one picture per app icon plus up to four while an app is open, so 16 slots ran out at about ten apps. `vise-manage test` takes the same 64. The size limit for each picture is unchanged, and `picture_bind` keeps its 16 aliases.
+
+## [0.9.1] - 2026-12-20
+
+Full release notes: [`docs/releases/v0.9.1.md`](docs/releases/v0.9.1.md).
 
 ### Added
 
-- **Phone rows without their section header (`core/`, `plugins/luau/`):** `vise.gameui.phone.label_rows(hash, true, false)` (C `phone_label_rows(hash, 2)`) shows the first plug-in row while keeping its section header hidden, so a script's row sits right under the stock rows with no blank header gap. `label_rows(hash, true)` (header shown) is unchanged.
+- **One-folder mod packages (`core/`, `plugins/luau/`, #254, #249):** adds `vise.mod.v1` manifest discovery and loading under `packages/<id>/` (including `packages/.disabled/`), supporting Luau scripts, native plugins, and `@/assets/...` images, fonts, and audio with full containment, hot-reload, and flat-vs-package shadowing rules.
+- **ViceHook `v0.18.0` – `v0.20.0` ABI Parity & Bundled Kerosene `v0.14.0-alpha` (`compat/vicehook/`, `packaging/kerosene.json`):** expands `ViceHook.dll` by 44 exports to **201 total exports (`@1..@201`)** wired into VISE Pose FK, GameUI, Timecycle, Input Claim, Overlay SDF, and BuckMe subsystems with safe fallbacks, and updates the offline bundled Kerosene to `v0.14.0-alpha`.
+- **Custom Car Engine Audio & Script Audio Banks (`plugins/vise-vfs/`, `plugins/luau/`, `scripts/lib/audio.luau`):** tracks `.awc`/`.dat151` pool headroom in `vise-vfs` and adds `vise.audio.bank_{register,loaded,unregister}` plus `vise.audio.engine_bind` / `engine_unbind` for RPM-driven multi-layer XAudio2 engine audio.
+- **Game Atlas Overlay Sampling (`core/`, `plugins/luau/`, #228):** `vise.ui.draw_game_atlas` samples one UV rectangle of the game atlas with one-shot GPU upload while keeping `vise.h` at ABI 1.10.
+- **BuckMe Bank Transaction Natives (`core/`, `sdk/`, #348):** exposes `VISE::_BANK_CREDIT` and `VISE::_BANK_ROOM` through the game's own BuckMe transaction path respecting story limits.
+- **Full `zh-CN` Localization, Pinyin Search & CJK HUD Fallback (`plugins/vise-menu/`, #360, #361):** adds catalog localization hooks, pinyin & search aliases, CJK HUD font fallback, and built-in Simplified Chinese translations across VISE Menu and 4,774 prop catalog entries.
+- **Pause-Menu Quit Game, Waypoint Auto Drive, Sprint Indoors & No Restricted Areas (`plugins/vise-menu/`, `scripts/lib/vise_helpers.luau`, #350):** adds an opt-in confirm-press Quit Game row in the native pause menu, Waypoint Auto Drive, Sprint Indoors, and No Restricted Areas.
+- **Event-Bus Menu Open, Controllable Vehicle Cannon & DevBridge Perf Telemetry (`plugins/vise-menu/`, #330, #359):** supports idempotent `vise.menu.open` requests on the VISE Event Bus, opt-in `Remove Trackers on Spawn` (default off), Vehicle Cannon model preloading with Speed & Pitch Lift sliders, and `/v1/menu` per-subsystem perf/toggle telemetry.
+- **Phone Rows Without Section Header & Read-Only Vehicle Shop Observation (`core/`, `plugins/luau/`, #345):** adds `vise.gameui.phone.label_rows(hash, true, false)` (C `phone_label_rows(hash, 2)`) and read-only `g_ModKitCatalog` observation in Core.
+- **VODKA `mods/*.asi` Auto-Migration & GTA VI UI Website Redesign (`scripts/Install-VISE.cmd`, `site/`, #362):** migrates existing VODKA `mods/*.asi` into `plugins/` automatically during install and refreshes the VISE Developer Portal with a GTA VI–inspired UI.
+
+### Fixed
+
+- **Open-World & Indoor FPS Stall Elimination (`core/`, `plugins/vise-menu/`, #322):** removes idle/per-frame `VirtualQuery` (`NtQueryVirtualMemory`) stalls in `FastRunEngine`, `has_valid_title_script`, `scarlett_runtime`, and idle DevBridge outfit/mission/plate polling, and backs off failed First-Person arm lookups.
+- **Pause Row Routing, Phone Grids & Single UI Picture Status (`core/`, #318, #339, #344, #351, #357):** restores pause visibility/router stamps, stock icons, and custom-row Accept consumption; deduplicates phone app Accept records and validates `home+0x30` app grids; and answers `not_supported` in `texture_set` when single UI picture calls do not match the active build.
+- **Stretched DX12 Overlay, ABI 1.10 HUD Canvas/Clip Polish & Unfocused Menu Banner (`core/`, `plugins/vise-menu/`, #342, #363):** maps DX12 ImGui vertices and clip rects per axis in stretched windows, flushes retired canvases and preserves clip nesting order, rasterizes the banner title at high resolution, and keeps the D3D11 overlay visible while unfocused.
+- **Tracker Removal Scope, Cutout Texture Mips & `.zcd` Channel Padding (`plugins/vise-menu/`, `scripts/stream-texture/dgtex.py`, `scripts/stream-anim/zcd_write.py`, #355, #364):** limits automatic tracker removal strictly to spawned vehicles (leaving street-car warps and garage entries untouched), preserves cutout colour in BC mips at ≤128 px via alpha dilation, and pads `.zcd` channel lists with `track_count << 2`.
+- **VODKA Standby, XInput Chaining, Kerosene Keyboard Input & Compiler/CI Fixes (`core/`, `compat/vicehook/`, `plugins/vise-menu/`, #317, #353):** preserves VODKA standby and avoids XInput chain deadlocks, keeps keyboard input behind Kerosene text guards, fixes GCC 15 and Windows `clang-cl` `-Werror` warnings, and keeps Luau gameplay framework tests off frozen `vise`.
 
 ## [0.9.0] - 2026-12-19
 
@@ -35,8 +58,6 @@ Full release notes: [`docs/releases/v0.9.0.md`](docs/releases/v0.9.0.md).
 - **Save Warning HUD Modes & Framed Menu Banner (`plugins/vise-menu/`, #321):** adds Temporary/Always/Off Save Warning HUD mode with freecam auto-hide, plus a cleaner framed editorial VISE Menu header across all 5 themes.
 
 ### Fixed
-
-- **Pause row routing and phone grid (`core/`, #357, #344, #351, #339):** reconcile #356/#346 without changing ABI 1.10: correct pause visibility/router stamps, keep each clone's identity, registration order and stock icon, consume custom-row Accept, and exclude the phone-pill parser look-alike. Deduplicate phone app Accept records from #354 and validate the alternate `home+0x30` app-grid field before using it for reads and notifications.
 
 - **Real Game FPS in Telemetry & Perf HUD (`plugins/vise-menu/`):** samples `MISC::GET_FRAME_COUNT` (`0x030EFF3E882056A7`) over a sliding 0.5 s window instead of reporting the external D3D11 overlay thread's ~57–60 Hz loop, with stall decay to `0` if the game freezes.
 - **Vehicle Cannon Physics & FPS Drop (`plugins/vise-menu/`):** wakes spawned cannon vehicles on the next tick, caps active shells, and drops per-shot pool scans so vehicles launch cleanly without stalling to single-digit FPS.

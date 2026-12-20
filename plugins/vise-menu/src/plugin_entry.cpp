@@ -43,6 +43,7 @@ void notify_core_menu_open(bool open) noexcept {
 struct PluginRuntime {
     const vise_host_api_v1* host = nullptr;
     vise_handle_t tick_handle{};
+    vise_handle_t open_event{};
     bool overlay_started = false;
 
     vise_menu::Trainer trainer;
@@ -146,6 +147,13 @@ void fire_row_key_bindings(PluginRuntime& rt, const vise_menu::HudState& hud) {
 #endif
 
 std::unique_ptr<PluginRuntime> g_runtime;
+
+void VISE_CALL on_open_request(void* user, vise_str_view_t, vise_str_view_t) {
+    auto& rt = *static_cast<PluginRuntime*>(user);
+    if (rt.trainer.is_game_foreground()) {
+        rt.ui.request_open();
+    }
+}
 
 void VISE_CALL on_script_tick(void* user, double dt_seconds) {
     auto* rt = static_cast<PluginRuntime*>(user);
@@ -269,6 +277,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
             rt->overlay_started = rt->overlay.start(&rt->ui, std::move(hud_provider), std::move(on_quick_waypoint),
                                                     std::move(on_overlay_exit), host);
             if (rt->overlay_started) {
+                (void)api.subscribe_event("vise.menu.open", &on_open_request, rt.get(), &rt->open_event);
                 std::string reason_suffix;
                 if (const char* reason = rt->overlay.backend_reason(); reason != nullptr && reason[0] != '\0') {
                     reason_suffix = std::string(" [") + reason + "]";
@@ -309,6 +318,9 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
         const vise_host_api_v1* active_host = host ? host : rt->host;
         if (active_host != nullptr) {
             vise::Host api(active_host);
+            if (vise_handle_valid(rt->open_event)) {
+                (void)api.unsubscribe_event(rt->open_event);
+            }
             if (vise_handle_valid(rt->tick_handle)) {
                 api.unregister_tick(rt->tick_handle);
                 rt->tick_handle = {};
@@ -399,6 +411,7 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
         return VISE_ERR_UNAVAILABLE;
     }
     try {
+        g_runtime->trainer.note_dev_state_requested();
         const std::string json = g_runtime->trainer.dev_state_json();
         *out_len = json.size();
         if (out_json == nullptr || out_cap < json.size() + 1u) {

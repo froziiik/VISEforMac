@@ -93,13 +93,42 @@ VH_API void timecycleClear(void)
 }
 VH_API int64_t moneyGet(int which)
 {
-    // The host currently publishes the combined bank total, not the four separate accounts.
-    (void)which; return -1;
+    if (!script_context()) return -1;
+    vise_native_ctx_v1 call{};
+    if (which == VH_MONEY_WALLET || which == VH_MONEY_STASH) {
+        const uint32_t bucket = which == VH_MONEY_WALLET ? kWalletPathset : 0xA1768710u;
+        if (!invoke_game_ctx(vise::core::cash_native_hash, {bucket, 0u}, call) || call.return_count == 0u)
+            return -1;
+        return static_cast<int64_t>(call.returns[0]);
+    }
+    if (which == VH_MONEY_CHECKING) {
+        if (!invoke_game_ctx(vise::core::bank_balance_native_hash, {}, call) || call.return_count == 0u)
+            return -1;
+        return static_cast<int64_t>(call.returns[0]);
+    }
+    return -1;
 }
 VH_API BOOL moneyAdd(int which, int64_t amount)
 {
-    if (!script_context() || which != VH_MONEY_WALLET || amount == 0 || amount < -999999999 || amount > 999999999) return FALSE;
-    return invoke_bool(vise::core::cash_native_hash, {kWalletPathset, static_cast<uint64_t>(amount)});
+    if (!script_context() || amount == 0 || amount < -999999999 || amount > 999999999) return FALSE;
+    if (which == VH_MONEY_WALLET) {
+        vise_native_ctx_v1 call{};
+        return invoke_game_ctx(vise::core::cash_native_hash, {kWalletPathset, static_cast<uint64_t>(amount)}, call) &&
+               (call.return_count == 0u || static_cast<int64_t>(call.returns[0]) >= 0);
+    }
+    if (which == VH_MONEY_STASH) {
+        if (amount < 1) return FALSE;
+        vise_native_ctx_v1 call{};
+        return invoke_game_ctx(vise::core::cash_native_hash, {0xA1768710u, static_cast<uint64_t>(amount)}, call) &&
+               (call.return_count == 0u || static_cast<int64_t>(call.returns[0]) >= 0);
+    }
+    if (which == VH_MONEY_CHECKING) {
+        if (!native_on_script_fiber() || amount < 1 || amount > 16777216) return FALSE;
+        vise_native_ctx_v1 call{};
+        return invoke_game_ctx(vise::core::bank_credit_native_hash, {static_cast<uint64_t>(amount)}, call) &&
+               call.return_count > 0u && static_cast<int64_t>(call.returns[0]) > 0;
+    }
+    return FALSE;
 }
 VH_API BOOL mapMarkerInfo(int, VhMarkerInfo* out) { if (out) *out = {}; return FALSE; }
 VH_API int worldGetAll(int, Entity*, int) { return -1; }

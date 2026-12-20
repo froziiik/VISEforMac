@@ -96,3 +96,21 @@ T.test("matchers and native call assertions work", function()
     local evs = T.events("kit2:pong")
     T.expect(#evs):to_equal(1)
 end)
+
+T.test("takes as many pictures as the game: 64", function()
+    local pixel = string.rep("\255", 4)
+    local first, first_err = vise.gameui.picture_load("kit2_picture.png", "kit2_picture_1")
+    T.truthy(first, "picture 1: " .. tostring(first_err))
+    for i = 2, 64 do
+        local key, err = vise.gameui.picture_rgba("kit2_picture_" .. i, 1, 1, pixel)
+        T.truthy(key, "picture " .. i .. ": " .. tostring(err))
+    end
+    -- As in the game, a file already loaded is refused under a new name
+    -- before the full table is.
+    local again, again_err = vise.gameui.picture_load("kit2_picture.png", "kit2_picture_again")
+    T.equal(again, false)
+    T.equal(again_err, "invalid_arg")
+    local key, err = vise.gameui.picture_rgba("kit2_picture_65", 1, 1, pixel)
+    T.equal(key, false)
+    T.equal(err, "out_of_memory")
+end)

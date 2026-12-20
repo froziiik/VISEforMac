@@ -208,8 +208,8 @@ bar at the top. Its tabs may be rows, or:
 
 A sheet scrolls with Up / Down; cards are picked with Left / Right and A calls
 `on_select`; a log shows the chosen filter's entries (the first filter shows
-all). An image is a kit image name or a picture file under the scripts folder;
-`crop = { u1, v1, u2, v2 }` shows part of a picture.
+all). An image is a kit image name, a picture file under the scripts folder, or a package
+`@/assets/...` path; `crop = { u1, v1, u2, v2 }` shows part of a picture.
 
 ## Alerts and questions
 
@@ -412,7 +412,7 @@ says where each one is.
   missing. The examples need 105 to 351; keep yours in that range. A row
   description or detail body stops drawing at the 360th sprite, so keep it to
   about 200 characters.
-- **Pictures.** `picture_load` holds 16 pictures for all scripts together, up
+- **Pictures.** `picture_load` holds 64 pictures for all scripts together, up
   to 2048 pixels a side. The kit's own atlas takes one and the game atlas
   another. Both are 2048x1024: in game a 2048x2048 picture was refused (the
   game takes a texture's memory as one block), so keep big pictures to that

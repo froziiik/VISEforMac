@@ -1371,6 +1371,55 @@ bool test_picture_rgba()
     return true;
 }
 
+// Every slot of the picture table takes a picture, the image hooks answer the
+// last slot, and a release makes room for the next picture.
+bool test_picture_table_holds_64()
+{
+    reset_fake();
+    g_fake.replace_pictures = true;
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    runtime.picture_ready = true;
+    runtime.image_base = 0x140000000ull;
+    const uint64_t vtable = runtime.image_base + 0x61CF7C0ull;
+    std::memcpy(g_fake.store.data(), &vtable, sizeof(vtable));
+    const auto* api = make_game_ui_api(runtime);
+
+    CHECK(runtime.pictures.size() == 64u);
+    const std::array<uint8_t, 8> pixels{10, 20, 30, 255, 40, 50, 60, 255};
+    std::vector<uint64_t> keys;
+    for (std::size_t i = 0u; i < runtime.pictures.size(); ++i) {
+        const std::string name = "icon_" + std::to_string(i);
+        const uint32_t height = i + 1u == runtime.pictures.size() ? 2u : 1u;
+        uint64_t key = 0u;
+        CHECK(api->picture_rgba(api->ctx, name.c_str(), 1u, height, pixels.data(),
+                                4u * height, &key) == VISE_OK);
+        CHECK(key == game_ui_picture_key(name.c_str()) && runtime.pictures[i].key == key);
+        keys.push_back(key);
+    }
+    uint64_t extra = 0xDEADBEEFu; // the refused call must clear it
+    CHECK(api->picture_rgba(api->ctx, "icon_extra", 1u, 1u, pixels.data(), 4u, &extra) ==
+          VISE_ERR_OUT_OF_MEMORY);
+    CHECK(extra == 0u);
+
+    // The image hooks find the picture in the last slot.
+    game_ui_set_override_ready(runtime, true);
+    uint64_t reference[2] = {0u, keys.back()};
+    CHECK(game_ui_picture_ready(reference) == 1u);
+    float size[2] = {};
+    game_ui_picture_size(size, keys.back());
+    CHECK(size[0] == 1.0f && size[1] == 2.0f);
+    game_ui_set_override_ready(runtime, false);
+
+    // A release makes room, and the next picture takes the freed slot.
+    CHECK(api->picture_release(api->ctx, keys[40]) == VISE_OK);
+    CHECK(api->picture_rgba(api->ctx, "icon_extra", 1u, 1u, pixels.data(), 4u, &extra) ==
+          VISE_OK);
+    CHECK(extra == game_ui_picture_key("icon_extra") && runtime.pictures[40].key == extra);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
 #ifdef _WIN32
 bool test_picture_insertion()
 {
@@ -1665,6 +1714,7 @@ bool test_atlas_one_build_per_session()
     CHECK(has_btn_a);
     CHECK(g_fake.create_calls == 1 && g_fake.register_calls == 1);
     CHECK(logs_starting("game ui atlas: built") == 1u);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
 
     const vise_gameui_atlas* again = nullptr;
     CHECK(api->game_atlas(api->ctx, &again, &why) == VISE_OK);
@@ -1676,6 +1726,35 @@ bool test_atlas_one_build_per_session()
     // The kit's atlas is not a script's to release.
     CHECK(api->picture_release(api->ctx, atlas->key) == VISE_ERR_INVALID_ARG);
     CHECK(g_fake.remove_calls == 0);
+    game_ui_shutdown(runtime);
+    return true;
+}
+
+bool test_atlas_waits_when_the_overlay_cannot_keep_it()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    setup_atlas_runtime(runtime, true);
+    runtime.overlay_game_atlas_store = [](const uint8_t*, uint32_t, uint32_t) noexcept -> bool {
+        return false;
+    };
+    const auto* api = make_game_ui_api(runtime);
+    const vise_gameui_atlas* atlas = nullptr;
+    const char* why = nullptr;
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_ERR_UNAVAILABLE);
+    CHECK(why != nullptr && std::string_view(why) == "the overlay has not kept the atlas yet");
+    CHECK(runtime.game_atlas.overlay_stores == 0u);
+    CHECK(!runtime.game_atlas.atlas.rgba.empty());
+    runtime.overlay_game_atlas_store = [](const uint8_t* rgba, uint32_t width, uint32_t height) noexcept -> bool {
+        return rgba != nullptr && width == 2048u && height == 256u;
+    };
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(atlas != nullptr);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
+    CHECK(runtime.game_atlas.atlas.rgba.capacity() == 0u);
+    CHECK(api->game_atlas(api->ctx, &atlas, &why) == VISE_OK);
+    CHECK(runtime.game_atlas.overlay_stores == 1u);
     game_ui_shutdown(runtime);
     return true;
 }
@@ -2172,9 +2251,9 @@ bool test_texture_set_hold()
     CHECK(api->texture_set_request(api->ctx, controls, &loaded) == VISE_ERR_NOT_SUPPORTED);
     runtime.texture_sets_ready = true;
 
-    // Unknown keys retain the same status on dictionary-only builds.
+    // Without the single pictures' calls an unknown key may still be a picture's.
     runtime.ui_pictures_ready = false;
-    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_FOUND);
+    CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_SUPPORTED);
     runtime.ui_pictures_ready = true;
 
     // A hold the game has no room for, or one whose call failed, is not kept.
@@ -2360,7 +2439,7 @@ bool test_lmb_symbol_verification()
         uint32_t verified = 0u;
         uint32_t missing = 0u;
         return init_game_ui(runtime, image.base(), static_cast<uint32_t>(TestImage::size),
-                            "1.0.2.1", {}, nullptr, &fake_thread_ready,
+                            "1.0.2.1", {}, {}, nullptr, &fake_thread_ready,
                             &fake_script_ready, nullptr, nullptr, verified, missing);
     };
     GameUiRuntime runtime;
@@ -2636,7 +2715,7 @@ bool test_ui_pictures_live()
     CHECK(api->texture_set_request(api->ctx, 0x9999ull, &loaded) == VISE_ERR_NOT_FOUND);
     runtime.ui_pictures_ready = false;
     const int finds_without = g_live.finds;
-    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_FOUND);
+    CHECK(api->texture_set_request(api->ctx, photo, &loaded) == VISE_ERR_NOT_SUPPORTED);
     g_live.dictionary_loaded = false;
     CHECK(api->texture_set_request(api->ctx, LiveSets::dictionary, &loaded) == VISE_OK && loaded == 0);
     CHECK(g_live.dictionary_holds == 1 && g_live.finds == finds_without);
@@ -2871,7 +2950,7 @@ bool test_text_key_lifecycle()
     // Core restart drops holds without clearing or reusing label slots.
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, nullptr, nullptr, hud_verified, hud_missing));
     configure_runtime(runtime, nullptr);
     runtime.page_symbols_ok = true;
@@ -3004,7 +3083,7 @@ bool test_text_set_lifecycle()
     // A core restart stops serving set texts; the same hash can be set again.
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, nullptr, nullptr, hud_verified, hud_missing));
     configure_runtime(runtime, nullptr);
     runtime.game.text_exists = &fake_title_has_station;
@@ -7166,6 +7245,64 @@ bool test_picture_empty_scripts_dir_rejected()
     return true;
 }
 
+bool test_picture_package_asset_root()
+{
+    reset_fake();
+    GameUiRuntime runtime{};
+    configure_runtime(runtime, nullptr);
+    const auto* api = make_game_ui_api(runtime);
+
+    const auto to_utf8 = [](const std::filesystem::path& path) {
+        const auto text = path.u8string();
+        return std::string(reinterpret_cast<const char*>(text.data()), text.size());
+    };
+    const auto base = std::filesystem::temp_directory_path() /
+                      "vise-game-ui-package-assets-test";
+    std::error_code ec;
+    std::filesystem::remove_all(base, ec);
+    std::filesystem::create_directories(base / "packages" / "vise_trailer" / "assets", ec);
+    std::filesystem::create_directories(base / "packages" / "vise_trailer" / "scripts", ec);
+
+    const auto write_file = [](const std::filesystem::path& path, std::string_view bytes) {
+        std::ofstream out(path, std::ios::binary);
+        out.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        return static_cast<bool>(out);
+    };
+    CHECK(write_file(base / "packages" / "vise_trailer" / "assets" / "icon.png", "png"));
+    CHECK(write_file(base / "packages" / "vise_trailer" / "scripts" / "main.luau", "--"));
+    CHECK(write_file(base / "outside.png", "png"));
+
+    runtime.scripts_dir.clear();
+    runtime.packages_dir = to_utf8(base / "packages");
+
+    uint64_t key = 1u;
+    const auto icon = base / "packages" / "vise_trailer" / "assets" / "icon.png";
+    CHECK(api->picture_load(api->ctx, to_utf8(icon).c_str(), "pkg_icon", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+    CHECK(key == 0u);
+    CHECK(api->picture_load(api->ctx, "vise_trailer/assets/icon.png", "pkg_icon", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+
+    // Only <id>/assets/... is a package asset root.
+    const auto script = base / "packages" / "vise_trailer" / "scripts" / "main.luau";
+    CHECK(api->picture_load(api->ctx, to_utf8(script).c_str(), "pkg_script", &key) ==
+          VISE_ERR_INVALID_ARG);
+    CHECK(api->picture_load(api->ctx, to_utf8(base / "outside.png").c_str(), "outside", &key) ==
+          VISE_ERR_INVALID_ARG);
+
+    // Flat behavior stays: an absolute path inside scripts_dir is accepted.
+    const auto flat = base / "flat";
+    std::filesystem::create_directories(flat, ec);
+    CHECK(write_file(flat / "flat.png", "png"));
+    runtime.scripts_dir = to_utf8(flat);
+    runtime.packages_dir.clear();
+    CHECK(api->picture_load(api->ctx, to_utf8(flat / "flat.png").c_str(), "flat_abs", &key) ==
+          VISE_ERR_NOT_SUPPORTED);
+
+    std::filesystem::remove_all(base, ec);
+    return true;
+}
+
 bool test_phone_screen_rect_and_open_state()
 {
     reset_fake();
@@ -7465,7 +7602,7 @@ bool test_phone_lifecycle_and_overlay_interop()
     CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK && state.native_overlay_busy == 1u);
     uint32_t hud_verified = 0u;
     uint32_t hud_missing = 0u;
-    (void)init_game_ui(runtime, 0u, 0u, "1.0.2.1", "", nullptr, &fake_thread_ready,
+    (void)init_game_ui(runtime, 0u, 0u, "1.0.2.1", "", {}, nullptr, &fake_thread_ready,
                        &fake_script_ready, &fake_log, nullptr, hud_verified, hud_missing);
     CHECK(api->phone_screen_state(api->ctx, &state) == VISE_OK);
     CHECK(state.home_active == 0u && state.home_fill_active == 0u);
@@ -7562,8 +7699,9 @@ bool test_teardown_clears_active_runtime_and_null_image_base()
     GameUiRuntime runtime{};
     uint32_t verified = 99u;
     uint32_t missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0x10000000u, "1.0.2.1", "", nullptr, &fake_thread_ready,
-                        &fake_script_ready, &fake_log, nullptr, verified, missing));
+    CHECK(!init_game_ui(runtime, 0u, 0x10000000u, "1.0.2.1", "", "", nullptr,
+                        &fake_thread_ready, &fake_script_ready, &fake_log, nullptr, verified,
+                        missing));
     CHECK(verified == 0u);
     CHECK(missing > 0u);
     return true;
@@ -9043,7 +9181,7 @@ bool test_map_sprite_jump_hooks_real_alignment()
     GameUiRuntime runtime{};
     uint32_t verified = 0u;
     uint32_t missing = 0u;
-    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, nullptr, &fake_thread_ready,
+    CHECK(!init_game_ui(runtime, 0u, 0u, "unknown", {}, {}, nullptr, &fake_thread_ready,
                         &fake_script_ready, &fake_log, nullptr, verified, missing));
     configure_map(runtime, title);
     runtime.picture_ready.store(true, std::memory_order_release);
@@ -10151,8 +10289,10 @@ int main()
         !test_choice_and_stubs() || !test_raw_types() || !test_choice_answers() ||
         !test_notice_table_reuses_oldest() ||
         !test_group_prompts() || !test_picture_key() || !test_picture_gate() || !test_picture_rgba() ||
+        !test_picture_table_holds_64() ||
 #ifdef _WIN32
         !test_picture_insertion() || !test_atlas_one_build_per_session() ||
+        !test_atlas_waits_when_the_overlay_cannot_keep_it() ||
         !test_atlas_failure_is_sticky() || !test_atlas_draws_on_a_worker() ||
         !test_atlas_says_what_the_game_refused() ||
         !test_atlas_waits_for_room_and_the_store() ||
@@ -10202,6 +10342,7 @@ int main()
         !test_page_body_control_chars_and_newlines() ||
         !test_radio_hardening_null_storage_rollback_and_disabled() ||
         !test_picture_empty_scripts_dir_rejected() ||
+        !test_picture_package_asset_root() ||
         !test_phone_screen_rect_and_open_state() ||
         !test_phone_lifecycle_and_overlay_interop() ||
         !test_phone_grid_fill_close_publishes_overlay_clear() ||

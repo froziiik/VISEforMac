@@ -14,8 +14,12 @@ T.test("npc_director resolves hashes and tracks peds by tag", function()
 
     local ped1 = T.handle(2001)
     local ped2 = T.handle(2002)
-    T.fake("ENTITY::DOES_ENTITY_EXIST", "b", true)
-    T.fake("ENTITY::IS_ENTITY_DEAD", "b", false)
+    NpcDirector.hooks.entity_exists = function()
+        return true
+    end
+    NpcDirector.hooks.entity_dead = function()
+        return false
+    end
 
     dir:track(ped1, "guard")
     dir:track(ped2, "vip")
@@ -27,4 +31,6 @@ T.test("npc_director resolves hashes and tracks peds by tag", function()
     T.equal(dir:count(), 1)
     dir:tick(0.05)
     T.equal(dir:count(), 1)
+    NpcDirector.hooks.entity_exists = nil
+    NpcDirector.hooks.entity_dead = nil
 end)

@@ -3309,13 +3309,16 @@ void test_streaming_pool_headroom() {
     push("zdr", 172000u, 167897u);
     push("zft", 64600u, 55488u);
     push("ztyp", 7500u, 6308u);
+    push("awc", 2048u, 1500u);
+    push("dat151", 512u, 460u);
     push("zfd", 13u, 11u);
     const std::string summary = format_addon_pool_headroom_summary(live);
     check(summary ==
               "ztyp=1192/7500 free, zft=9112/64600 free, zdr=4103/172000 free, "
               "ztd=6519/9000 free, zcd=22615/85000 free, mrf=357/800 free, "
-              "zmap=20930/187000 free, zmt=9373/57000 free",
-          "addon headroom summary uses the fixed extension order and skips zfd");
+              "zmap=20930/187000 free, zmt=9373/57000 free, "
+              "awc=548/2048 free, dat151=52/512 free [LOW]",
+          "addon headroom summary uses the fixed extension order, includes awc/dat151, and skips zfd");
 
     std::vector<StreamingPoolEntry> low;
     const auto push_low = [&](const char* ext, uint32_t capacity, uint32_t free_slots) {
@@ -3339,6 +3342,119 @@ void test_streaming_pool_headroom() {
     untracked.free_slots = 2u;
     check(format_addon_pool_headroom_summary({untracked}).empty(),
           "untracked extensions do not appear in the addon headroom line");
+}
+
+void test_audio_bank_stream_overrides_and_addons() {
+    using namespace vise_vfs;
+
+    // Early addon/ matcher recognises audio banks and metadata packs cleanly.
+    check(is_early_addon_path("F:/mods/stream/engine_pack/addon/v10_custom.awc") &&
+              is_early_addon_path("mods/stream/engine_pack/Addon/v10_custom.dat151") &&
+              !is_early_addon_path("F:/mods/stream/engine_pack/adder_engine.awc"),
+          "is_early_addon_path classifies addon/ .awc and .dat151 separately from stock overrides");
+
+    std::string stem;
+    std::string ext;
+    check(parse_stream_relative_path(std::filesystem::path("engine_banks") / "Adder_Engine.AWC", stem, ext) &&
+              stem == "adder_engine" && ext == "awc",
+          "parse_stream_relative_path normalizes .awc leaf stem and ext");
+    check(parse_stream_relative_path(std::filesystem::path("engine_banks") / "Adder_Engine.DAT151", stem, ext) &&
+              stem == "adder_engine" && ext == "dat151",
+          "parse_stream_relative_path normalizes .dat151 leaf stem and ext");
+
+    StreamIndex index;
+    MockStreamBackend backend;
+    std::vector<StreamEventKind> events;
+
+    std::size_t idx_stock_awc = 0u;
+    std::size_t idx_stock_dat = 0u;
+    std::size_t idx_loaded_awc = 0u;
+    std::size_t idx_addon_awc = 0u;
+    std::size_t idx_addon_dat = 0u;
+
+    check(index.add_entry("F:/mods/stream/engine_banks/adder_engine.awc", "adder_engine", "awc", 65536u,
+                          &idx_stock_awc),
+          "add stock adder_engine.awc");
+    check(index.add_entry("F:/mods/stream/engine_banks/adder_engine.dat151", "adder_engine", "dat151", 4096u,
+                          &idx_stock_dat),
+          "add stock adder_engine.dat151");
+    check(index.add_entry("F:/mods/stream/engine_banks/resident_engine.awc", "resident_engine", "awc", 32768u,
+                          &idx_loaded_awc),
+          "add already-loaded resident_engine.awc");
+    check(index.add_entry("F:/mods/stream/engine_banks/addon/v10_custom.awc", "v10_custom", "awc", 98304u,
+                          &idx_addon_awc),
+          "add addon v10_custom.awc");
+    check(index.add_entry("F:/mods/stream/engine_banks/addon/v10_custom.dat151", "v10_custom", "dat151", 2048u,
+                          &idx_addon_dat),
+          "add addon v10_custom.dat151");
+
+    // Synthetic type ids as returned dynamically by GetFileTypeId (+0x2C0) at runtime.
+    constexpr uint32_t kAwcTypeId = 0x51u;
+    constexpr uint32_t kDat151TypeId = 0x52u;
+
+    backend.raw_files["F:/mods/stream/engine_banks/adder_engine.awc"] = {201u, {kAwcTypeId, 0xA101u, 0ULL, false}};
+    backend.raw_files["F:/mods/stream/engine_banks/adder_engine.dat151"] = {
+        202u, {kDat151TypeId, 0xA102u, 0ULL, false}};
+    backend.raw_files["F:/mods/stream/engine_banks/resident_engine.awc"] = {
+        203u, {kAwcTypeId, 0xA103u, 0ULL, false}};
+    backend.raw_files["F:/mods/stream/engine_banks/addon/v10_custom.awc"] = {
+        204u, {kAwcTypeId, 0xA204u, 0ULL, false}};
+    backend.raw_files["F:/mods/stream/engine_banks/addon/v10_custom.dat151"] = {
+        205u, {kDat151TypeId, 0xA205u, 0ULL, false}};
+
+    // Stock RPF mount handles for adder_engine.awc and adder_engine.dat151.
+    constexpr uint32_t kRpfAdderAwc = (5u << 16u) | 10u;
+    constexpr uint32_t kRpfAdderDat = (5u << 16u) | 11u;
+    backend.rpf_assets[kRpfAdderAwc] = {kAwcTypeId, 0xA101u, 0ULL, false};
+    backend.rpf_assets[kRpfAdderDat] = {kDat151TypeId, 0xA102u, 0ULL, false};
+
+    // resident_engine.awc is already loaded -> must skip without calling RegisterStreamingFile or ReplaceHandle.
+    backend.existing_slots[MockStreamBackend::slot_key(kAwcTypeId, 0xA103u)] = {true, 77u, 9100u, true};
+    // addon/ v10_custom.* intentionally absent from existing_slots -> localIdx == 0x3FFFFF (brand-new addon).
+
+    StreamRouter router(&index, &backend, &mock_stream_log_collector, &events);
+    std::size_t bind_failures = 0u;
+    check(router.bind_pending(&bind_failures) == 5u && bind_failures == 0u,
+          "bind_pending bound all 5 .awc/.dat151 entries cleanly");
+
+    // Boot-time mount intercept for stock engine bank + metadata.
+    uint32_t str_awc = kInvalidStrIndex;
+    uint32_t str_dat = kInvalidStrIndex;
+    check(router.on_register_streaming_file(kRpfAdderAwc, str_awc) &&
+              backend.registered_handles.back() == 201u,
+          "stock adder_engine.awc intercepted at mount and rebound to rawIdx=201");
+    check(router.on_register_streaming_file(kRpfAdderDat, str_dat) &&
+              backend.registered_handles.back() == 202u,
+          "stock adder_engine.dat151 intercepted at mount and rebound to rawIdx=202");
+
+    StreamEntry e{};
+    check(index.get_entry(idx_stock_awc, e) && e.state == StreamEntryState::InterceptedAtMount &&
+              e.str_index == str_awc,
+          "adder_engine.awc transitioned to InterceptedAtMount");
+    check(index.get_entry(idx_stock_dat, e) && e.state == StreamEntryState::InterceptedAtMount &&
+              e.str_index == str_dat,
+          "adder_engine.dat151 transitioned to InterceptedAtMount");
+
+    // Sync pending: addon/ v10_custom.awc + .dat151 take localIdx == 0x3FFFFF path; resident_engine.awc skips.
+    const std::size_t regs_before_sync = backend.registered_handles.size();
+    const auto sync = router.sync_pending();
+    check(sync.addons_registered == 2u && sync.skipped_loaded == 1u && sync.late_replacements == 0u &&
+              sync.failures == 0u,
+          "sync_pending registered 2 addon audio assets and skipped 1 already-loaded bank");
+    check(backend.replace_calls.empty(),
+          "already-loaded .awc did not invoke replace_object_handle");
+    check(backend.registered_handles.size() == regs_before_sync + 2u,
+          "already-loaded .awc did not re-invoke RegisterStreamingFile (no int3 crash)");
+
+    check(index.get_entry(idx_loaded_awc, e) && e.state == StreamEntryState::SkippedLoaded &&
+              e.str_index == 9100u,
+          "resident_engine.awc marked SkippedLoaded");
+    check(index.get_entry(idx_addon_awc, e) && e.state == StreamEntryState::RegisteredAddon &&
+              valid_stream_index(e.str_index),
+          "addon/v10_custom.awc registered via localIdx==0x3FFFFF addon path");
+    check(index.get_entry(idx_addon_dat, e) && e.state == StreamEntryState::RegisteredAddon &&
+              valid_stream_index(e.str_index),
+          "addon/v10_custom.dat151 registered via localIdx==0x3FFFFF addon path");
 }
 
 } // namespace
@@ -3366,6 +3482,7 @@ int main() {
     test_mrf_network_catalog();
     test_stream_path_and_map_guardrails();
     test_streaming_pool_headroom();
+    test_audio_bank_stream_overrides_and_addons();
 
     if (g_failures != 0) {
         std::fprintf(stderr, "vise_vfs_tests FAILED (%d failure(s))\n", g_failures);

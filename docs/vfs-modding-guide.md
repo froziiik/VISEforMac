@@ -53,6 +53,25 @@
   - **Brand-new add-ons:** If no stock streaming slot exists for that `(fileTypeId, hash)`, `vise-vfs` registers it automatically into the matching RAGE9 streaming module (`registered_addon`). For add-on `.ztyp` resources, it then requests a permanent MapTypesStore reference on the title thread (`requested_map_types`).
   - **Loaded-asset safety guard:** If an asset is already loaded in memory when you hot-rescan mid-session, `vise-vfs` checks `strStreamingInfoManager::IsLoaded` and safely skips it (`skipped_loaded`) rather than mutating a live slot and triggering an engine `int3` crash. Restart the game to swap assets that are already resident in memory.
 
+### Custom Engine & Audio Banks (`.awc` + `.dat151`)
+
+`vise-vfs` streams custom audio banks through the same Layer 2 hook — do not place `.awc` files under Layer 1 (`mods/<mount>/...`):
+
+- **Stock bank override:** Match the lowercase stock stem + extension anywhere under `mods/stream/`, shipping both the wave container (`.awc`) and its Audio GameObject metadata (`.dat151`) together:
+  ```text
+  mods/stream/engine_banks/adder_engine.awc
+  mods/stream/engine_banks/adder_engine.dat151
+  ```
+  `vise-vfs` intercepts the packfile mount (`intercepted_at_mount`) or safely skips banks that are already resident (`skipped_loaded`, avoiding late `RegisterStreamingFile` `int3` traps).
+- **Brand-new add-on bank:** Place new bank stems inside a subfolder whose immediate parent is named `addon` so `vise-vfs` registers them at first mount before stock type files are read:
+  ```text
+  mods/stream/engine_banks/addon/my_v10.awc
+  mods/stream/engine_banks/addon/my_v10.dat151
+  ```
+  Then load and poll the bank from Luau with `vise.audio.bank_register("my_v10")` / `vise.audio.bank_loaded("my_v10")` (or `require("audio").bank_wait("my_v10", 2000)`), and unload on script exit with `vise.audio.bank_unregister("my_v10")`.
+- **Standalone WAV / Ogg Opus engine loops:** If you do not have RSC `.awc`/`.dat151` banks, drop `.wav` or `.opus` loop files under `scripts/` and drive pitch/crossfade directly from engine RPM with `vise.audio.engine_bind(...)` or `require("audio")`.
+- Pool headroom diagnostics in `vise.log` include `awc` and `dat151` slots and tag pools with `<= 64` free slots as `[LOW]`.
+
 ---
 
 ## Installing a Mod in 10 Seconds

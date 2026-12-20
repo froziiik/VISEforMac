@@ -2,10 +2,17 @@
 
 #include <cstddef>
 #include <filesystem>
+#include <map>
 #include <optional>
+#include <string>
 #include <string_view>
 
 namespace vise::luau {
+
+// The content version of one require()d module: the hash read last poll, or nothing
+// when the module was missing/unreadable then.
+using ModuleVersion = std::optional<std::size_t>;
+using ModuleVersions = std::map<std::string, ModuleVersion>;
 
 inline constexpr std::size_t default_max_scripts = 32u;
 inline constexpr std::size_t min_max_scripts = 1u;
@@ -59,5 +66,11 @@ LuauLimits load_luau_limits_for_scripts_dir(const std::filesystem::path& scripts
 // Windows reserved device names, and symlinks anywhere along the resolved path.
 std::optional<std::filesystem::path> resolve_module_path(
     const std::filesystem::path& scripts_dir, std::string_view module_name) noexcept;
+
+// Resolves a package-local module (`require("@/core")` -> `core`) strictly inside
+// `<package_root>/scripts/lib/<module_name>.luau`, with the same name and symlink rules
+// as resolve_module_path. Package roots are validated the same way as `scripts_dir`.
+std::optional<std::filesystem::path> resolve_package_module_path(
+    const std::filesystem::path& package_root, std::string_view module_name) noexcept;
 
 } // namespace vise::luau

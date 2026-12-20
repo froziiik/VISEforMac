@@ -398,6 +398,8 @@ function Draw.hook_overlay()
                 vise.ui.draw_rect(p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10])
             elseif p[1] == "text" then
                 vise.ui.draw_text(p[2], p[3], p[4], p[5], p[6], p[7], p[8])
+            elseif p[1] == "atlas" and vise.ui.draw_game_atlas then
+                vise.ui.draw_game_atlas(p[2], p[3], p[4], p[5], p[10], p[11], p[12], p[13], p[6], p[7], p[8], p[9])
             end
         end
     end)
@@ -596,10 +598,15 @@ local function piece(key: string, hash: number, x: number, y: number, w: number,
         local sx, sy = state.screen_w / state.width, state.screen_h / UI_H
         local px, py, pw, ph = x * sx, y * sy, w * sx, h * sy
         if not (drawable(px) and drawable(py) and drawable(pw) and drawable(ph) and drawable(r)
-            and drawable(g) and drawable(b) and drawable(a)) then
+            and drawable(g) and drawable(b) and drawable(a) and drawable(u1) and drawable(v1)
+            and drawable(u2) and drawable(v2)) then
             return
         end
-        table.insert(state.overlay, { "rect", px, py, pw, ph, r / 255, g / 255, b / 255, a, 0 })
+        if kind == "icon" and Text ~= Kit and vise.ui.draw_game_atlas ~= nil then
+            table.insert(state.overlay, { "atlas", px, py, pw, ph, r / 255, g / 255, b / 255, a, u1, v1, u2, v2 })
+        else
+            table.insert(state.overlay, { "rect", px, py, pw, ph, r / 255, g / 255, b / 255, a, 0 })
+        end
     else
         table.insert(state.record, { kind or "piece", x, y, w, h, r, g, b, a, key, hash, u1, v1, u2, v2,
             heading or 0 })
@@ -736,7 +743,14 @@ function Draw.picture(path: string, name: string?): Picture?
         pictures[path] = false
         return nil
     end
-    local tex_name = name or ("ui_kit_" .. string.gsub(path, "[^%w]", "_"))
+    local tex_name = name or (function()
+        local prefix = "ui_kit_"
+        local mod = vise and (vise :: any).mod
+        if type(mod) == "table" and type(mod.id) == "string" and mod.id ~= "" then
+            prefix = mod.id .. "_ui_kit_"
+        end
+        return prefix .. string.gsub(path, "[^%w]", "_")
+    end)()
     local ok, key, why = pcall(g.picture_load, path, tex_name)
     if not ok or type(key) ~= "string" then
         log("picture " .. path .. " not loaded: " .. tostring(if ok then why else key))

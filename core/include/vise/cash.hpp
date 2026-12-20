@@ -42,7 +42,22 @@ inline constexpr uint64_t bank_balance_native_hash = 0x5649534542414E4Bull; // "
 inline constexpr const char* bank_balance_native_name = "VISE::_GET_BANK_BALANCE";
 inline constexpr uint64_t lx_bank_native_hash = 0x4C5842414E4B3031ull; // "LXBANK01"
 inline constexpr const char* lx_bank_native_name = "VISE::_LX_BANK";
+inline constexpr uint64_t bank_credit_native_hash = 0x56495345424B4352ull; // "VISEBKCR"
+inline constexpr const char* bank_credit_native_name = "VISE::_BANK_CREDIT";
+inline constexpr uint64_t bank_room_native_hash = 0x56495345424B524Dull; // "VISEBKRM"
+inline constexpr const char* bank_room_native_name = "VISE::_BANK_ROOM";
 inline constexpr int64_t cash_max_balance = 999999999;
+
+inline constexpr uint32_t bank_slot_entry_size = 0x38u;
+
+struct alignas(16) BankSlotList {
+    uint32_t capacity = 4u;
+    uint32_t count = 0u;
+    uint8_t* data = nullptr;
+    uint8_t own[4u * bank_slot_entry_size]{};
+};
+static_assert(offsetof(BankSlotList, data) == 0x08u && offsetof(BankSlotList, own) == 0x10u,
+              "BankSlotList layout mismatch");
 
 // The game code the native calls. `for_each` hands every item of a
 // definition to the callback stored in `context` (`find_first` or our
@@ -77,6 +92,32 @@ struct CashGame {
     int64_t (*get_stash_total)() = nullptr;
     int64_t (*get_all_total)() = nullptr;
     void (*hud_wallet_updated)(int64_t total, int64_t cash, int64_t stash, int64_t bank) = nullptr;
+
+    // Optional verified 1.0.2.1 BuckMe bank transaction pipeline (respects story limit).
+    uint64_t (*bank_new_transaction)(uint64_t query, uint32_t reason, uint8_t flags,
+                                     uint32_t zero) = nullptr;
+    uint8_t (*bank_find_slots)(uint64_t query, uint32_t item, int64_t amount,
+                               BankSlotList* out, const void* def, void* snapshot) = nullptr;
+    void (*bank_make_change)(void* change, uint32_t item, int64_t amount, const uint8_t* slot,
+                             uint32_t slot_id, uint8_t p5, uint32_t reason, const uint8_t* id,
+                             uint64_t p8, uint8_t p9) = nullptr;
+    void (*bank_add_change)(uint64_t tx, void* change, uint8_t flags) = nullptr;
+    void (*bank_free_change)(void* change) = nullptr;
+    void (*bank_commit)(uint64_t query, uint32_t* tx_id, uint64_t* tx) = nullptr;
+    void (*bank_free)(void* ptr) = nullptr;
+    const uint8_t* bank_no_item_id = nullptr;
+
+    [[nodiscard]] bool has_bank_room() const noexcept
+    {
+        return local_inventory && item_definition && inventory_ready && bank_find_slots &&
+               bank_free;
+    }
+
+    [[nodiscard]] bool has_bank_credit() const noexcept
+    {
+        return has_bank_room() && no_transaction_id && bank_no_item_id && bank_new_transaction &&
+               bank_make_change && bank_add_change && bank_free_change && bank_commit;
+    }
 };
 
 // Null when the game's code at the functions used is what 1.0.2.1 has
@@ -91,10 +132,15 @@ struct CashNative {
     CashNotifyField notify_field = nullptr;
     CashLog log = nullptr;
     std::atomic<uint64_t> money_field{0u}; // the display's bank field, once found
+    std::atomic<bool> bank_tx_faulted{false};
 };
 
 vise_status_t cash_native(void* user, NativeCallContext& ctx) noexcept;
 // u32 sync -> i64 combined bank balance, or -1 without a readable inventory.
 vise_status_t bank_balance_native(void* user, NativeCallContext& ctx) noexcept;
+// i64 amount -> i64 credited amount (0 when full, -1 when unavailable/not ready/invalid/faulted).
+vise_status_t bank_credit_native(void* user, NativeCallContext& ctx) noexcept;
+// () -> i64 remaining BuckMe room (0 when full, -1 when unavailable/not ready/faulted).
+vise_status_t bank_room_native(void* user, NativeCallContext& ctx) noexcept;
 
 } // namespace vise::core

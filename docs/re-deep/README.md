@@ -21,6 +21,7 @@ One line per report. **Static** reports come from disassembly. **In game** repor
 | [vehicles-driving-traffic](vehicles-driving-traffic-1.0.2.1.md) | in game | control inputs, driving tasks, rotation, traffic lights |
 | [world-time-density](world-time-density-1.0.2.1.md) | in game | time scale, pause, clock, density, pools |
 | [script-engine-and-mission-starts](script-engine-and-mission-starts-1.0.2.1.md) | in game | starting scripts and missions from code, threads, recording |
+| [issue-244-sleep-recovery-audit](issue-244-sleep-recovery-audit.md) | audit | bed tiredness is a managed-script handler; no verified Luau call yet |
 | [stage-tables](stage-tables-1.0.2.1.md) | offline, with in-game starts | stage 1 hash of 99 of the 105 mission scripts; 29 tested in game, 25 of them at stage 1 |
 | [reverse-engineering-methods](reverse-engineering-methods-1.0.2.1.md) | method | how-tos that worked: memory tables, call recording, stage tables |
 | [ped-spawning-population](ped-spawning-population-1.0.2.1.md) | static | ped spawning, population |

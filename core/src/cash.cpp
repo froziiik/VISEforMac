@@ -49,9 +49,20 @@ constexpr uintptr_t cash_total_rva = 0x00B7C9E0u;
 constexpr uintptr_t all_total_rva = 0x00B7CA30u;
 constexpr uintptr_t hud_wallet_updated_rva = 0x00B7CA60u;
 
+// Verified 1.0.2.1 BuckMe bank transaction pipeline (MIT attribution: ACDevkit/Kerosene src/wallet.cpp).
+constexpr uintptr_t bank_new_transaction_rva = 0x02EC2410u;
+constexpr uintptr_t bank_find_slots_rva = 0x008F8C70u;
+constexpr uintptr_t bank_make_change_rva = 0x02EBA520u;
+constexpr uintptr_t bank_add_change_rva = 0x015A4F20u;
+constexpr uintptr_t bank_free_change_rva = 0x00BFE920u;
+constexpr uintptr_t bank_commit_rva = 0x00DAABA0u;
+constexpr uintptr_t bank_free_rva = 0x04D9C130u;
+constexpr uintptr_t bank_no_item_id_rva = 0x0ABB6900u;
+
 constexpr std::size_t inventory_id_offset = 0x0Cu;
 constexpr std::size_t inventory_storage_offset = 0x10u;
 constexpr std::size_t inventory_query_offset = 0x198u;
+constexpr std::size_t bank_tx_changes_offset = 0x16Cu;
 constexpr uint32_t pay_credit_reason = 0xBC9403C8u;
 constexpr std::size_t max_cash_stacks = 8u;
 
@@ -65,7 +76,7 @@ constexpr std::size_t class_type_offset = 0x18u;
 struct CodeCheck {
     uintptr_t rva;
     std::size_t size;
-    unsigned char bytes[8];
+    unsigned char bytes[12];
 };
 
 constexpr CodeCheck code_checks[] = {
@@ -104,6 +115,17 @@ constexpr CodeCheck check_all_total = {
     all_total_rva, 8, {0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B, 0x05, 0xFD}};
 constexpr CodeCheck check_hud_wallet_updated = {
     hud_wallet_updated_rva, 8, {0x48, 0x83, 0xEC, 0x48, 0x48, 0x8D, 0x44, 0x24}};
+constexpr CodeCheck bank_tx_code_checks[] = {
+    {inventory_ready_rva, 12, {0x48, 0x89, 0xD0, 0x48, 0x85, 0xD2, 0x74, 0x0A, 0x89, 0xCA, 0x48, 0x89}},
+    {item_definition_rva, 12, {0x56, 0x48, 0x8B, 0x05, 0x58, 0xE8, 0x87, 0x07, 0x48, 0x85, 0xC0, 0x74}},
+    {bank_new_transaction_rva, 12, {0x48, 0x83, 0xEC, 0x28, 0x89, 0xD0, 0x48, 0x8D, 0x54, 0x24, 0x27, 0x44}},
+    {bank_find_slots_rva, 12, {0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81}},
+    {bank_make_change_rva, 12, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x81, 0xEC, 0x48}},
+    {bank_add_change_rva, 12, {0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x81, 0xEC, 0x18, 0x02, 0x00, 0x00}},
+    {bank_free_change_rva, 12, {0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48}},
+    {bank_commit_rva, 12, {0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x48, 0x89, 0xD6, 0x49, 0x8B}},
+    {bank_free_rva, 12, {0xE9, 0x1B, 0x00, 0x00, 0x00, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC, 0xCC}},
+};
 
 bool check_code_at(uintptr_t base, const CodeCheck& check) noexcept
 {
@@ -194,6 +216,7 @@ struct ResolveCall {
     bool has_pay_credit = false;
     bool has_bank_total = false;
     bool has_hud_notify = false;
+    bool has_bank_tx = false;
 };
 
 void resolve_thunk(void* user)
@@ -223,6 +246,22 @@ void resolve_thunk(void* user)
         check_code_at(call.base, check_cash_total) &&
         check_code_at(call.base, check_all_total) &&
         check_code_at(call.base, check_hud_wallet_updated);
+    bool bank_tx_ok = true;
+    for (const auto& check : bank_tx_code_checks) {
+        if (!check_code_at(call.base, check)) {
+            bank_tx_ok = false;
+            break;
+        }
+    }
+    if (bank_tx_ok) {
+        uint32_t probe_tx = 0u;
+        uint8_t probe_id[16]{};
+        std::memcpy(&probe_tx, reinterpret_cast<const void*>(call.base + no_transaction_id_rva),
+                    sizeof(probe_tx));
+        std::memcpy(probe_id, reinterpret_cast<const void*>(call.base + bank_no_item_id_rva),
+                    sizeof(probe_id));
+        call.has_bank_tx = true;
+    }
     call.matches = true;
 }
 
@@ -713,6 +752,27 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
             reinterpret_cast<void (*)(int64_t, int64_t, int64_t, int64_t)>(
                 image_base + hud_wallet_updated_rva);
     }
+    if (call.has_bank_tx) {
+        out.no_transaction_id = reinterpret_cast<const uint32_t*>(image_base + no_transaction_id_rva);
+        out.bank_no_item_id = reinterpret_cast<const uint8_t*>(image_base + bank_no_item_id_rva);
+        out.bank_new_transaction =
+            reinterpret_cast<uint64_t (*)(uint64_t, uint32_t, uint8_t, uint32_t)>(
+                image_base + bank_new_transaction_rva);
+        out.bank_find_slots =
+            reinterpret_cast<uint8_t (*)(uint64_t, uint32_t, int64_t, BankSlotList*, const void*,
+                                         void*)>(image_base + bank_find_slots_rva);
+        out.bank_make_change =
+            reinterpret_cast<void (*)(void*, uint32_t, int64_t, const uint8_t*, uint32_t, uint8_t,
+                                      uint32_t, const uint8_t*, uint64_t, uint8_t)>(
+                image_base + bank_make_change_rva);
+        out.bank_add_change = reinterpret_cast<void (*)(uint64_t, void*, uint8_t)>(
+            image_base + bank_add_change_rva);
+        out.bank_free_change =
+            reinterpret_cast<void (*)(void*)>(image_base + bank_free_change_rva);
+        out.bank_commit = reinterpret_cast<void (*)(uint64_t, uint32_t*, uint64_t*)>(
+            image_base + bank_commit_rva);
+        out.bank_free = reinterpret_cast<void (*)(void*)>(image_base + bank_free_rva);
+    }
     return nullptr;
 }
 
@@ -806,6 +866,184 @@ vise_status_t bank_balance_native(void* user, NativeCallContext& ctx) noexcept
             sync_bank_display(*native, totals.wallet, balance);
     }
     ctx.set_return_i64(balance);
+    return VISE_OK;
+}
+
+namespace {
+
+struct BankTxCall {
+    const CashGame* game = nullptr;
+    int64_t amount = 0;
+    bool commit = false;
+    int64_t result = -1;
+};
+
+void bank_tx_thunk(void* user)
+{
+    auto& call = *static_cast<BankTxCall*>(user);
+    const auto& game = *call.game;
+
+    void* const inv = game.local_inventory();
+    if (!inv)
+        return;
+
+    uint32_t inv_id = 0u;
+    uint64_t storage = 0u;
+    uint64_t query = 0u;
+    std::memcpy(&inv_id, static_cast<const uint8_t*>(inv) + inventory_id_offset, sizeof(inv_id));
+    std::memcpy(&storage, static_cast<const uint8_t*>(inv) + inventory_storage_offset,
+                sizeof(storage));
+    std::memcpy(&query, static_cast<const uint8_t*>(inv) + inventory_query_offset, sizeof(query));
+    if (query < 0x10000u)
+        return;
+    if (game.inventory_ready(inv_id, storage) == 0u)
+        return;
+
+    const void* const bank_def = game.item_definition(pathset_bank);
+    if (!bank_def)
+        return;
+
+    if (!call.commit) {
+        BankSlotList slots{};
+        slots.capacity = 4u;
+        slots.count = 0u;
+        slots.data = slots.own;
+        const bool found =
+            game.bank_find_slots(query, currency_cash, call.amount, &slots, bank_def, nullptr) !=
+            0u;
+        int64_t room = 0;
+        for (uint32_t k = 0u; found && slots.data != nullptr && k < slots.count && k < 64u; ++k) {
+            const uint8_t* const slot = slots.data + static_cast<std::size_t>(k) * bank_slot_entry_size;
+            uint32_t slot_id = 0u;
+            int64_t part = 0;
+            uint64_t key0 = 0u;
+            uint64_t key1 = 0u;
+            std::memcpy(&key0, slot + 0x00u, sizeof(key0));
+            std::memcpy(&key1, slot + 0x08u, sizeof(key1));
+            std::memcpy(&part, slot + 0x20u, sizeof(part));
+            std::memcpy(&slot_id, slot + 0x30u, sizeof(slot_id));
+            if (slot_id == 0u || key0 == 0u || key1 == 0u || part <= 0)
+                continue;
+            room = (room > cash_max_balance - part) ? cash_max_balance : (room + part);
+        }
+        if (slots.data != nullptr && slots.data != slots.own)
+            game.bank_free(slots.data);
+        if (found && slots.count > 0u)
+            call.result = room;
+        return;
+    }
+
+    const uint32_t none_tx = *game.no_transaction_id;
+    uint32_t tx_id = none_tx;
+    uint64_t tx = game.bank_new_transaction(query, pay_credit_reason, 0u, 0u);
+    if (tx < 0x10000u)
+        return;
+
+    BankSlotList slots{};
+    slots.capacity = 4u;
+    slots.count = 0u;
+    slots.data = slots.own;
+    const bool found =
+        game.bank_find_slots(query, currency_cash, call.amount, &slots, bank_def, nullptr) != 0u;
+
+    int64_t fits = 0;
+    for (uint32_t k = 0u; found && slots.data != nullptr && k < slots.count && k < 64u; ++k) {
+        const uint8_t* const slot = slots.data + static_cast<std::size_t>(k) * bank_slot_entry_size;
+        uint32_t slot_id = 0u;
+        int64_t part = 0;
+        uint64_t key0 = 0u;
+        uint64_t key1 = 0u;
+        std::memcpy(&key0, slot + 0x00u, sizeof(key0));
+        std::memcpy(&key1, slot + 0x08u, sizeof(key1));
+        std::memcpy(&part, slot + 0x20u, sizeof(part));
+        std::memcpy(&slot_id, slot + 0x30u, sizeof(slot_id));
+        if (slot_id == 0u || key0 == 0u || key1 == 0u || part <= 0)
+            continue;
+        alignas(16) uint8_t change[0x200]{};
+        alignas(16) uint8_t inst_id[16]{};
+        std::memcpy(inst_id, game.bank_no_item_id, sizeof(inst_id));
+        game.bank_make_change(change, currency_cash, part, slot, slot_id, 0u, pay_credit_reason,
+                              inst_id, 0u, 1u);
+        game.bank_add_change(tx, change, 0u);
+        game.bank_free_change(change);
+        fits = (fits > cash_max_balance - part) ? cash_max_balance : (fits + part);
+    }
+
+    uint32_t change_count = 0u;
+    std::memcpy(&change_count,
+                reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(tx)) + bank_tx_changes_offset,
+                sizeof(change_count));
+    if (change_count != 0u) {
+        game.bank_commit(query, &tx_id, &tx);
+    } else {
+        using DeleteTxFn = void (*)(uint64_t, uint32_t);
+        const DeleteTxFn* vtable = nullptr;
+        std::memcpy(&vtable, reinterpret_cast<const void*>(static_cast<uintptr_t>(tx)),
+                    sizeof(vtable));
+        if (vtable && vtable[3])
+            vtable[3](tx, 1u);
+    }
+
+    if (slots.data != nullptr && slots.data != slots.own)
+        game.bank_free(slots.data);
+
+    if (tx_id != none_tx) {
+        call.result = fits;
+    } else if (found && slots.count > 0u && fits == 0) {
+        call.result = 0;
+    }
+}
+
+} // namespace
+
+vise_status_t bank_credit_native(void* user, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 1u)
+        return VISE_ERR_INVALID_ARG;
+    auto* const native = static_cast<CashNative*>(user);
+    if (!native || !native->game.has_bank_credit())
+        return VISE_ERR_UNAVAILABLE;
+    if (native->bank_tx_faulted.load(std::memory_order_acquire)) {
+        ctx.set_return_i64(-1);
+        return VISE_OK;
+    }
+    const int64_t amount = ctx.arg_i64(0);
+    if (amount < 1 || amount > cash_max_balance) {
+        ctx.set_return_i64(-1);
+        return VISE_OK;
+    }
+    BankTxCall call{&native->game, amount, true, -1};
+    if (invoke_guarded(bank_tx_thunk, &call).faulted) {
+        native->bank_tx_faulted.store(true, std::memory_order_release);
+        if (native->log)
+            native->log(true, "VISE::_BANK_CREDIT: transaction faulted; disabled for session");
+        ctx.set_return_i64(-1);
+        return VISE_OK;
+    }
+    ctx.set_return_i64(call.result);
+    return VISE_OK;
+}
+
+vise_status_t bank_room_native(void* user, NativeCallContext& ctx) noexcept
+{
+    if (ctx.arg_count != 0u)
+        return VISE_ERR_INVALID_ARG;
+    auto* const native = static_cast<CashNative*>(user);
+    if (!native || !native->game.has_bank_room())
+        return VISE_ERR_UNAVAILABLE;
+    if (native->bank_tx_faulted.load(std::memory_order_acquire)) {
+        ctx.set_return_i64(-1);
+        return VISE_OK;
+    }
+    BankTxCall call{&native->game, cash_max_balance, false, -1};
+    if (invoke_guarded(bank_tx_thunk, &call).faulted) {
+        native->bank_tx_faulted.store(true, std::memory_order_release);
+        if (native->log)
+            native->log(true, "VISE::_BANK_ROOM: slot query faulted; disabled for session");
+        ctx.set_return_i64(-1);
+        return VISE_OK;
+    }
+    ctx.set_return_i64(call.result);
     return VISE_OK;
 }
 

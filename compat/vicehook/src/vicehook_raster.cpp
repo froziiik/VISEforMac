@@ -1028,6 +1028,22 @@ struct ViceHookRaster::Impl {
         int shown = 0;
     };
 
+    struct SdfKey {
+        std::string path;
+        uint32_t sx = 0u, sy = 0u, sw = 0u, sh = 0u;
+        uint32_t dw = 0u, dh = 0u;
+        uint32_t rgba = 0u;
+        uint32_t spread = 0u;
+        auto operator<=>(const SdfKey&) const = default;
+    };
+
+    static uint32_t float_bits(float v) noexcept
+    {
+        uint32_t bits = 0u;
+        std::memcpy(&bits, &v, sizeof(bits));
+        return bits;
+    }
+
     ComPtr<ID2D1Factory> d2d;
     ComPtr<IDWriteFactory> dw;
     ComPtr<IWICImagingFactory> wic;
@@ -1038,6 +1054,7 @@ struct ViceHookRaster::Impl {
     uint32_t height = 0u;
     std::map<std::string, Texture> textures;
     std::map<std::string, GifPlay> plays;
+    std::map<SdfKey, ComPtr<ID2D1Bitmap>> sdf_cache;
     std::map<std::pair<int32_t, float>, ComPtr<IDWriteTextFormat>> formats;
     std::vector<uint8_t> rgba;
     int anim_wait_ = -1;
@@ -1068,6 +1085,7 @@ struct ViceHookRaster::Impl {
             tex.bitmap.Reset();
             tex.bitmap_frame = -2;
         }
+        sdf_cache.clear();
         width = height = 0u;
         if (FAILED(wic->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &picture)))
             return false;
@@ -1233,6 +1251,78 @@ struct ViceHookRaster::Impl {
         textures.erase(path);
         plays.erase(path);
         gif_erase(path);
+        for (auto it = sdf_cache.begin(); it != sdf_cache.end();) {
+            if (it->first.path == path)
+                it = sdf_cache.erase(it);
+            else
+                ++it;
+        }
+    }
+
+    ID2D1Bitmap* sdf_bitmap(const Command& cmd, uint32_t out_w, uint32_t out_h)
+    {
+        if (cmd.text.empty() || out_w == 0u || out_h == 0u || out_w > 4096u || out_h > 4096u)
+            return nullptr;
+        const SdfKey key{cmd.text,
+                         float_bits(cmd.src_x), float_bits(cmd.src_y),
+                         float_bits(cmd.src_w), float_bits(cmd.src_h),
+                         out_w, out_h, cmd.rgba, float_bits(cmd.sdf_spread)};
+        if (const auto it = sdf_cache.find(key); it != sdf_cache.end())
+            return it->second.Get();
+        const Pixels* p = pixels(cmd.text, -1);
+        if (!p || p->w <= 0 || p->h <= 0 || p->px.empty())
+            return nullptr;
+        const float r_ch = static_cast<float>((cmd.rgba >> 24u) & 0xFFu);
+        const float g_ch = static_cast<float>((cmd.rgba >> 16u) & 0xFFu);
+        const float b_ch = static_cast<float>((cmd.rgba >> 8u) & 0xFFu);
+        const float a_ch = static_cast<float>(cmd.rgba & 0xFFu) / 255.0f;
+        const float scale = std::min(static_cast<float>(out_w) / cmd.src_w, static_cast<float>(out_h) / cmd.src_h);
+        const float slope = std::max(0.5f, 2.0f * cmd.sdf_spread * scale);
+        std::vector<uint32_t> out(static_cast<std::size_t>(out_w) * out_h, 0u);
+        const auto sample_dist = [&](int ix, int iy) noexcept -> float {
+            const int cx = std::clamp(ix, 0, p->w - 1);
+            const int cy = std::clamp(iy, 0, p->h - 1);
+            const uint32_t px = p->px[static_cast<std::size_t>(cy) * static_cast<std::size_t>(p->w) +
+                                      static_cast<std::size_t>(cx)];
+            // In PBGRA, both white+alpha SDFs and opaque grayscale SDFs carry the field in the R byte.
+            return static_cast<float>((px >> 16u) & 0xFFu) / 255.0f;
+        };
+        for (uint32_t oy = 0u; oy < out_h; ++oy) {
+            const float v = cmd.src_y + (static_cast<float>(oy) + 0.5f) * cmd.src_h / static_cast<float>(out_h) - 0.5f;
+            const int j0 = static_cast<int>(std::floor(v));
+            const float fy = v - static_cast<float>(j0);
+            uint32_t* dst = out.data() + static_cast<std::size_t>(oy) * out_w;
+            for (uint32_t ox = 0u; ox < out_w; ++ox) {
+                const float u = cmd.src_x + (static_cast<float>(ox) + 0.5f) * cmd.src_w / static_cast<float>(out_w) - 0.5f;
+                const int i0 = static_cast<int>(std::floor(u));
+                const float fx = u - static_cast<float>(i0);
+                const float d00 = sample_dist(i0, j0);
+                const float d10 = sample_dist(i0 + 1, j0);
+                const float d01 = sample_dist(i0, j0 + 1);
+                const float d11 = sample_dist(i0 + 1, j0 + 1);
+                const float d0 = d00 + (d10 - d00) * fx;
+                const float d1 = d01 + (d11 - d01) * fx;
+                const float d = d0 + (d1 - d0) * fy;
+                const float t = std::clamp((d - 0.5f) * slope + 0.5f, 0.0f, 1.0f);
+                const float cov = t * t * (3.0f - 2.0f * t);
+                const float fa = cov * a_ch;
+                const uint32_t pa = static_cast<uint32_t>(std::lround(fa * 255.0f)) & 0xFFu;
+                const uint32_t pr = static_cast<uint32_t>(std::lround(r_ch * fa)) & 0xFFu;
+                const uint32_t pg = static_cast<uint32_t>(std::lround(g_ch * fa)) & 0xFFu;
+                const uint32_t pb = static_cast<uint32_t>(std::lround(b_ch * fa)) & 0xFFu;
+                dst[ox] = (pa << 24u) | (pr << 16u) | (pg << 8u) | pb;
+            }
+        }
+        ComPtr<ID2D1Bitmap> bmp;
+        const auto bp = D2D1::BitmapProperties(
+            D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        if (FAILED(rt->CreateBitmap(D2D1::SizeU(out_w, out_h), out.data(), out_w * 4u, bp, &bmp)) || !bmp)
+            return nullptr;
+        if (sdf_cache.size() >= 256u)
+            sdf_cache.clear();
+        auto& slot = sdf_cache[key];
+        slot = std::move(bmp);
+        return slot.Get();
     }
 
     IDWriteTextFormat* format(int32_t font, float px)
@@ -1344,6 +1434,43 @@ struct ViceHookRaster::Impl {
                 const float bw = cmd.w * w;
                 const float bh = cmd.h > 0.0f ? cmd.h * h : sz.width > 0.0f ? bw * sz.height / sz.width : 0.0f;
                 rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + bw, y + bh), static_cast<float>(cmd.rgba & 0xFFu) / 255.0f,
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
+                break;
+            }
+            case Kind::image_part: {
+                ID2D1Bitmap* bmp = cmd.text.empty() ? nullptr : bitmap(cmd.text, -1);
+                if (!bmp)
+                    break;
+                const D2D1_SIZE_F sz = bmp->GetSize();
+                const float sx0 = std::clamp(cmd.src_x, 0.0f, sz.width);
+                const float sy0 = std::clamp(cmd.src_y, 0.0f, sz.height);
+                const float sx1 = std::clamp(cmd.src_x + cmd.src_w, 0.0f, sz.width);
+                const float sy1 = std::clamp(cmd.src_y + cmd.src_h, 0.0f, sz.height);
+                if (sx1 <= sx0 || sy1 <= sy0)
+                    break;
+                const float x = cmd.x * w;
+                const float y = cmd.y * h;
+                const float bw = cmd.w * w;
+                const float bh = cmd.h > 0.0f ? cmd.h * h : bw * (cmd.src_h / cmd.src_w);
+                if (bw <= 0.0f || bh <= 0.0f)
+                    break;
+                rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + bw, y + bh), static_cast<float>(cmd.rgba & 0xFFu) / 255.0f,
+                               D2D1_BITMAP_INTERPOLATION_MODE_LINEAR, D2D1::RectF(sx0, sy0, sx1, sy1));
+                break;
+            }
+            case Kind::image_part_sdf: {
+                const float x = cmd.x * w;
+                const float y = cmd.y * h;
+                const float bw = cmd.w * w;
+                const float bh = cmd.h * h;
+                const int dw_i = static_cast<int>(std::lround(bw));
+                const int dh_i = static_cast<int>(std::lround(bh));
+                if (dw_i <= 0 || dh_i <= 0 || dw_i > 4096 || dh_i > 4096)
+                    break;
+                ID2D1Bitmap* bmp = sdf_bitmap(cmd, static_cast<uint32_t>(dw_i), static_cast<uint32_t>(dh_i));
+                if (!bmp)
+                    break;
+                rt->DrawBitmap(bmp, D2D1::RectF(x, y, x + bw, y + bh), 1.0f,
                                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR);
                 break;
             }

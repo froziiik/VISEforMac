@@ -165,6 +165,9 @@ struct MenuSettings {
     int gamepad_combo = 0;           // 0 = RB/R1 + D-Pad Left, 1 = RB/R1 + A/Cross, 2 = LB/L1 + D-Pad Left, 3 = LB/L1 + D-Pad Right
     bool sound_haptics = true;       // Subtle UI sound cues + gamepad haptics
     bool live_hover_previews = true;
+    // Adds a "Quit Game" row (with a confirm press) to the game's pause menu. Off by
+    // default so it never doubles up with another mod that already adds one.
+    bool pause_quit_row = false;
     // Story-save banner only. Does not turn save protection on or off.
     SaveWarningMode save_warning_mode = SaveWarningMode::Temporary;
     std::string language = "en";     // UI locale code ("en", "zh-CN", or plugins/locales/<lang>.json)
@@ -243,6 +246,7 @@ struct MenuRow {
     std::function<void(float)> on_float;
     std::function<void(int)> on_choice;
     std::function<void(const std::string&)> on_text_submit;
+    std::string search_aliases;
 };
 
 struct MenuPage {
@@ -256,6 +260,10 @@ struct MenuPage {
     bool bindable = true;
     bool show_preview_status = false;
 };
+
+// Translate a fresh snapshot, never the trainer state or callback arguments.
+// This is also the audit boundary for composed labels and search aliases.
+void localize_menu_page(MenuPage& page, const MenuI18n& i18n);
 
 // Gives every row of a freshly built (still English) page its stable id.
 inline void assign_menu_row_ids(MenuPage& page, std::string_view page_id) {
@@ -407,6 +415,15 @@ public:
     void set_open(bool open) noexcept;
     [[nodiscard]] bool is_open() const noexcept { return open_; }
     void toggle_open() noexcept { if (!key_capture_active_) set_open(!open_); }
+    // Event callbacks may run on the script thread. Only the overlay mutates the UI.
+    void request_open() noexcept { open_requested_.store(true, std::memory_order_relaxed); }
+    void apply_open_request(bool foreground) noexcept {
+        if (open_requested_.load(std::memory_order_relaxed) &&
+            open_requested_.exchange(false, std::memory_order_relaxed) &&
+            foreground && !key_capture_active_) {
+            set_open(true);
+        }
+    }
     [[nodiscard]] bool has_visible_content(const HudState& hud) const noexcept;
     [[nodiscard]] MenuPanelBounds menu_panel_bounds(float screen_w, float screen_h) const noexcept;
 
@@ -525,6 +542,7 @@ private:
 
     MenuSettings settings_{};
     bool open_ = false;
+    std::atomic<bool> open_requested_{false};
     std::string current_menu_id_ = "main";
     std::vector<std::string> nav_stack_;
     std::vector<std::string> nav_titles_;

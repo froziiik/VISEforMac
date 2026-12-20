@@ -133,12 +133,13 @@ expect(kit2 "PASS tests/kit2.test.luau > captures str and buf arguments and appl
 expect(kit2 "PASS tests/kit2.test.luau > fake_seq returns scripted values per call and clamps to last")
 expect(kit2 "PASS tests/kit2.test.luau > reload triggers on_unload and preserves vise.hot state")
 expect(kit2 "PASS tests/kit2.test.luau > storage_seed and storage_read inspect persistent storage")
-expect(kit2 "5 passed, 0 failed (1 file)")
+expect(kit2 "PASS tests/kit2.test.luau > takes as many pictures as the game: 64")
+expect(kit2 "6 passed, 0 failed (1 file)")
 
 # Verify --json - (stdout pure JSON) and --json <file> + --junit <file> reporting.
 run_sample(kit2 0 --json -)
 expect(kit2 "\"schema\": \"vise.mod_test_report.v1\"")
-expect(kit2 "\"passed\": 5")
+expect(kit2 "\"passed\": 6")
 expect(kit2 "\"failed\": 0")
 expect_not(kit2 "PASS tests/kit2.test.luau")
 

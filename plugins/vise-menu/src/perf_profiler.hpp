@@ -168,6 +168,20 @@ enum class PerfSection : std::size_t {
     }
 }
 
+[[nodiscard]] inline const char* perf_section_json_key(PerfSection section) noexcept {
+    switch (section) {
+        case PerfSection::TotalTick:        return "total";
+        case PerfSection::ActionQueue:      return "action_queue";
+        case PerfSection::SelfAndCamera:    return "self_camera";
+        case PerfSection::VehicleAndWeapon: return "vehicle_weapon";
+        case PerfSection::WorldAndPop:      return "world_pop";
+        case PerfSection::MissionsAnimsHud: return "missions_anims_hud";
+        case PerfSection::ExtensionsBridge: return "extensions_bridge";
+        case PerfSection::Count:
+        default:                            return "unknown";
+    }
+}
+
 struct PerfSectionSnapshot {
     const char* name = "";
     std::uint64_t samples = 0u;

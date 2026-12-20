@@ -689,7 +689,7 @@ int test_vicehook_010()
         const auto addr = GetProcAddress(dll, v010_exports[i]);
         CHECK(addr != nullptr && addr == GetProcAddress(dll, MAKEINTRESOURCEA(ordinal)));
     }
-    CHECK(getHookVersion() == 0x001100u);
+    CHECK(getHookVersion() == 0x001400u);
 
     // 2. keyToText edge cases (any thread, no host required).
     {

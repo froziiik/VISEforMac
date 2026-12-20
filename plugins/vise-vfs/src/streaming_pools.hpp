@@ -128,7 +128,7 @@ inline constexpr uintptr_t kRvaStreamingModuleTable1021 = 0x0764AA10u;
 [[nodiscard]] inline std::string format_addon_pool_headroom_summary(
     const std::vector<StreamingPoolEntry>& pools) {
     constexpr std::string_view kExts[] = {
-        "ztyp", "zft", "zdr", "ztd", "zcd", "mrf", "zmap", "zmt",
+        "ztyp", "zft", "zdr", "ztd", "zcd", "mrf", "zmap", "zmt", "awc", "dat151",
     };
     std::string line;
     for (const std::string_view ext : kExts) {

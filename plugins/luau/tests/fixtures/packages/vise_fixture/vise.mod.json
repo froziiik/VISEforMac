@@ -1,0 +1,8 @@
+{
+  "schema": "vise.mod.v1",
+  "id": "vise_fixture",
+  "name": "Luau Fixture",
+  "version": "0.1.0",
+  "entry": "scripts/main.luau",
+  "load_order": 0
+}

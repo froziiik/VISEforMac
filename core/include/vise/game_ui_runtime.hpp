@@ -304,6 +304,7 @@ bool init_game_ui(
     uint32_t image_size,
     std::string_view build,
     std::string_view scripts_dir,
+    std::string_view packages_dir,
     NativeRegistry* natives,
     bool (*thread_ready)() noexcept,
     bool (*script_ready)() noexcept,
@@ -324,6 +325,9 @@ struct GameUiRuntime {
     GameUiGame game{};
     NativeRegistry* natives = nullptr;
     std::string scripts_dir;
+    // Runner `packages/` root. Picture paths may name
+    // `<packages_dir>/<package id>/assets/...` in addition to scripts_dir.
+    std::string packages_dir;
     uint64_t image_base = 0u;
     bool (*thread_ready)() noexcept = nullptr;
     bool (*script_ready)() noexcept = nullptr;
@@ -783,6 +787,7 @@ struct GameUiRuntime {
         std::chrono::steady_clock::time_point failed_at{};
         uint32_t tries = 0u;
         bool said_font_at_start = false;
+        uint32_t overlay_stores = 0u; // times the overlay was given this atlas
         // What game_atlas hands out, pointing into `atlas`.
         vise_gameui_atlas view{};
         std::vector<vise_gameui_atlas_font> view_fonts;
@@ -801,6 +806,13 @@ struct GameUiRuntime {
     };
     GameAtlas game_atlas;
     bool atlas_draw_inline = false; // tests: draw on the calling thread
+
+    // Optional one-shot copy for the overlay. Null means there is no overlay,
+    // and the atlas is still published as a game picture. False asks the caller
+    // to keep the pixels and try again.
+    using OverlayGameAtlasStore = bool (*)(const uint8_t* rgba, uint32_t width,
+                                           uint32_t height) noexcept;
+    OverlayGameAtlasStore overlay_game_atlas_store = nullptr;
 
     // Game texture sets and single UI pictures VISE holds for scripts
     // (texture_set_request).
@@ -824,7 +836,9 @@ struct GameUiRuntime {
     std::array<HeldTextureSet, max_texture_sets> texture_sets{};
     std::mutex picture_mutex; // guards `pictures` and `aliases`
     std::mutex picture_write_mutex; // serializes store changes across script and map calls
-    std::array<PictureEntry, 16> pictures{};
+    // picture_load and picture_rgba share these, for all scripts and plugins.
+    static constexpr std::size_t max_pictures = 64u;
+    std::array<PictureEntry, max_pictures> pictures{};
     std::array<PictureAlias, 16> aliases{};
     std::mutex track_mutex;
     std::array<NoticeEntry, 32> notices{};

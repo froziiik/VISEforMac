@@ -15,6 +15,7 @@
 #include <vise/interaction_text.hpp>
 #include <vise/outfit_collections.hpp>
 #include <vise/model_outfits.hpp>
+#include <vise/mod_package.hpp>
 #include <vise/outfit_items.hpp>
 #include <vise/vehicle_create.hpp>
 #include <vise/inline_hook.hpp>
@@ -508,9 +509,14 @@ int32_t title_pe_tls_index() noexcept
 {
     constexpr uintptr_t index_rva = 0x06E08B2Cu;
     const auto& bridge = g_script_bridge;
-    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size ||
-        !is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+    if (bridge.image_base == 0u || index_rva + sizeof(uint32_t) > bridge.image_size)
         return -1;
+    static std::atomic<uintptr_t> s_verified_base{0u};
+    if (s_verified_base.load(std::memory_order_acquire) != bridge.image_base) {
+        if (!is_readable_addr(bridge.image_base + index_rva, sizeof(uint32_t)))
+            return -1;
+        s_verified_base.store(bridge.image_base, std::memory_order_release);
+    }
 
     uint32_t slot = 0u;
     std::memcpy(&slot, reinterpret_cast<const void*>(bridge.image_base + index_rva), sizeof(slot));
@@ -584,6 +590,59 @@ struct ScriptHandlerProbe {
     bool ready = false;
 };
 
+#if defined(_WIN64) && defined(_MSC_VER)
+struct ScriptHandlerProbeCache {
+    uintptr_t image_base = 0u;
+    uintptr_t tls_array = 0u;
+    int32_t cached_slot = -1;
+    std::array<ScriptReadableRegionEntry, 8> regions{};
+    std::size_t cursor = 0u;
+
+    void reset(uintptr_t base, uintptr_t tls) noexcept
+    {
+        image_base = base;
+        tls_array = tls;
+        cached_slot = -1;
+        regions.fill(ScriptReadableRegionEntry{});
+        cursor = 0u;
+    }
+
+    bool readable(uintptr_t addr, std::size_t bytes) noexcept
+    {
+        if (addr < 0x10000u || addr > 0x00007FFFFFFEFFFFull || bytes == 0u ||
+            addr > (std::numeric_limits<uintptr_t>::max)() - bytes ||
+            (addr + bytes) > 0x00007FFFFFFF0000ull) {
+            return false;
+        }
+        const uintptr_t end = addr + bytes;
+        for (const auto& entry : regions) {
+            if (addr >= entry.base && end <= entry.end)
+                return true;
+        }
+        MEMORY_BASIC_INFORMATION mbi{};
+        if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi)))
+            return false;
+        constexpr DWORD kReadMask =
+            PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY |
+            PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
+        if (mbi.State != MEM_COMMIT ||
+            (mbi.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0u ||
+            (mbi.Protect & kReadMask) == 0u) {
+            return false;
+        }
+        const uintptr_t region_base = reinterpret_cast<uintptr_t>(mbi.BaseAddress);
+        const uintptr_t region_end = region_base + mbi.RegionSize;
+        if (end > region_end)
+            return false;
+        regions[cursor] = ScriptReadableRegionEntry{region_base, region_end};
+        cursor = (cursor + 1u) % regions.size();
+        return true;
+    }
+};
+
+thread_local ScriptHandlerProbeCache g_script_handler_probe_cache{};
+#endif
+
 void script_handler_probe_thunk(void* user)
 {
     auto& probe = *static_cast<ScriptHandlerProbe*>(user);
@@ -592,19 +651,24 @@ void script_handler_probe_thunk(void* user)
     if (!tls_array)
         return;
 
+    auto& cache = g_script_handler_probe_cache;
+    const uintptr_t tls_addr = reinterpret_cast<uintptr_t>(tls_array);
+    if (cache.image_base != g_script_bridge.image_base || cache.tls_array != tls_addr)
+        cache.reset(g_script_bridge.image_base, tls_addr);
+
     const auto check_slot = [&](int32_t slot) -> bool {
         if (slot < 0 || slot >= 128)
             return false;
         const uintptr_t entry_addr =
-            reinterpret_cast<uintptr_t>(tls_array) + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
-        if (!is_readable_addr(entry_addr, sizeof(uintptr_t)))
+            tls_addr + static_cast<uintptr_t>(slot) * sizeof(uintptr_t);
+        if (!cache.readable(entry_addr, sizeof(uintptr_t)))
             return false;
         const uintptr_t block = tls_array[slot];
-        if (block < 0x10000u || !is_readable_addr(block + 0x1478u, sizeof(uintptr_t)))
+        if (block < 0x10000u || !cache.readable(block + 0x1478u, sizeof(uintptr_t)))
             return false;
         uintptr_t read_machine = 0u;
         std::memcpy(&read_machine, reinterpret_cast<const void*>(block + 0x1478u), sizeof(read_machine));
-        if (read_machine < 0x10000u || !is_readable_addr(read_machine, 0x10u))
+        if (read_machine < 0x10000u || !cache.readable(read_machine, 0x10u))
             return false;
         if (g_script_bridge.image_base != 0u && g_script_bridge.image_size != 0u) {
             uintptr_t vtbl = 0u;
@@ -615,7 +679,7 @@ void script_handler_probe_thunk(void* user)
         }
         uintptr_t read_record = 0u;
         std::memcpy(&read_record, reinterpret_cast<const void*>(read_machine + 0x8u), sizeof(read_record));
-        if (read_record < 0x10000u || !is_readable_addr(read_record + 0x344u, 0x3Cu))
+        if (read_record < 0x10000u || !cache.readable(read_record + 0x344u, 0x3Cu))
             return false;
         uint32_t state = 0u;
         std::memcpy(&state, reinterpret_cast<const void*>(read_record + 0x344u), sizeof(state));
@@ -626,14 +690,24 @@ void script_handler_probe_thunk(void* user)
         return read_handler != 0u;
     };
 
+    if (cache.cached_slot >= 0 && check_slot(cache.cached_slot)) {
+        probe.ready = true;
+        return;
+    }
+
     // Prefer the game's actual PE _tls_index (RVA 0x06E08B2C on 1.0.2.1), then scan all
     // Windows TLS slots since DLL-mapped Scarlett hosts do not place the game at slot 0.
-    if (check_slot(title_tls_slot())) {
+    const int32_t preferred = title_tls_slot();
+    if (check_slot(preferred)) {
+        cache.cached_slot = preferred;
         probe.ready = true;
         return;
     }
     for (int32_t slot = 0; slot < 128; ++slot) {
+        if (slot == preferred || slot == cache.cached_slot)
+            continue;
         if (check_slot(slot)) {
+            cache.cached_slot = slot;
             probe.ready = true;
             return;
         }
@@ -647,6 +721,10 @@ bool has_valid_title_script() noexcept
 {
     ScriptHandlerProbe probe{};
     const auto report = vise::core::invoke_guarded(script_handler_probe_thunk, &probe);
+#if defined(_WIN64) && defined(_MSC_VER)
+    if (report.faulted)
+        g_script_handler_probe_cache.reset(0u, 0u);
+#endif
     return !report.faulted && probe.ready;
 }
 
@@ -7267,6 +7345,20 @@ private:
                     } else {
                         log(VISE_LOG_WARN, "VISE::_GET_BANK_BALANCE and VISE::_LX_BANK unavailable: bank sum differs from 1.0.2.1");
                     }
+
+                    if (cash_state.game.has_bank_credit()) {
+                        using namespace vise::core;
+                        if (native_registry.register_native(bank_credit_native_hash,
+                                                            &bank_credit_native, &cash_state,
+                                                            bank_credit_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_credit_native_name) + " ready");
+                        if (native_registry.register_native(bank_room_native_hash,
+                                                            &bank_room_native, &cash_state,
+                                                            bank_room_native_name) == VISE_OK)
+                            log(VISE_LOG_INFO, std::string(bank_room_native_name) + " ready");
+                    } else {
+                        log(VISE_LOG_WARN, "VISE::_BANK_CREDIT and VISE::_BANK_ROOM unavailable: bank transaction prologues differ from 1.0.2.1");
+                    }
                 }
             }
 
@@ -7328,9 +7420,12 @@ private:
             uint32_t game_ui_hud_missing = 0u;
             const std::string game_ui_scripts_dir =
                 path_to_utf8(root_path / utf8_to_path(config.scripts_dir));
+            const std::string game_ui_packages_dir = path_to_utf8(
+                vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir));
             const bool game_ui_ready = vise::core::init_game_ui(
                 g_game_ui, matched_base, match->identity.image_size, matched_profile->build,
-                game_ui_scripts_dir, &native_registry, &has_valid_title_thread_tls,
+                game_ui_scripts_dir, game_ui_packages_dir, &native_registry,
+                &has_valid_title_thread_tls,
                 &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
                 game_ui_hud_missing, config.min_log_level);
 
@@ -8209,10 +8304,12 @@ private:
             struct ViceHookServices {
                 vise::offline::Core& core;
                 const vise_gameui_api_v1* game_ui;
+                const vise_anim_pose_api_v1* anim_pose;
                 std::mutex& wait_mutex;
                 std::condition_variable& wait_cv;
                 std::atomic_bool reload_requested{false};
-            } vicehook_services{core, game_ui_api, wait_mutex_, wait_cv_};
+            } vicehook_services{core, game_ui_api, anim_pose_bridge.ready() ? &anim_pose_bridge.api_table : nullptr,
+                                wait_mutex_, wait_cv_};
             wchar_t launcher_path[MAX_PATH]{};
             const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
             const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
@@ -8258,6 +8355,9 @@ private:
             vicehook_options.autosave_running = [](void*) { return autosave_running(); };
             vicehook_options.get_gameui_api = [](void*, void* out_api, uint32_t api_size) -> int {
                 return vise_core_get_gameui_api(out_api, api_size);
+            };
+            vicehook_options.get_anim_pose_api = [](void* ctx) -> const vise_anim_pose_api_v1* {
+                return static_cast<ViceHookServices*>(ctx)->anim_pose;
             };
             vicehook_options.set_flow_running = [](void*, int run) -> int {
                 if (!g_script_bridge.story || g_active_script_thread == 0u || g_in_story_tick)
@@ -8392,7 +8492,46 @@ private:
                     "plugins directory unavailable: '" + path_to_utf8(plugins_dir) + "'");
             }
 
-            const auto report = manager.load_directory(plugins_dir);
+            const std::filesystem::path packages_dir =
+                vise::mod_package::packages_root_for_scripts(root_path, config.scripts_dir);
+            const auto package_scan = vise::mod_package::scan_packages(packages_dir);
+            if (!package_scan.root_error.empty())
+                log(VISE_LOG_WARN, package_scan.root_error);
+            for (const auto& link : package_scan.skipped_links) {
+                log(VISE_LOG_WARN,
+                    "package path skipped (symbolic link or reparse point): '" +
+                        path_to_utf8(link) + "'");
+            }
+            for (const auto& invalid : package_scan.invalid) {
+                log(VISE_LOG_WARN, "package '" + invalid.id + "' skipped: " + invalid.error);
+            }
+            if (!package_scan.active.empty() || !package_scan.disabled.empty() ||
+                !package_scan.invalid.empty()) {
+                log(VISE_LOG_INFO,
+                    "package scan: active=" + std::to_string(package_scan.active.size()) +
+                        ", disabled=" + std::to_string(package_scan.disabled.size()) +
+                        ", invalid=" + std::to_string(package_scan.invalid.size()));
+            }
+
+            // A package is the explicit record for its native files, so it
+            // wins over a flat plugins/<name> copy of the same filename.
+            std::vector<vise::offline::PluginManager::ExcludedPlugin> package_exclusions;
+            for (const auto& declared :
+                 vise::mod_package::declared_package_plugins(package_scan)) {
+                const auto exists = std::find_if(
+                    package_exclusions.begin(), package_exclusions.end(),
+                    [&declared](const vise::offline::PluginManager::ExcludedPlugin& item) {
+                        return vise::mod_package::same_plugin_filename(item.filename,
+                                                                       declared.filename);
+                    });
+                if (exists == package_exclusions.end()) {
+                    package_exclusions.push_back(
+                        {declared.filename,
+                         "package '" + declared.package_id + "' provides this plugin"});
+                }
+            }
+
+            const auto report = manager.load_directory(plugins_dir, package_exclusions);
             StartupRetirement startup_retirement;
             const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
                                           match->identity.image_size == 184995840u &&
@@ -8410,10 +8549,35 @@ private:
             for (const auto& failure : report.failures) {
                 log(VISE_LOG_ERROR, failure.message);
             }
+            for (const auto& excluded : report.excluded) {
+                log(VISE_LOG_INFO,
+                    "flat plugin '" + excluded.filename + "' not loaded: " + excluded.reason);
+            }
             log(VISE_LOG_INFO,
                 "plugin directory load complete: loaded=" + std::to_string(report.loaded) +
                     ", failed=" + std::to_string(report.failures.size()) +
                     ", plain=" + std::to_string(report.plain.size()));
+
+            const auto package_report = manager.load_package_plugins(package_scan, root_path);
+            for (const auto& plugin_name : package_report.plain) {
+                log(VISE_LOG_INFO,
+                    "loaded plain package plugin '" + plugin_name +
+                        "' (no vise_plugin_init, so VISE keeps it loaded but does not call it)");
+            }
+            for (const auto& rejected : package_report.rejected) {
+                log(VISE_LOG_WARN, rejected.message);
+            }
+            for (const auto& failure : package_report.failures) {
+                log(VISE_LOG_ERROR, failure.message);
+            }
+            if (!package_scan.active.empty()) {
+                log(VISE_LOG_INFO,
+                    "package plugin load complete: loaded=" +
+                        std::to_string(package_report.loaded) + ", failed=" +
+                        std::to_string(package_report.failures.size()) + ", plain=" +
+                        std::to_string(package_report.plain.size()) + ", packages=" +
+                        std::to_string(package_scan.active.size()));
+            }
 
             const auto luau_set_gameui_bridge =
                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
@@ -8521,7 +8685,14 @@ private:
                         "vise_luau_watch_directory", "vise-luau.asi");
                 if (watch_dir != nullptr) {
                     std::error_code scripts_ec;
-                    if (std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec) {
+                    std::error_code packages_ec;
+                    const bool scripts_ready =
+                        std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec;
+                    // A package-only install may omit the flat scripts folder when
+                    // its sibling package root exists.
+                    const bool packages_ready =
+                        std::filesystem::is_directory(packages_dir, packages_ec) && !packages_ec;
+                    if (scripts_ready || packages_ready) {
                         const std::string utf8_scripts_dir = path_to_utf8(scripts_dir);
                         const vise_status_t watch_status = watch_dir(vise::view(utf8_scripts_dir));
                         if (watch_status == VISE_OK) {
@@ -8617,9 +8788,14 @@ private:
                         (void)core.dispatch_ui();
                     }
                 });
-                // The asset root serves every caller of the UI draw bridge: vise-luau.asi
-                // and native plugins that take it from vise_core_get_ui_bridge.
-                overlay.set_asset_root(scripts_dir);
+                // The asset roots serve every caller of the UI draw bridge: vise-luau.asi
+                // and native plugins that take it from vise_core_get_ui_bridge. The flat
+                // scripts folder stays first; package assets resolve under packages/.
+                overlay.set_asset_roots(
+                    {scripts_dir,
+                     vise::mod_package::packages_root_for_scripts(root_path,
+                                                                  config.scripts_dir)});
+                g_game_ui.overlay_game_atlas_store = &vise::core::store_installed_game_atlas;
                 if (luau_set_ui_bridge != nullptr && luau_dispatch_ui != nullptr) {
                     const auto imgui_bridge = vise::core::make_imgui_ui_draw_bridge();
                     luau_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
@@ -8652,6 +8828,7 @@ private:
                     luau_ui_bridge.push_clip_rect = imgui_bridge.push_clip_rect;
                     luau_ui_bridge.pop_clip_rect = imgui_bridge.pop_clip_rect;
                     luau_ui_bridge.draw_rect_outline = imgui_bridge.draw_rect_outline;
+                    luau_ui_bridge.draw_game_atlas = imgui_bridge.draw_game_atlas;
                     if (luau_set_ui_bridge(&luau_ui_bridge) == VISE_OK) {
                         luau_ui_bound = true;
                         log(VISE_LOG_INFO, "Luau custom UI/HUD bridge bound to DX12 ImGui overlay");

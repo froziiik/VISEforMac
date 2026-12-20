@@ -73,6 +73,7 @@ vise-manage install --target <runner_dir> [--bundle <dir_or_zip_or_tar.gz>] [--p
 - On Windows, when `plugins/Kerosene.asi` or `plugins/Kerosene/settings.ini` is present, install sets Kerosene's extra hotkeys that are still `auto` (`clean_key`, `ghost_key`, `noclip_key`, `first_person_key`, `waypoint_key`, `undo_teleport_key`, `auto_drive_key`, `vehicle_jump_key`, `restore_character_key`, `spooner_key`) to `none`. `menu_key` stays `auto`, and a binding the user already set (for example `F7` or `J`) is left alone. Comments and key order are preserved. If the ASI is present and `settings.ini` is not, install writes a minimal file so the first launch does not bind those keys. `--keep-kerosene-hotkeys` skips the edit. `doctor` warns when those keys are still `auto`, because they resolve to VictoryBogdy and VODKA keys such as F5 (on-foot), F8 (auto-center), and F9 (Bogdy FPS overlay).
 - On Windows, an `xinput1_4.dll` or `ViceHook.dll` that VISE did not write (found on a fresh install, or replaced since the last one) is first copied to `<name>.pre-vise.bak`, or `.pre-vise.bak-2` and so on if that name already holds a different file.
 - User plugin configs (`plugins/vise-menu-settings.json`, `plugins/vise-mnk.ini`) and community translation overrides under `plugins/locales/` are always preserved across upgrades and uninstalls.
+- `packages/` and `packages/.disabled/` are user mod content: this release's `install` and `uninstall` write nothing under `packages/`, and never create, move, or delete a package directory. Package installation is launcher-owned (see below).
 - A script you edited since the last install is kept; delete it and reinstall to get the bundled version. A script that differs from the bundle and has no install record (for example after a manual install) is copied to `<name>.pre-vise.bak` and then updated.
 - The CLI backs up local builds of the core and plugins before replacing them. A differing binary without an install record or with a changed hash gets a `.pre-vise.bak` copy beside it. Existing backups with different contents are numbered. Unmodified upgrades need no permanent copy.
 - A plugin or script in `.disabled/` stays disabled. The CLI updates the disabled copy and places any backup in that same folder.
@@ -94,6 +95,33 @@ Before applying an upgrade, `vise-manage` saves temporary copies of changed file
 
 The standalone Windows `Install-VISE.cmd` also checks the list when copying from a separate extracted bundle. It skips this check for in-place installs where the folder can contain user edits. Automatic rollback across files is specific to `vise-manage`.
 
+#### Packages (`packages/<id>/`) and the Capability Flag
+
+A package is one directory with a `vise.mod.json` manifest (`schema`, `id`, and `entry` required; see [`modding-guide.md`](modding-guide.md#one-folder-packages-packagesid)). VISE only reads `packages/`; it is the user mod root, not an installer-managed runtime path.
+
+**This release:** `vise-manage` and `Install-VISE.cmd` do not install, update, or remove package payloads. Their install allowlists and manifests cover only flat runtime paths (`plugins/*.asi`, `scripts/**`, `profiles/`, `tools/`, root binaries), so `packages/` is outside the installer payload and is left untouched by `install` and `uninstall`. Package installation is launcher-owned for now.
+
+- **Preserve:** an upgrade or uninstall must leave every `packages/<id>/` and `packages/.disabled/<id>/` folder untouched, just as it leaves user scripts and third-party plugins. Neither shipped installer creates, moves, or deletes a package directory.
+- **Contract to add package installs:** an installer or launcher that adds package support records each file it owns under its real relative path (`packages/<id>/vise.mod.json`, `packages/<id>/scripts/main.luau`, `packages/<id>/plugins/<name>.asi`, ...) in the per-file install manifest. Its allowlist accepts only `packages/<id>/**` with a strict per-extension allowlist and rejects traversal (`..`), drive letters, absolute paths, and symlinks. An update replaces only unchanged recorded files and backs up a user-edited file like an edited script.
+- **Contract for uninstall:** remove only unchanged, recorded package files; never delete an unrecorded package; prune a package directory only when the install emptied it and no unrecorded files remain. The whole folder is the install unit: one record, one version, one delete.
+- **Disable:** rename `packages/<id>/` to `packages/.disabled/<id>/`. The `plugins` and `scripts` commands manage flat files only and do not rewrite package contents.
+
+Launchers and installers choose the deploy shape from the installed bundle manifest, not from a version number. A bundle that supports packages lists `"features": ["packages"]` in `vise-bundle.json`:
+
+```json
+{
+  "schema": "vise.bundle_manifest.v1",
+  "version": "0.6.0",
+  "features": ["packages"]
+}
+```
+
+When the field is present and contains `"packages"`, install the mod as `packages/<id>/`. When it is absent or lacks the entry, deploy flat instead: entry `scripts/<id>.luau`, modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, native `plugins/<id>__<name>.asi`.
+
+The flat fallback is only a relocation, so it is valid only when the bundle ships a flat-compatible variant. A package entry written for packages uses `require("@/core")`, `@/assets/...` paths and `vise.mod`; those do not work after a byte-for-byte copy to the flat layout. An old runtime rejects the `@/` prefix outright, and the current runtime rejects package imports from flat scripts. If the bundle has no flat variant, refuse the install and tell the user to update the VISE bundle (or use a package-capable launcher) instead of half-converting the files. A converted variant must replace package imports with shared `scripts/lib` names, rewrite asset paths to the flat layout, and drop `vise.mod` access.
+
+Unknown `features` entries are ignored, and consumers that do not read the field keep working because it is additive. Old runtimes do not scan `packages/`, so a mistakenly deployed package is inert rather than a half-load.
+
 ### `uninstall` — Remove What `install` Wrote
 
 ```text
@@ -101,7 +129,7 @@ vise-manage uninstall --target <runner_dir> [--dry-run] [--json]
 ```
 
 - Uses the install record left by `install` or `Install-VISE.cmd`. Without one, nothing is removed.
-- Removes only files that are unchanged since install. An edited script, `vise.ini` or plugin is kept, and files VISE never installed (saves, your own mods, logs) are not touched.
+- Removes only files that are unchanged since install. An edited script, `vise.ini` or plugin is kept, and files VISE never installed (saves, your own mods, logs, user packages under `packages/`) are not touched.
 - Where install backed a file up to `<name>.pre-vise.bak`, the newest backup is put back.
 - `--dry-run` lists what would be removed, restored and kept without changing anything.
 

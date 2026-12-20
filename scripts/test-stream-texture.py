@@ -326,5 +326,125 @@ class ZdrSlotTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", written, 16 + 40)[0], dgtex.joaat("my_tex"))
 
 
+class LayoutTests(unittest.TestCase):
+    """1024² BC1 mode 4 is the chain that draws grey past ~1 m.
+
+    The game reads bytes 12288-45056 (the 256px mip, 32768 bytes) up close and
+    bytes 0-12288 (the 128px mip plus the mip tail) past that. Those offsets are
+    the Gfx10 4 KiB layout; the grey is the cutout's empty black texels getting
+    into every BC block once the mip is 128px or smaller.
+    """
+
+    def test_mode4_bc1_offsets_match_the_reads(self):
+        layout = ttpf.Layout(1024, 1024, 9, 72, ttpf.tile_for_mode(4))
+        self.assertEqual(layout.tile, 4096)
+        self.assertEqual(layout.size, 700416)
+        self.assertEqual(layout.tail, 4)
+        by_size = {level.across * 4: level for level in layout.levels}
+        self.assertEqual(by_size[256].offset, 12288)
+        self.assertEqual(by_size[256].region, 32768)
+        self.assertFalse(by_size[256].tail)
+        self.assertEqual(by_size[128].offset, 4096)
+        self.assertEqual(by_size[128].region, 8192)
+        self.assertFalse(by_size[128].tail)
+        self.assertTrue(all(level.tail and level.offset == 0 for level in layout.levels[4:]))
+        # 128px fills its two tiles exactly; the tail shares the first tile
+        # without two levels claiming the same element.
+        self.assertEqual(_unique_addresses(layout, 3), 1024)
+        self.assertEqual(_tail_overlaps(layout), 0)
+
+    def test_mode4_bc7_and_64k_keep_the_same_tail_rule(self):
+        bc7 = ttpf.Layout(1024, 1024, 9, 99, 4096)
+        # 16-byte blocks: the tail starts once the mip is 32px, and the 64px
+        # level is still its own tile. Same size rule as BC1, different element.
+        self.assertEqual(bc7.tail, 5)
+        self.assertEqual(bc7.levels[4].offset, 4096)
+        self.assertEqual(bc7.levels[4].region, 4096)
+        self.assertTrue(bc7.levels[5].tail)
+        self.assertEqual(_tail_overlaps(bc7), 0)
+        wide = ttpf.Layout(512, 512, 8, 72, 65536)
+        self.assertEqual(wide.tile, 65536)
+        self.assertGreater(wide.tail, 0)
+        self.assertEqual(_tail_overlaps(wide), 0)
+        self.assertEqual(_unique_addresses(wide, wide.tail - 1), wide.levels[wide.tail - 1].across * wide.levels[wide.tail - 1].down)
+
+    def test_tiled_128_and_tail_roundtrip(self):
+        layout = ttpf.Layout(1024, 1024, 9, 72, 4096)
+        levels = []
+        for level in layout.levels:
+            block = bytearray()
+            for y in range(level.down):
+                for x in range(level.across):
+                    block += bytes((x & 255, y & 255, (x * 3 + y) & 255)) + b"\x11\x22\x33\x44\x55"
+            levels.append(bytes(block))
+        tiled = layout.tiled(levels)
+        self.assertEqual(len(tiled), 700416)
+        for index in (3, 4, 8):  # 128px, first tail mip, 1px tail mip
+            self.assertEqual(_detile_level(layout, tiled, index), levels[index])
+
+    @unittest.skipUnless(HAS_PIL, "Pillow is not installed")
+    def test_cutout_small_mips_keep_the_drawn_colour(self):
+        from PIL import Image
+        image = Image.new("RGBA", (256, 256), (0, 0, 0, 0))
+        draw = image.load()
+        for y in range(96, 160):
+            for x in range(96, 160):
+                draw[x, y] = (210, 30, 40, 255)
+        levels = ttpf._mip_chain(image, 4)  # 256, 128, 64, 32
+        # The 256px level is the one that already draws correctly: leave it.
+        self.assertEqual(levels[0].getpixel((0, 0))[0], 0)
+        small = levels[2]  # 64px
+        # A texel that fell in the hole next to the square must not be black.
+        hole = small.getpixel((8, 16))
+        self.assertGreater(hole[0], 150)
+        self.assertLess(hole[1], 80)
+        # Alpha of the hole stays empty; only the colour was filled.
+        self.assertEqual(hole[3], 0)
+        opaque = Image.new("RGB", (64, 64), (20, 180, 30))
+        plain = ttpf._mip_chain(opaque, 3)
+        self.assertEqual(plain[0].getpixel((0, 0))[:3], (20, 180, 30))
+        self.assertEqual(plain[2].size, (16, 16))
+
+
+def _address(layout, level, x, y):
+    pattern = ttpf.PATTERNS_4K if layout.tile == 4096 else ttpf.PATTERNS_64K
+    pat = pattern[layout.element.bit_length() - 1]
+    if level.tail:
+        return ttpf._part(pat, x + level.tile_x, True) | ttpf._part(pat, y + level.tile_y, False)
+    tiles_across = level.stored_across // layout.tile_across
+    tile = (y // layout.tile_down) * tiles_across + x // layout.tile_across
+    return level.offset + tile * layout.tile + (ttpf._part(pat, x, True) | ttpf._part(pat, y, False))
+
+
+def _unique_addresses(layout, index):
+    level = layout.levels[index]
+    return len({_address(layout, level, x, y) for y in range(level.down) for x in range(level.across)})
+
+
+def _tail_overlaps(layout):
+    seen = {}
+    for level in layout.levels:
+        if not level.tail:
+            continue
+        for y in range(level.down):
+            for x in range(level.across):
+                seen.setdefault(_address(layout, level, x, y), 0)
+                seen[_address(layout, level, x, y)] += 1
+    return sum(1 for n in seen.values() if n > 1)
+
+
+def _detile_level(layout, tiled, index):
+    level = layout.levels[index]
+    element = layout.element
+    out = bytearray(level.across * level.down * element)
+    src = 0
+    for y in range(level.down):
+        for x in range(level.across):
+            at = _address(layout, level, x, y)
+            out[src:src + element] = tiled[at:at + element]
+            src += element
+    return bytes(out)
+
+
 if __name__ == "__main__":
     unittest.main()

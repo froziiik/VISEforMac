@@ -1,10 +1,10 @@
 {
   "schema": "vise.bundled_kerosene.v1",
   "repo": "ACDevkit/Kerosene",
-  "tag": "v0.13.5-alpha",
-  "asset": "Kerosene-0.13.5-alpha-larp.zip",
-  "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.13.5-alpha/Kerosene-0.13.5-alpha-larp.zip",
-  "sha256": "4b45ec4afcd5e666e7fafe6f1897ec344801c5c8ebd1540f3af5f7274aa3d30e",
+  "tag": "v0.14.0-alpha",
+  "asset": "Kerosene-0.14.0-alpha-larp.zip",
+  "url": "https://github.com/ACDevkit/Kerosene/releases/download/v0.14.0-alpha/Kerosene-0.14.0-alpha-larp.zip",
+  "sha256": "96670568da388bc843266c3d0da31a5c756065734b75f6f12d9f8e829375ec5a",
   "license": "MIT",
-  "compatible_vicehook_abi": "0.17.0"
+  "compatible_vicehook_abi": "0.20.0"
 }

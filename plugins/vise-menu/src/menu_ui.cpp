@@ -444,13 +444,621 @@ void draw_utf8_text(ImDrawList* dl, ImFont* font, float font_size, ImVec2 pos, I
     }
 }
 
+} // namespace
+
 void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
     if (!page.subtitle.empty()) {
         page.subtitle = i18n.translate(page.subtitle);
+        if (i18n.language() == "zh-CN" && page.id.starts_with("veh_versions_")) {
+            page.subtitle = "原厂预设 · " + page.subtitle;
+        }
     }
+    struct PinyinAlias {
+        std::string_view zh;
+        std::string_view pinyin;
+    };
+    static constexpr PinyinAlias kPinyinEntries[] = {
+        { "艾梅鲁斯", "aimeilusi amls" },
+        { "狂热", "kuangre kr" },
+        { "义塔力RSX", "yitaliRSX ytlR" },
+        { "小蜘蛛", "xiaozhizhu xzz" },
+        { "风暴", "fengbao fb" },
+        { "特拉克斯", "telakesi tlks" },
+        { "小牛", "xiaoniu xn" },
+        { "佐路索", "zuolusuo zls" },
+        { "阿卡尼", "akani akn" },
+        { "安尼姆斯", "annimusi anms" },
+        { "女妖", "nvyao ny" },
+        { "汗血宝马", "hanxuebaoma hxbm" },
+        { "查沃斯XS", "chawosiXS cwsX" },
+        { "陆上彗星S2", "lushanghuixingS2 lshxS" },
+        { "艳妇", "yanfu yf" },
+        { "艳妇D10", "yanfuD10 yfD" },
+        { "塞弗", "saifu sf" },
+        { "8F尾随者", "8Fweisuizhe 8wsz" },
+        { "'90挽歌", "'90wange 'wg" },
+        { "FR36", "FR36 F" },
+        { "'85福多", "'85fuduo 'fd" },
+        { "'92松鸡", "'92songji 'sj" },
+        { "嚎叫者", "haojiaozhe hjz" },
+        { "扼喉", "ehou eh" },
+        { "霓虹", "nihong nh" },
+        { "帕拉贡", "palagong plg" },
+        { "半影使者", "banyingshizhe bysz" },
+        { "'97半影使者FF", "'97banyingshizheFF 'byszF" },
+        { "雷电", "leidian ld" },
+        { "莎夫特V12", "shafuteV12 sftV" },
+        { "莎夫特S", "shafuteS sftS" },
+        { "史普兹", "shipuzi spz" },
+        { "斯国一", "siguoyi sgy" },
+        { "王者", "wangzhe wz" },
+        { "密探S", "mitanS mtS" },
+        { "韦柯特", "weikete wkt" },
+        { "V-STR", "V-STR V" },
+        { "组装车", "zuzhuangche zzc" },
+        { "'85旅行家", "'85lvxingjia 'lxj" },
+        { "'95猎豹", "'95liebao 'lb" },
+        { "'88陆上彗星", "'88lushanghuixing 'lshx" },
+        { "'64艳妇", "'64yanfu 'yf" },
+        { "'96炼狱魔", "'96lianyumo 'lym" },
+        { "'64曼巴GT", "'64manbaGT 'mbG" },
+        { "'85卫士", "'85weishi 'ws" },
+        { "'61噬日", "'61shiri 'sr" },
+        { "'67不羁", "'67buji 'bj" },
+        { "莽汉", "manghan mh" },
+        { "'65风流海盗", "'65fengliuhaidao 'flhd" },
+        { "'07猛牛", "'07mengniu 'mn" },
+        { "'19猛牛", "'19mengniu 'mn" },
+        { "'65奇诺", "'65qinuo 'qn" },
+        { "'59虚华", "'59xuhua 'xh" },
+        { "'72异类", "'72yilei 'yl" },
+        { "公路霸者", "gonglubazhe glbz" },
+        { "公路霸者ASP", "gonglubazheASP glbzA" },
+        { "公路霸者GT", "gonglubazheGT glbzG" },
+        { "'65公路霸者", "'65gonglubazhe 'glbz" },
+        { "铁腕地狱火", "tiewandiyuhuo twdyh" },
+        { "'69铁腕改装版", "'69tiewangaizhuangban 'twgzb" },
+        { "'50赫耳墨斯", "'50heermosi 'hems" },
+        { "'32赫斯勒", "'32hesilei 'hsl" },
+        { "'95刺刑官SZ", "'95cixingguanSZ 'cxgS" },
+        { "'80刺刑官", "'80cixingguan 'cxg" },
+        { "'77明日之星", "'77mingrizhixing 'mrzx" },
+        { "'77不死鸟", "'77businiao 'bsn" },
+        { "'72斗牛士", "'72douniushi 'dns" },
+        { "'82灭世暴徒", "'82mieshibaotu 'msbt" },
+        { "'56大满贯皮卡", "'56damanguanpika 'dmgpk" },
+        { "'68种马", "'68zhongma 'zm" },
+        { "'55史塔尼亚", "'55shitaniya 'stny" },
+        { "'72郁金", "'72yujin 'yj" },
+        { "'78郁金M-100", "'78yujinM-100 'yjM" },
+        { "'74瓦魔狮", "'74wamoshi 'wms" },
+        { "活力够ZX敞篷版", "huoligouZXchangpengban hlgZcpb" },
+        { "PMP 700", "PMP 700 P" },
+        { "速达", "suda sd" },
+        { "温莎敞篷版", "wenshachangpengban wscpb" },
+        { "APOC", "APOC A" },
+        { "'93大角星", "'93dajiaoxing 'djx" },
+        { "爱硕普GZ", "aishuopuGZ aspG" },
+        { "号角", "haojiao hj" },
+        { "'85皇霸天", "'85huangbatian 'hbt" },
+        { "'98超速", "'98chaosu 'cs" },
+        { "入侵者", "ruqinzhe rqz" },
+        { "'90套索", "'90taosuo 'ts" },
+        { "'20刺刑官", "'20cixingguan 'cxg" },
+        { "'83慕彻", "'83muche 'mc" },
+        { "'71乐园", "'71leyuan 'ly" },
+        { "初代", "chudai cd" },
+        { "'98史塔尼亚", "'98shitaniya 'stny" },
+        { "史塔尼亚G2", "shitaniyaG2 stnyG" },
+        { "'95迅走", "'95xunzou 'xz" },
+        { "威拉德", "weilade wld" },
+        { "'85林地", "'85lindi 'ld" },
+        { "蚜虫", "yachong yc" },
+        { "格蕾塔", "geleita glt" },
+        { "毫厘", "haoli hl" },
+        { "矮牛", "ainiu an" },
+        { "小淘", "xiaotao xt" },
+        { "维瓦尼特", "weiwanite wwnt" },
+        { "阿留申", "aliushen als" },
+        { "致远", "zhiyuan zy" },
+        { "宇航", "yuhang yh" },
+        { "行者", "xingzhe xz" },
+        { "行者ST-D", "xingzheST-D xzS" },
+        { "骑兵XL", "qibingXL qbX" },
+        { "剑鱼", "jianyu jy" },
+        { "迪布达", "dibuda dbd" },
+        { "农夫", "nongfu nf" },
+        { "农夫3600LX", "nongfu3600LX nf3" },
+        { "情欲猎手XT", "qingyulieshouXT qylsX" },
+        { "吉伯力", "jiboli jbl" },
+        { "追捕者XL", "zhuibuzheXL zbzX" },
+        { "炎魔", "yanmo ym" },
+        { "岚山", "lanshan ls" },
+        { "岚山XL", "lanshanXL lsX" },
+        { "'92爱国者", "'92aiguozhe 'agz" },
+        { "瑞巴GTS", "ruibaGTS rbG" },
+        { "速神", "sushen ss" },
+        { "奔牛", "benniu bn" },
+        { "XLS", "XLS X" },
+        { "'77匪徒", "'77feitu 'ft" },
+        { "'73沙丘征服者", "'73shaqiuzhengfuzhe 'sqzfz" },
+        { "爆轰", "baohong bh" },
+        { "街头烈焰", "jietoulieyan jtly" },
+        { "'82攀登者", "'82pandengzhe 'pdz" },
+        { "'67公路霸者巴吉版", "'67gonglubazhebajiban 'glbzbjb" },
+        { "DZY 200", "DZY 200 D" },
+        { "DZY 80", "DZY 80 D" },
+        { "'95恶人", "'95eren 'er" },
+        { "卡马乔", "kamaqiao kmq" },
+        { "马绍尔", "mashaoer mse" },
+        { "不法之徒", "bufazhitu bfzt" },
+        { "'86蓝彻", "'86lanche 'lc" },
+        { "'84叛逆男女", "'84panninannv 'pnnn" },
+        { "利雅塔", "liyata lyt" },
+        { "'70利雅塔", "'70liyata 'lyt" },
+        { "泽地爆冲", "zedibaochong zdbc" },
+        { "维鲁斯", "weilusi wls" },
+        { "拓荒者", "tuohuangzhe thz" },
+        { "野牛", "yeniu yn" },
+        { "野牛1800", "yeniu1800 yn1" },
+        { "野牛3800", "yeniu3800 yn3" },
+        { "'95野牛", "'95yeniu 'yn" },
+        { "'95野牛900", "'95yeniu900 'yn9" },
+        { "'84山猫XL", "'84shanmaoXL 'smX" },
+        { "卡拉卡拉四驱车", "kalakalasiquche klklsqc" },
+        { "争夺者", "zhengduozhe zdz" },
+        { "'55山猫500", "'55shanmao500 'sm5" },
+        { "'70劲牛", "'70jinniu 'jn" },
+        { "守护者TX2", "shouhuzheTX2 shzT" },
+        { "岚山皮卡", "lanshanpika lspk" },
+        { "追索者", "zhuisuozhe zsz" },
+        { "'70追索者", "'70zhuisuozhe 'zsz" },
+        { "大脚霸王XL", "dajiaobawangXL djbwX" },
+        { "大脚霸王XT", "dajiaobawangXT djbwX" },
+        { "'81瓦尔顿", "'81waerdun 'wed" },
+        { "'67约塞米蒂", "'67yuesaimidi 'ysmd" },
+        { "约塞米蒂1500", "yuesaimidi1500 ysmd1" },
+        { "厢村", "xiangcun xc" },
+        { "'98小驴", "'98xiaolv 'xl" },
+        { "'78安旅者", "'78anlvzhe 'alz" },
+        { "旅居", "lvju lj" },
+        { "澜波", "lanbo lb" },
+        { "劲速", "jinsu js" },
+        { "玉米饼餐车", "yumibingcanche ymbcc" },
+        { "'74游侠", "'74youxia 'yx" },
+        { "'79游侠XL", "'79youxiaXL 'yxX" },
+        { "阿尔维诺V1", "aerweinuoV1 aewnV" },
+        { "阿瓦鲁斯", "awalusi awls" },
+        { "500", "500 5" },
+        { "碳纤RS", "tanxianRS txR" },
+        { "'72高潮", "'72gaochao 'gc" },
+        { "双T", "shuangT sT" },
+        { "'72恩斗罗", "'72endouluo 'edl" },
+        { "爱时吉", "aishiji asj" },
+        { "FCR 1000", "FCR 1000 F" },
+        { "雷克卓", "leikezhuo lkz" },
+        { "曼切兹", "manqiezi mqz" },
+        { "夜刃", "yeren yr" },
+        { "光耀", "guangyao gy" },
+        { "脉动摩托", "maidongmotuo mdmt" },
+        { "桑切斯", "sangqiesi sqs" },
+        { "SFB 1000", "SFB 1000 S" },
+        { "君主107", "junzhu107 jz1" },
+        { "鞭尸者", "bianshizhe bsz" },
+        { "BMX", "BMX B" },
+        { "巡航者", "xunhangzhe xhz" },
+        { "破路", "polu pl" },
+        { "E帆", "Efan Ef" },
+        { "易骑得", "yiqide yqd" },
+        { "隆班单车", "longbandanche lbdc" },
+        { "宝玛速", "baomasu bms" },
+        { "先驱者", "xianquzhe xqz" },
+        { "气动自行车", "qidongzixingche qdzxc" },
+        { "轮椅", "lunyi ly" },
+        { "风鳄", "fenge fe" },
+        { "湛蓝", "zhanlan zl" },
+        { "潜浪", "qianlang ql" },
+        { "惊涛", "jingtao jt" },
+        { "苦恶鸟", "kueniao ken" },
+        { "白垩", "baie be" },
+        { "狄普娜", "dipuna dpn" },
+        { "小艇", "xiaoting xt" },
+        { "平板船", "pingbanchuan pbc" },
+        { "好运", "haoyun hy" },
+        { "85赫名", "85heming 8hm" },
+        { "充气火烈鸟", "chongqihuolieniao cqhln" },
+        { "充气坐圈", "chongqizuoquan cqzq" },
+        { "极速快艇", "jisukuaiting jskt" },
+        { "皮划艇", "pihuating pht" },
+        { "L35P", "L35P L" },
+        { "水上侯爵", "shuishanghoujue sshj" },
+        { "内帕", "neipa np" },
+        { "浮桥船", "fuqiaochuan fqc" },
+        { "罗德", "luode ld" },
+        { "水上出租", "shuishangchuzu sscz" },
+        { "海上魔女", "haishangmonv hsmn" },
+        { "小海鲨", "xiaohaisha xhs" },
+        { "赛德娜", "saidena sdn" },
+        { "珍水", "zhenshui zs" },
+        { "L20S", "L20S L" },
+        { "700 GT", "700 GT 7" },
+        { "思快乐快艇", "sikuailekuaiting sklkt" },
+        { "托兰", "tuolan tl" },
+        { "巡游", "xunyou xy" },
+        { "水中灵", "shuizhongling szl" },
+        { "歼灭者", "jianmiezhe jmz" },
+        { "秃鹰直升机", "tuyingzhishengji tyzsj" },
+        { "运兵直升机", "yunbingzhishengji ybzsj" },
+        { "小蛮牛", "xiaomanniu xmn" },
+        { "海雀", "haique hq" },
+        { "超级沃利托", "chaojiwolituo cjwlt" },
+        { "斯威夫特", "siweifute swft" },
+        { "弗拉图斯", "fulatusi flts" },
+        { "流光216-C", "liuguang216-C lg2" },
+        { "飞骡", "feiluo fl" },
+        { "嘟嘟鸟", "duduniao ddn" },
+        { "洒药机", "sayaoji syj" },
+        { "300-H", "300-H 3" },
+        { "020", "020 0" },
+        { "015A", "015A 0" },
+        { "野鸭", "yeya yy" },
+        { "天行巨兽", "tianxingjushou txjs" },
+        { "灵气", "lingqi lq" },
+        { "夏玛尔", "xiamaer xme" },
+        { "救护车", "jiuhuche jhc" },
+        { "海卫", "haiwei hw" },
+        { "泵浦消防车", "bengpuxiaofangche bpxfc" },
+        { "警用小蛮牛", "jingyongxiaomanniu jyxmn" },
+        { "警用防暴车", "jingyongfangbaoche jyfbc" },
+        { "装甲运兵车", "zhuangjiayunbingche zjybc" },
+        { "劲旅", "jinglv jl" },
+        { "P-996天煞", "P-996tiansha Pts" },
+        { "犀牛坦克", "xiniutanke xntk" },
+        { "里奇威", "liqiwei lqw" },
+        { "女武神", "nvwushen nws" },
+        { "'97班森", "'97bansen 'bs" },
+        { "倾卸车", "qingxieche qxc" },
+        { "搬运者", "banyunzhe byz" },
+        { "MB2-10", "MB2-10 M" },
+        { "猛骡", "mengluo ml" },
+        { "车辆运送车", "cheliangyunsongche clysc" },
+        { "'81魅影改装版", "'81meiyinggaizhuangban 'mygzb" },
+        { "'99拦截者", "'99lanjiezhe 'ljz" },
+        { "推土车", "tuituche ttc" },
+        { "起重机", "qizhongji qzj" },
+        { "B3000挖掘机", "B3000wajueji Bwjj" },
+        { "矿石搬运车", "kuangshibanyunche ksbyc" },
+        { "叉它", "chata ct" },
+        { "砂通天", "shatongtian stt" },
+        { "TH42伸缩臂叉车", "TH42shensuobichache Tssbcc" },
+        { "D7700", "D7700 D" },
+        { "机场巴士", "jichangbashi jcbs" },
+        { "巴士", "bashi bs" },
+        { "白狗巴士", "baigoubashi bgbs" },
+        { "租赁巴士", "zulinbashi zlbs" },
+        { "驳乐", "bole bl" },
+        { "行李拖车", "xinglituoche xltc" },
+        { "高尔夫球车", "gaoerfuqiuche gefqc" },
+        { "'82高尔夫球车", "'82gaoerfuqiuche 'gefqc" },
+        { "犁沟TC 2350", "ligouTC 2350 lgT" },
+        { "'32高小夫", "'32gaoxiaofu 'gxf" },
+        { "施肥人", "shifeiren sfr" },
+        { "机场牵引车", "jichangqianyinche jcqyc" },
+        { "喷洒机", "pensaji psj" },
+        { "撒播机", "saboji sbj" },
+        { "'80洋基", "'80yangji 'yj" },
+        { "'99农耕机", "'99nonggengji 'ngj" },
+        { "草捆拖车", "caokuntuoche cktc" },
+        { "货运拖车", "huoyuntuoche hytc" },
+        { "谷物拖车", "guwutuoche gwtc" },
+        { "小型拖车", "xiaoxingtuoche xxtc" },
+        { "广告拖车", "guanggaotuoche ggtc" },
+        { "船用拖车", "chuanyongtuoche cytc" },
+        { "挂车", "guache gc" },
+        { "鹅颈拖车", "ejingtuoche ejtc" },
+        { "拖车", "tuoche tc" },
+        { "怀曼拖车", "huaimantuoche hmtc" },
+        { "货运列车", "huoyunlieche hylc" },
+        { "货运车皮", "huoyunchepi hycp" },
+        { "货运集装箱", "huoyunjizhuangxiang hyjzx" },
+        { "轻轨运骡", "qingguiyunluo qgyl" },
+        { "轻轨列车", "qingguilieche qglc" },
+        { "TR5000", "TR5000 T" },
+        { "AML 205", "AML 205 A" },
+        { "AML C2", "AML C2 A" },
+        { "巴士（损坏版）", "bashi（sunhuaiban） bs（shb）" },
+        { "巴士（碎片版）", "bashi（suipianban） bs（spb）" },
+        { "救护车 · 1", "jiuhuche · 1 jhc " },
+        { "救护车 · 2", "jiuhuche · 2 jhc " },
+        { "救护车 · 3", "jiuhuche · 3 jhc " },
+        { "救护车 · 4", "jiuhuche · 4 jhc " },
+        { "救护车 · 5", "jiuhuche · 5 jhc " },
+        { "救护车 · 6", "jiuhuche · 6 jhc " },
+        { "救护车（另一款）", "jiuhuche（lingyikuan） jhc（lyk）" },
+        { "警用装甲运兵车", "jingyongzhuangjiayunbingche jyzjybc" },
+        { "警用野牛1800 · 1", "jingyongyeniu1800 · 1 jyyn1" },
+        { "警用野牛1800 · 2", "jingyongyeniu1800 · 2 jyyn1" },
+        { "警用爆轰", "jingyongbaohong jybh" },
+        { "警用劲旅", "jingyongjinlv jyjl" },
+        { "警用'07猛牛（2007年款）", "jingyong'07mengniu（2007niankuan） jy'mn（nk）" },
+        { "警用'19猛牛 · 1", "jingyong'19mengniu · 1 jy'mn " },
+        { "警用'19猛牛 · 2", "jingyong'19mengniu · 2 jy'mn " },
+        { "警用'19猛牛 · 3", "jingyong'19mengniu · 3 jy'mn " },
+        { "警用秃鹰直升机 · 1", "jingyongtuyingzhishengji · 1 jytyzsj " },
+        { "警用秃鹰直升机 · 2", "jingyongtuyingzhishengji · 2 jytyzsj " },
+        { "警用秃鹰直升机 · 3", "jingyongtuyingzhishengji · 3 jytyzsj " },
+        { "警用秃鹰直升机 · 4", "jingyongtuyingzhishengji · 4 jytyzsj " },
+        { "警用秃鹰直升机 · 5", "jingyongtuyingzhishengji · 5 jytyzsj " },
+        { "警用海卫 · 1", "jingyonghaiwei · 1 jyhw " },
+        { "警用海卫 · 2", "jingyonghaiwei · 2 jyhw " },
+        { "警用海卫 · 3", "jingyonghaiwei · 3 jyhw " },
+        { "警用海卫 · 4", "jingyonghaiwei · 4 jyhw " },
+        { "警用艳妇D10", "jingyongyanfuD10 jyyfD" },
+        { "警用小艇", "jingyongxiaoting jyxt" },
+        { "警用铁腕地狱火 · 1", "jingyongtiewandiyuhuo · 1 jytwdyh " },
+        { "警用铁腕地狱火 · 2", "jingyongtiewandiyuhuo · 2 jytwdyh " },
+        { "警用农夫", "jingyongnongfu jynf" },
+        { "海岸警卫队农夫3600LX", "haianjingweiduinongfu3600LX hajwdnf3" },
+        { "警用追捕者XL", "jingyongzhuibuzheXL jyzbzX" },
+        { "警用矮牛 · 1", "jingyongainiu · 1 jyan " },
+        { "警用矮牛 · 2", "jingyongainiu · 2 jyan " },
+        { "警用矮牛 · 3", "jingyongainiu · 3 jyan " },
+        { "警用矮牛 · 4", "jingyongainiu · 4 jyan " },
+        { "警用矮牛 · 5", "jingyongainiu · 5 jyan " },
+        { "警用矮牛 · 6", "jingyongainiu · 6 jyan " },
+        { "警用L35P", "jingyongL35P jyL" },
+        { "警用岚山", "jingyonglanshan jyls" },
+        { "警用小蛮牛 · 1", "jingyongxiaomanniu · 1 jyxmn " },
+        { "警用小蛮牛 · 2", "jingyongxiaomanniu · 2 jyxmn " },
+        { "警用小蛮牛 · 3", "jingyongxiaomanniu · 3 jyxmn " },
+        { "警用小蛮牛 · 4", "jingyongxiaomanniu · 4 jyxmn " },
+        { "警用小蛮牛 · 5", "jingyongxiaomanniu · 5 jyxmn " },
+        { "警用小蛮牛 · 6", "jingyongxiaomanniu · 6 jyxmn " },
+        { "警用小蛮牛 · 7", "jingyongxiaomanniu · 7 jyxmn " },
+        { "警用小蛮牛 · 8", "jingyongxiaomanniu · 8 jyxmn " },
+        { "警用小蛮牛 · 9", "jingyongxiaomanniu · 9 jyxmn " },
+        { "警用小蛮牛 · 10", "jingyongxiaomanniu · 10 jyxmn " },
+        { "警用罗德", "jingyongluode jyld" },
+        { "警用防暴车 · 1", "jingyongfangbaoche · 1 jyfbc " },
+        { "警用防暴车 · 2", "jingyongfangbaoche · 2 jyfbc " },
+        { "警用防暴车 · 3", "jingyongfangbaoche · 3 jyfbc " },
+        { "警用防暴车（标准套件） · 1", "jingyongfangbaoche（biaozhuntaojian） · 1 jyfbc（bztj）" },
+        { "警用防暴车（标准套件） · 2", "jingyongfangbaoche（biaozhuntaojian） · 2 jyfbc（bztj）" },
+        { "警用史塔尼亚G2 · 1", "jingyongshitaniyaG2 · 1 jystnyG" },
+        { "警用史塔尼亚G2 · 2", "jingyongshitaniyaG2 · 2 jystnyG" },
+        { "警用史塔尼亚G2 · 3", "jingyongshitaniyaG2 · 3 jystnyG" },
+        { "警用史塔尼亚G2 · 4", "jingyongshitaniyaG2 · 4 jystnyG" },
+        { "警用风暴", "jingyongfengbao jyfb" },
+        { "警用维鲁斯", "jingyongweilusi jywls" },
+        { "军用'92爱国者 · 1", "junyong'92aiguozhe · 1 jy'agz " },
+        { "军用'92爱国者 · 2", "junyong'92aiguozhe · 2 jy'agz " },
+        { "军用'92爱国者 · 3", "junyong'92aiguozhe · 3 jy'agz " },
+        { "军用'92爱国者 · 4", "junyong'92aiguozhe · 4 jy'agz " },
+        { "巴士（另一款）", "bashi（lingyikuan） bs（lyk）" },
+        { "旅居出租车", "lvjuchuzuche ljczc" },
+        { "车辆运送车（另一款）", "cheliangyunsongche（lingyikuan） clysc（lyk）" },
+        { "史塔尼亚G2出租车 · 1", "shitaniyaG2chuzuche · 1 stnyGczc " },
+        { "史塔尼亚G2出租车 · 2", "shitaniyaG2chuzuche · 2 stnyGczc " },
+        { "史塔尼亚G2出租车 · 3", "shitaniyaG2chuzuche · 3 stnyGczc " },
+        { "救生维鲁斯", "jiushengweilusi jswls" },
+        { "公爵1922", "gongjue1922 gj1" },
+        { "美景卡林加.50", "meijingkalinjia.50 mjklj." },
+        { "吉拉迪ES18", "jiladiES18 jldE" },
+        { "吉拉迪ES9", "jiladiES9 jldE" },
+        { "克洛泽K17", "keluozeK17 klzK" },
+        { "克洛泽K17 MCD", "keluozeK17 MCD klzK" },
+        { "施拉姆DRX", "shilamuDRX slmD" },
+        { "天蝎座尼珀.38", "tianxiezuonipo.38 txznp." },
+        { "公爵野马.357", "gongjueyema.357 gjym." },
+        { "霍克与立德.38", "huokeyulide.38 hkyld." },
+        { "霍克与立德摩根", "huokeyulidemogen hkyldmg" },
+        { "天蝎座阿库鲁斯", "tianxiezuoakulusi txzakls" },
+        { "沃瑟姆WCR1", "wosemuWCR1 wsmW" },
+        { "AdB PD-90", "AdB PD-90 A" },
+        { "BZI瓦特拉", "BZIwatela Bwtl" },
+        { "迪弗科技DSG", "difukejiDSG dfkjD" },
+        { "施拉姆DW-9", "shilamuDW-9 slmD" },
+        { "冯·伏厄VF5", "feng·fueVF5 f·feV" },
+        { "冯·伏厄VF5C", "feng·fueVF5C f·feV" },
+        { "沃瑟姆W-10", "wosemuW-10 wsmW" },
+        { "掌武9型", "zhangwu9xing zw9x" },
+        { "福穹金雀花425", "fuqiongjinquehua425 fqjqh4" },
+        { "福穹莫兰德850", "fuqiongmolande850 fqmld8" },
+        { "吉拉迪AZ1200", "jiladiAZ1200 jldA" },
+        { "吉拉迪超级400", "jiladichaoji400 jldcj4" },
+        { "吉拉迪维罗", "jiladiweiluo jldwl" },
+        { "古德温爆射管12", "gudewenbaosheguan12 gdwbsg1" },
+        { "科兹洛夫KVGA-12", "keziluofuKVGA-12 kzlfK" },
+        { "梅森与基恩远射", "meisenyujienyuanshe msyjeys" },
+        { "梅森与基恩短管", "meisenyujienduanguan msyjedg" },
+        { "舒兹伯利漂泊者", "shuzibolipiaobozhe szblpbz" },
+        { "舒兹伯利流浪汉", "shuziboliliulanghan szblllh" },
+        { "AdB FRA", "AdB FRA A" },
+        { "公爵556", "gongjue556 gj5" },
+        { "希林格异教徒", "xilingeyijiaotu xlgyjt" },
+        { "科兹洛夫雌鹿", "keziluofucilu kzlfcl" },
+        { "科兹洛夫KZ-59", "keziluofuKZ-59 kzlfK" },
+        { "冯·伏厄VF-G1", "feng·fueVF-G1 f·feV" },
+        { "霍克与立德调停者", "huokeyulidetiaotingzhe hkyldttz" },
+        { "希林格M306", "xilingeM306 xlgM" },
+        { "希林格M306 TMR", "xilingeM306 TMR xlgM" },
+        { "沃瑟姆W-14", "wosemuW-14 wsmW" },
+        { "沃瑟姆W-22", "wosemuW-22 wsmW" },
+        { "美景FF-50", "meijingFF-50 mjF" },
+        { "美景FF-SR", "meijingFF-SR mjF" },
+        { "福穹莱尔德350", "fuqionglaierde350 fqled3" },
+        { "舒兹伯利SM-69", "shuziboliSM-69 szblS" },
+        { "舒兹伯利SMS-01", "shuziboliSMS-01 szblS" },
+        { "AdB M350", "AdB M350 A" },
+        { "古德温LMG 6", "gudewenLMG 6 gdwL" },
+        { "阿拉斯蛮牛头", "alasimanniutou alsmnt" },
+        { "迪弗科技GLR40", "difukejiGLR40 dfkjG" },
+        { "豪纳斯H-AT", "haonasiH-AT hnsH" },
+        { "希林格爆破者", "xilingebaopozhe xlgbpz" },
+        { "阿拉斯闪光", "alasishanguang alssg" },
+        { "闪光手榴弹", "shanguangshouliudan sgsld" },
+        { "破片手榴弹", "popianshouliudan ppsld" },
+        { "汽油弹", "qiyoudan qyd" },
+        { "黏弹", "niandan nd" },
+        { "铝棒", "lvbang lb" },
+        { "棒球棒", "bangqiubang bqb" },
+        { "警棍", "jinggun jg" },
+        { "铜质指虎", "tongzhizhihu tzzh" },
+        { "野外生存刀", "yewaishengcundao ywscd" },
+        { "厨师刀", "chushidao csd" },
+        { "羊角锤", "yangjiaochui yjc" },
+        { "剁刀", "duodao dd" },
+        { "石工锤", "shigongchui sgc" },
+        { "战斗小刀", "zhandouxiaodao zdxd" },
+        { "撬棍", "qiaogun qg" },
+        { "潜水刀", "qianshuidao qsd" },
+        { "日常小刀", "richangxiaodao rcxd" },
+        { "片鱼刀", "pianyudao pyd" },
+        { "猎刀", "liedao ld" },
+        { "开山刀", "kaishandao ksd" },
+        { "木槌", "muchui mc" },
+        { "管子", "guanzi gz" },
+        { "管钳扳手", "guanqianbanshou gqbs" },
+        { "台球杆", "taiqiugan tqg" },
+        { "铁锹", "tieqiao tq" },
+        { "大锤", "dachui dc" },
+        { "铲子", "chanzi cz" },
+        { "生存刀", "shengcundao scd" },
+        { "弹簧刀", "tanhuangdao thd" },
+        { "扭矩扳手", "niujubanshou njbs" },
+        { "蔬菜刀", "shucaidao scd" },
+        { "扳手", "banshou bs" },
+        { "双筒望远镜", "shuangtongwangyuanjing stwyj" },
+        { "相机", "xiangji xj" },
+        { "鱼竿", "yugan yg" },
+        { "手电筒", "shoudiantong sdt" },
+        { "油桶", "youtong yt" },
+        { "金属探测器", "jinshutanceqi jstcq" },
+        { "篮球", "lanqiu lq" },
+        { "高尔夫球杆", "gaoerfuqiugan gefqg" },
+        { "复活节彩蛋", "fuhuojiecaidan fhjcd" },
+        { "橄榄球", "ganlanqiu glq" },
+        { "迷你橄榄球", "miniganlanqiu mnglq" },
+        { "网球拍", "wangqiupai wqp" },
+        { "排球", "paiqiu pq" },
+        { "哇咿飞盘", "wayifeipan wyfp" },
+        { "线圈电击枪", "xianquandianjiqiang xqdjq" },
+        { "超级跑车", "chaojipaoche cjpc" },
+        { "跑车", "paoche pc" },
+        { "经典跑车", "jingdianpaoche jdpc" },
+        { "肌肉车", "jirouche jrc" },
+        { "双门轿跑", "shuangmenjiaopao smjp" },
+        { "轿车", "jiaoche jc" },
+        { "紧凑型车", "jincouxingche jcxc" },
+        { "运动型多用途车", "yundongxingduoyongtuche ydxdytc" },
+        { "越野车", "yueyeche yyc" },
+        { "皮卡与卡车", "pikayukache pkykc" },
+        { "厢式车", "xiangshiche xsc" },
+        { "摩托车", "motuoche mtc" },
+        { "自行车与代步车", "zixingcheyudaibuche zxcydbc" },
+        { "船艇", "chuanting ct" },
+        { "直升机", "zhishengji zsj" },
+        { "飞机", "feiji fj" },
+        { "警用与应急", "jingyongyuyingji jyyyj" },
+        { "军用载具", "junyongzaiju jyzj" },
+        { "商用载具", "shangyongzaiju syzj" },
+        { "工业载具", "gongyezaiju gyzj" },
+        { "公交与服务车", "gongjiaoyufuwuche gjyfwc" },
+        { "工具车", "gongjuche gjc" },
+        { "列车", "lieche lc" },
+        { "损坏版本", "sunhuaibanben shbb" },
+        { "手枪", "shouqiang sq" },
+        { "左轮手枪", "zuolunshouqiang zlsq" },
+        { "冲锋枪", "chongfengqiang cfq" },
+        { "霰弹枪", "xiandanqiang xdq" },
+        { "突击与战术步枪", "tujiyuzhanshubuqiang tjyzsbq" },
+        { "狙击步枪", "jujibuqiang jjbq" },
+        { "重型武器与发射器", "zhongxingwuqiyufasheqi zxwqyfsq" },
+        { "爆炸物", "baozhawu bzw" },
+        { "近战武器", "jinzhanwuqi jzwq" },
+        { "工具与运动器材", "gongjuyuyundongqicai gjyydqc" },
+    };
+    static const auto pinyin = []() {
+        std::unordered_map<std::string_view, std::string_view> m;
+        m.reserve(std::size(kPinyinEntries) * 2u);
+        for (const auto& e : kPinyinEntries) {
+            m.emplace(e.zh, e.pinyin);
+        }
+        return m;
+    }();
+    const bool ped_ids = (page.id == "model_all" || page.id.starts_with("model_cat_") ||
+                          page.id == "bg_spawn_all" || page.id.starts_with("bg_spawn_cat_")) &&
+                         i18n.language() == "zh-CN";
+    const bool poi = (page.id == "tp_poi_all" || page.id.starts_with("poi_cat_")) &&
+                     i18n.language() == "zh-CN";
+    const bool scenes = (page.id == "self_scen_all" || page.id.starts_with("scen_cat_")) &&
+                        i18n.language() == "zh-CN";
+    const bool wardrobe_labels = (page.id == "wardrobe_all" || page.id.starts_with("wardrobe_cat_")) &&
+                                 i18n.language() == "zh-CN";
+    const bool prop_labels = (page.id == "obj_all" || page.id == "obj_pictures" ||
+                              page.id.starts_with("obj_group_")) &&
+                             i18n.language() == "zh-CN";
     for (auto& row : page.rows) {
         if (!row.label.empty()) {
+            const auto original = row.label;
             row.label = i18n.translate(row.label);
+            if (ped_ids && original == row.label && original.find('_') != std::string::npos)
+                row.label = i18n.translate("ped.label." + original);
+            if (poi && original == row.label)
+                row.label = i18n.translate("poi.label." + original);
+            if (scenes && original == row.label && row.right_text == "PLAY")
+                row.label = i18n.translate("scene.label." + original);
+            if (wardrobe_labels && original == row.label && row.on_secondary && !original.starts_with("Item 0x") && !original.starts_with("Outfit 0x")) {
+                const auto translated = i18n.translate("wardrobe.label." + original);
+                if (translated != original) row.label = translated;
+            }
+            if (prop_labels && row.kind == RowKind::Action && original == row.label) {
+                std::string translated;
+                if (const auto slash = row.id.rfind('/'); slash != std::string::npos && slash + 1u < row.id.size()) {
+                    const std::string model_key = "prop.model." + row.id.substr(slash + 1u);
+                    // Scoped lookup: an unresolved key that only had its embedded
+                    // model id expanded must not count as a translation.
+                    std::string by_model;
+                    if (i18n.translate_scoped(model_key, by_model)) {
+                        translated = std::move(by_model);
+                    }
+                }
+                if (translated.empty()) {
+                    const std::string label_key = "prop.label." + original;
+                    const auto by_label = i18n.translate(label_key);
+                    if (by_label != label_key) {
+                        translated = by_label;
+                    }
+                }
+                if (!translated.empty() && translated != original) {
+                    row.label = std::move(translated);
+                }
+            }
+            if (original != row.label) {
+                row.search_aliases = original;
+                // Full label first (entries such as "救护车 · 1" own their aliases), then
+                // the name without its variant, then without a trailing " · model_id".
+                const std::string_view full(row.label);
+                const auto no_variant = full.substr(0, full.rfind(" ("));
+                std::string_view no_model_id{};
+                constexpr std::string_view kDotSep = " · ";
+                if (const auto dot = no_variant.rfind(kDotSep); dot != std::string_view::npos) {
+                    const auto suffix = no_variant.substr(dot + kDotSep.size());
+                    if (!suffix.empty() &&
+                        suffix.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+                            std::string_view::npos) {
+                        no_model_id = no_variant.substr(0, dot);
+                    }
+                }
+                for (const auto candidate : {full, no_variant, no_model_id}) {
+                    if (candidate.empty()) continue;
+                    if (const auto it = pinyin.find(candidate); it != pinyin.end()) {
+                        row.search_aliases += " ";
+                        row.search_aliases += it->second;
+                        break;
+                    }
+                }
+            }
         }
         if (!row.description.empty()) {
             row.description = i18n.translate(row.description);
@@ -468,6 +1076,8 @@ void localize_menu_page(MenuPage& page, const MenuI18n& i18n) {
         }
     }
 }
+
+namespace {
 
 std::string compact_crumb_label(const std::string& menu_id, const std::string& subtitle) {
     if (menu_id == "main") {
@@ -717,7 +1327,7 @@ void draw_speedometer(ImDrawList* dl, float screen_w, float screen_h,
 
     char speed_buf[16]{};
     std::snprintf(speed_buf, sizeof(speed_buf), "%d", speed_int);
-    const char* unit = hud.use_mph ? "MPH" : "KM/H";
+    const auto unit = global_menu_i18n().translate(hud.use_mph ? "MPH" : "KM/H");
 
     const float num_size = std::clamp(44.0f * scale, 31.0f, 54.0f);
     const float unit_size = std::clamp(14.5f * scale, 11.5f, 19.0f);
@@ -725,7 +1335,7 @@ void draw_speedometer(ImDrawList* dl, float screen_w, float screen_h,
     const float pad_x = snap_px(14.0f * scale);
 
     const ImVec2 num_sz = bold_font->CalcTextSizeA(num_size, FLT_MAX, 0.0f, speed_buf);
-    const ImVec2 unit_sz = bold_font->CalcTextSizeA(unit_size, FLT_MAX, 0.0f, unit);
+    const ImVec2 unit_sz = measure_utf8_text(bold_font, unit_size, unit.c_str(), 0.0f, fb);
 
     const float num_y = snap_px(y0 + (has_rpm ? 14.0f : 7.0f) * scale);
     const float baseline_y = snap_px(num_y + num_sz.y);
@@ -766,7 +1376,7 @@ void draw_speedometer(ImDrawList* dl, float screen_w, float screen_h,
     // Subtle drop shadow under digits
     dl->AddText(bold_font, num_size, ImVec2(num_x + 1.0f, num_y + 1.0f), IM_COL32(0, 0, 0, 145), speed_buf);
     dl->AddText(bold_font, num_size, ImVec2(num_x, num_y), IM_COL32(246, 249, 255, 255), speed_buf);
-    dl->AddText(bold_font, unit_size, ImVec2(unit_x, unit_y), pal.accent, unit);
+    draw_utf8_text(dl, bold_font, unit_size, ImVec2(unit_x, unit_y), pal.accent, unit.c_str(), 0.0f, fb);
 
     // Sleek speed bar + optional tachometer RPM line directly underneath
     const float bar_h = std::max(4.0f, snap_px(4.5f * scale));
@@ -812,7 +1422,8 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
                         bool menu_open, float menu_x, float menu_y, float menu_w,
                         const ThemePalette& pal,
                         float ui_scale = 1.0f,
-                        float bg_opacity = kMenuOpacityDefault) {
+                        float bg_opacity = kMenuOpacityDefault,
+                        const FallbackGlyphProvider* fb = nullptr) {
     const float panel_alpha = sanitize_menu_opacity(bg_opacity);
     const float base_scale = std::clamp(screen_h / 1080.0f, 0.72f, 1.35f);
     const float scale = std::clamp(base_scale * sanitize_ui_scale(ui_scale), 0.65f, 1.90f);
@@ -859,32 +1470,36 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     const bool has_protag = !hud.protagonist_name.empty();
     std::string protag_text;
     if (has_protag) {
-        protag_text = to_upper_ascii(hud.protagonist_name.substr(0, 16u));
+        protag_text = global_menu_i18n().translate(to_upper_ascii(hud.protagonist_name));
     }
 
-    const bool has_zone = !hud.zone_name.empty();
+    bool has_zone = !hud.zone_name.empty();
     std::string zone_text;
     if (has_zone) {
-        zone_text = hud.zone_name.substr(0, 18u);
+        zone_text = global_menu_i18n().translate(hud.zone_name);
     }
 
+    const auto area_label = global_menu_i18n().translate("AREA");
+    const auto heading_label = global_menu_i18n().translate("HDG");
+    const auto clock_label = global_menu_i18n().translate("TIME");
+    const auto mode_pill_label = global_menu_i18n().translate(hud.freecam_active ? "FREECAM" : "NOCLIP");
+
     const ImVec2 protag_lbl_sz = has_protag
-        ? bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, protag_text.c_str())
+        ? measure_utf8_text(bold_font, label_sz, protag_text.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
-    const ImVec2 zone_lbl_sz = has_zone
-        ? bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "AREA")
+    ImVec2 zone_lbl_sz = has_zone
+        ? measure_utf8_text(bold_font, label_sz, area_label.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
-    const ImVec2 zone_val_sz = has_zone
-        ? body_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, zone_text.c_str())
+    ImVec2 zone_val_sz = has_zone
+        ? measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb)
         : ImVec2(0.0f, 0.0f);
     const ImVec2 xyz_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "XYZ");
     const ImVec2 xyz_val_sz = body_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, coords_buf);
-    const ImVec2 hdg_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "HDG");
+    const ImVec2 hdg_lbl_sz = measure_utf8_text(bold_font, label_sz, heading_label.c_str(), 0.0f, fb);
     const ImVec2 hdg_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, compass_buf);
-    const ImVec2 clk_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "TIME");
+    const ImVec2 clk_lbl_sz = measure_utf8_text(bold_font, label_sz, clock_label.c_str(), 0.0f, fb);
     const ImVec2 clk_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, clock_buf);
-    const char* mode_pill_label = hud.freecam_active ? "FREECAM" : "NOCLIP";
-    const ImVec2 nc_lbl_sz  = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, mode_pill_label);
+    const ImVec2 nc_lbl_sz  = measure_utf8_text(bold_font, label_sz, mode_pill_label.c_str(), 0.0f, fb);
     const ImVec2 fps_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "FPS");
     const ImVec2 fps_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, fps_buf);
 
@@ -898,13 +1513,44 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     const float inner_gap = snap_px(5.0f * scale);
 
     const float seg0_w = has_protag ? (protag_pill_w + seg_gap * 2.0f) : 0.0f;
-    const float seg_zone_w = has_zone ? (zone_lbl_sz.x + inner_gap + zone_val_sz.x + seg_gap * 2.0f) : 0.0f;
     const float seg1_w = xyz_lbl_sz.x + inner_gap + xyz_val_sz.x;
     const float seg_hdg_w = hdg_lbl_sz.x + inner_gap + hdg_val_sz.x;
     const float seg2_w = clk_lbl_sz.x + inner_gap + clk_val_sz.x;
     const float seg3_w = stars_w;
     const float seg4_w = nc_pill_w;
     const float seg5_w = fps_lbl_sz.x + inner_gap + fps_val_sz.x;
+
+    // Reserve room for the fixed readings, then fit the (possibly very wide)
+    // translated area name into what is left. Fit by rendered width and trim
+    // whole UTF-8 code points so CJK text is never cut mid-character.
+    if (has_zone) {
+        const float fixed_w = pad_x * 2.0f + seg0_w + seg1_w + seg_hdg_w + seg2_w + seg3_w + seg4_w + seg5_w +
+                              seg_gap * 10.0f + zone_lbl_sz.x + inner_gap + seg_gap * 2.0f;
+        const float zone_max_w = (screen_w - margin_x * 2.0f) - fixed_w;
+        if (zone_val_sz.x > zone_max_w) {
+            const std::string ellipsis = "...";
+            const float ellipsis_w = measure_utf8_text(body_font, val_sz, ellipsis.c_str(), 0.0f, fb).x;
+            while (!zone_text.empty()) {
+                zone_text.pop_back();
+                while (!zone_text.empty() && (static_cast<unsigned char>(zone_text.back()) & 0xC0u) == 0x80u) {
+                    zone_text.pop_back();
+                }
+                if (zone_text.empty()) break;
+                if (measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb).x + ellipsis_w <= zone_max_w) {
+                    zone_text += ellipsis;
+                    break;
+                }
+            }
+            if (zone_text.empty()) {
+                has_zone = false;
+                zone_lbl_sz = ImVec2(0.0f, 0.0f);
+                zone_val_sz = ImVec2(0.0f, 0.0f);
+            } else {
+                zone_val_sz = measure_utf8_text(body_font, val_sz, zone_text.c_str(), 0.0f, fb);
+            }
+        }
+    }
+    const float seg_zone_w = has_zone ? (zone_lbl_sz.x + inner_gap + zone_val_sz.x + seg_gap * 2.0f) : 0.0f;
 
     const float total_w = snap_px(
         pad_x * 2.0f + seg0_w + seg_zone_w + seg1_w + seg_hdg_w + seg2_w + seg3_w + seg4_w + seg5_w + seg_gap * 10.0f);
@@ -954,21 +1600,21 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
                           scale_alpha(pal.accent, 0.22f), 3.0f);
         dl->AddRect(ImVec2(snap_px(cx), p_y0), ImVec2(snap_px(cx + protag_pill_w), p_y1),
                     scale_alpha(pal.accent, 0.90f), 3.0f, ImDrawFlags_None, 1.0f);
-        dl->AddText(bold_font, label_sz,
-                    ImVec2(snap_px(cx + (protag_pill_w - protag_lbl_sz.x) * 0.5f),
-                           snap_px(p_y0 + (pill_h - protag_lbl_sz.y) * 0.5f)),
-                    pal.accent, protag_text.c_str());
+        draw_utf8_text(dl, bold_font, label_sz,
+                       ImVec2(snap_px(cx + (protag_pill_w - protag_lbl_sz.x) * 0.5f),
+                              snap_px(p_y0 + (pill_h - protag_lbl_sz.y) * 0.5f)),
+                       pal.accent, protag_text.c_str(), 0.0f, fb);
         cx += protag_pill_w;
         draw_divider();
     }
 
     // 0b. Optional Live Leonida Zone / Area Name
     if (has_zone) {
-        dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - zone_lbl_sz.y * 0.5f)),
-                    IM_COL32(148, 163, 184, 205), "AREA");
+        draw_utf8_text(dl, bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - zone_lbl_sz.y * 0.5f)),
+                       IM_COL32(148, 163, 184, 205), area_label.c_str(), 0.0f, fb);
         cx += zone_lbl_sz.x + inner_gap;
-        dl->AddText(body_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - zone_val_sz.y * 0.5f)),
-                    IM_COL32(236, 242, 250, 248), zone_text.c_str());
+        draw_utf8_text(dl, body_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - zone_val_sz.y * 0.5f)),
+                       IM_COL32(236, 242, 250, 248), zone_text.c_str(), 0.0f, fb);
         cx += zone_val_sz.x;
         draw_divider();
     }
@@ -983,8 +1629,8 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     draw_divider();
 
     // 1b. 8-Point Compass Cardinal + Heading Degrees
-    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - hdg_lbl_sz.y * 0.5f)),
-                IM_COL32(148, 163, 184, 205), "HDG");
+    draw_utf8_text(dl, bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - hdg_lbl_sz.y * 0.5f)),
+                   IM_COL32(148, 163, 184, 205), heading_label.c_str(), 0.0f, fb);
     cx += hdg_lbl_sz.x + inner_gap;
     dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - hdg_val_sz.y * 0.5f)),
                 pal.accent, compass_buf);
@@ -993,8 +1639,8 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     draw_divider();
 
     // 2. In-Game Clock
-    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - clk_lbl_sz.y * 0.5f)),
-                IM_COL32(148, 163, 184, 205), "TIME");
+    draw_utf8_text(dl, bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - clk_lbl_sz.y * 0.5f)),
+                   IM_COL32(148, 163, 184, 205), clock_label.c_str(), 0.0f, fb);
     cx += clk_lbl_sz.x + inner_gap;
     dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - clk_val_sz.y * 0.5f)),
                 IM_COL32(242, 246, 252, 250), clock_buf);
@@ -1024,10 +1670,10 @@ void draw_telemetry_hud(ImDrawList* dl, float screen_w, float screen_h,
     const ImU32 nc_txt = mode_active ? mode_accent : IM_COL32(138, 152, 174, 175);
     dl->AddRectFilled(ImVec2(snap_px(cx), nc_y0), ImVec2(snap_px(cx + nc_pill_w), nc_y1), nc_fill, 3.0f);
     dl->AddRect(ImVec2(snap_px(cx), nc_y0), ImVec2(snap_px(cx + nc_pill_w), nc_y1), nc_border, 3.0f, ImDrawFlags_None, 1.0f);
-    dl->AddText(bold_font, label_sz,
-                ImVec2(snap_px(cx + (nc_pill_w - nc_lbl_sz.x) * 0.5f),
-                       snap_px(nc_y0 + (nc_pill_h - nc_lbl_sz.y) * 0.5f)),
-                nc_txt, mode_pill_label);
+    draw_utf8_text(dl, bold_font, label_sz,
+                   ImVec2(snap_px(cx + (nc_pill_w - nc_lbl_sz.x) * 0.5f),
+                          snap_px(nc_y0 + (nc_pill_h - nc_lbl_sz.y) * 0.5f)),
+                   nc_txt, mode_pill_label.c_str(), 0.0f, fb);
     cx += nc_pill_w;
 
     draw_divider();
@@ -1048,7 +1694,8 @@ void draw_perf_hud(ImDrawList* dl, float screen_w, float screen_h,
                    bool telemetry_shown,
                    const ThemePalette& pal,
                    float ui_scale = 1.0f,
-                   float bg_opacity = kMenuOpacityDefault) {
+                   float bg_opacity = kMenuOpacityDefault,
+                   const FallbackGlyphProvider* fb = nullptr) {
     const float panel_alpha = sanitize_menu_opacity(bg_opacity);
     const float base_scale = std::clamp(screen_h / 1080.0f, 0.72f, 1.35f);
     const float scale = std::clamp(base_scale * sanitize_ui_scale(ui_scale), 0.65f, 1.90f);
@@ -1075,11 +1722,13 @@ void draw_perf_hud(ImDrawList* dl, float screen_w, float screen_h,
     char peak_buf[32]{};
     std::snprintf(peak_buf, sizeof(peak_buf), "%.2fms", static_cast<double>(max_ms));
 
+    const auto tick_label = global_menu_i18n().translate("TICK");
+    const auto peak_label = global_menu_i18n().translate("PEAK");
     const ImVec2 fps_lbl_sz  = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "FPS");
     const ImVec2 fps_val_sz  = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, fps_buf);
-    const ImVec2 tick_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "TICK");
+    const ImVec2 tick_lbl_sz = measure_utf8_text(bold_font, label_sz, tick_label.c_str(), 0.0f, fb);
     const ImVec2 tick_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, tick_buf);
-    const ImVec2 peak_lbl_sz = bold_font->CalcTextSizeA(label_sz, FLT_MAX, 0.0f, "MAX");
+    const ImVec2 peak_lbl_sz = measure_utf8_text(bold_font, label_sz, peak_label.c_str(), 0.0f, fb);
     const ImVec2 peak_val_sz = bold_font->CalcTextSizeA(val_sz, FLT_MAX, 0.0f, peak_buf);
 
     const float seg1_w = fps_lbl_sz.x + inner_gap + fps_val_sz.x;
@@ -1135,16 +1784,16 @@ void draw_perf_hud(ImDrawList* dl, float screen_w, float screen_h,
 
     draw_div();
 
-    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - tick_lbl_sz.y * 0.5f)),
-                IM_COL32(148, 163, 184, 205), "TICK");
+    draw_utf8_text(dl, bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - tick_lbl_sz.y * 0.5f)),
+                   IM_COL32(148, 163, 184, 205), tick_label.c_str(), 0.0f, fb);
     cx += tick_lbl_sz.x + inner_gap;
     dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - tick_val_sz.y * 0.5f)), tick_col, tick_buf);
     cx += tick_val_sz.x;
 
     draw_div();
 
-    dl->AddText(bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - peak_lbl_sz.y * 0.5f)),
-                IM_COL32(148, 163, 184, 205), "MAX");
+    draw_utf8_text(dl, bold_font, label_sz, ImVec2(snap_px(cx), snap_px(cy - peak_lbl_sz.y * 0.5f)),
+                   IM_COL32(148, 163, 184, 205), peak_label.c_str(), 0.0f, fb);
     cx += peak_lbl_sz.x + inner_gap;
     dl->AddText(bold_font, val_sz, ImVec2(snap_px(cx), snap_px(cy - peak_val_sz.y * 0.5f)),
                 IM_COL32(226, 232, 240, 240), peak_buf);
@@ -1707,13 +2356,13 @@ std::string MenuUi::footer_nav_hint(bool show_fast_scroll_hint) const {
                        show_fast_scroll_hint
                            ? "D-Pad/Stick: Nav | L1/R1: Page | Cross: Select | Circle: Back | F4/"
                            : "Cross: Select | Circle: Back | L1/R1: Step | F4/") +
-                   gamepad_combo_short_hint(settings_.gamepad_combo, kind);
+                   global_menu_i18n().translate(gamepad_combo_short_hint(settings_.gamepad_combo, kind));
         }
         return global_menu_i18n().translate(
                    show_fast_scroll_hint
                        ? "Arrows/D-Pad: Nav | PgUp/PgDn: Fast | Enter/A | Back/B | F4/"
                        : "Arrows/D-Pad: Nav | Enter/A: Select | Back/B | F4/") +
-               gamepad_combo_short_hint(settings_.gamepad_combo, kind);
+               global_menu_i18n().translate(gamepad_combo_short_hint(settings_.gamepad_combo, kind));
     }
     return global_menu_i18n().translate(
         show_fast_scroll_hint
@@ -2167,6 +2816,7 @@ void MenuUi::rebuild_filtered_indices() {
             continue;
         }
         if (contains_icase_utf8(row.label, filter_text_) ||
+            contains_icase_utf8(row.search_aliases, filter_text_) ||
             contains_icase_utf8(row.right_text, filter_text_) ||
             contains_icase_utf8(row.description, filter_text_)) {
             filtered_indices_.push_back(i);
@@ -2757,12 +3407,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
         const MenuLayout panel = compute_menu_layout(settings_, screen_w, screen_h, false);
         if (settings_.show_telemetry_hud) {
             draw_telemetry_hud(dl, screen_w, screen_h, f_body, f_bold, hud, smoothed_fps_,
-                               open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity);
+                               open_, panel.menu_x, panel.menu_y, panel.menu_w, pal, hud_scale, bg_opacity, fb);
         }
         if (settings_.show_perf_hud) {
             draw_perf_hud(dl, screen_w, screen_h, f_bold, hud, smoothed_fps_,
                           open_, panel.menu_x, panel.menu_y, panel.menu_w,
-                          settings_.show_telemetry_hud, pal, hud_scale, bg_opacity);
+                          settings_.show_telemetry_hud, pal, hud_scale, bg_opacity, fb);
         }
     }
 
@@ -3468,9 +4118,12 @@ void MenuUi::render(ImDrawList* dl, float screen_w, float screen_h,
     if (hud.save_warning != SaveWarning::none) {
         auto warning_palette = pal;
         warning_palette.accent = IM_COL32(255, 180, 62, 255);
-        const char* warning = hud.save_warning == SaveWarning::save_submitted
-            ? "Story save submitted while disguised. Restore your protagonist before saving again."
-            : "NPC disguise active. Restore your original protagonist before saving.";
+        // Save-safety wording stays built in: locale packs must not be able to
+        // drop the "restore your protagonist before saving" instruction.
+        const std::string warning = global_menu_i18n().translate_builtin(
+            hud.save_warning == SaveWarning::save_submitted
+                ? "Story save submitted while disguised. Restore your protagonist before saving again."
+                : "NPC disguise active. Restore your original protagonist before saving.");
         const double opacity = hud.save_warning_opacity_sec > 0.0 ? hud.save_warning_opacity_sec : 1.0;
         draw_toast(dl, screen_w, screen_h, f_body, warning, opacity, warning_palette, hud_scale, fb, true);
     }

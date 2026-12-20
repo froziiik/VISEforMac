@@ -58,6 +58,7 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
   "platform": "windows-x64",
   "target_build": "1.0.2.1",
   "abi": "1.1",
+  "features": ["packages"],
   "entry_proxy": "xinput1_4.dll",
   "core_library": "vise_core.dll",
   "bundled_plugins": [
@@ -82,12 +83,22 @@ Every Windows and Linux bundle ships a UTF-8 (no BOM) `vise-bundle.json` at the 
 | `platform` | `string` | `"windows-x64"` or `"linux-x64"` |
 | `target_build` | `string` | Primary verified title build profile (e.g. `"1.0.2.1"`) |
 | `abi` | `string` | VISE C ABI version (`"1.1"`) |
+| `features` | `string[]` | Optional capability list. `"packages"` means the runtime discovers and loads `packages/<id>/` packages (see Package Root in §2). Absent on bundles without package support. |
 | `entry_proxy` | `string` | Entry binary (`"xinput1_4.dll"` on Windows, `"libvise_core.so"` on Linux) |
 | `core_library` | `string` | Core runtime binary (`"vise_core.dll"` on Windows, `"libvise_core.so"` on Linux) |
 | `bundled_plugins` | `string[]` | Exact relative paths of plugins packaged in this archive |
 | `preserved_user_files` | `string[]` | User configuration files that launchers/installers must never overwrite on upgrade |
 
 Launchers should copy `vise-bundle.json` into the target runner directory on install and read it back to detect the currently installed VISE version, ABI, and bundled plugin set without parsing filenames or DLL version resources.
+
+### Package Capability Detection & Flat Deploy Fallback
+
+Package support is advertised by the bundle manifest, not by the version string:
+
+- A bundle that supports `packages/<id>/` lists `"features": ["packages"]`.
+- A launcher must install a package as one `packages/<id>/` folder only when the installed `vise-bundle.json` contains `"packages"` in `features`. Checking the feature list is the contract; do not infer package support from `version`, `abi`, or file presence.
+- When the field is absent, or does not contain `"packages"`, deploy flat only if the bundle also ships a flat-compatible variant: entry `scripts/<id>.luau`, local modules `scripts/lib/<id>/**`, assets `scripts/<id>/assets/**`, and native files `plugins/<id>__<name>.asi`. Copying package files into those paths is not a working fallback: `require("@/core")`, `@/assets/...`, and `vise.mod` are package-only (old runtimes reject `@/`, and current flat scripts cannot load package modules). Without an author-provided flat variant, refuse the install and require a package-capable bundle instead of half-converting the mod. Old runtimes ignore `packages/` entirely, so a package installed against an old bundle is inert.
+- Unknown `features` entries must be ignored; the list is additive across releases, and old consumers that do not read it keep working.
 
 ---
 
@@ -123,6 +134,14 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 │   ├── examples/*.luau             # Example Luau scripts
 │   ├── *.luau                      # Active user & starter Luau scripts
 │   └── .disabled/                  # Optional disabled Luau scripts
+├── packages/                       # User mod root: one folder per package (see Package Root)
+│   ├── <id>/
+│   │   ├── vise.mod.json           # Manifest; a folder without it is not a package
+│   │   ├── scripts/main.luau       # The one entry script
+│   │   ├── scripts/lib/*.luau      # Package-local modules
+│   │   ├── assets/*                # Package assets (@/assets/...)
+│   │   └── plugins/*.asi           # Declared native files only
+│   └── .disabled/<id>/             # Disabled package (whole-directory toggle)
 └── mods/
     ├── README.txt
     ├── stream/                     # Layer 2 streaming overrides & add-ons (user files preserved)
@@ -130,6 +149,67 @@ VISE attaches on Windows through the runner directory's `xinput1_4.dll` proxy. A
 ```
 
 > **Profile directory safety:** Both `vise_core.dll` (Windows) and `libvise_core.so` (Linux) ignore `schema.json`, `*.schema.json`, and JSON Schema documents containing `"$schema"` inside `profiles/` without logging warnings.
+
+### Package Root (`packages/<id>/`)
+
+`packages/` is the **user mod root**, not an installer-managed runtime path. The runtime only reads it: `vise_core.dll` / `libvise_core.so` and `vise-luau.asi` create nothing there and never write inside a package. A launcher, the user, or the mod manager owns every byte under `packages/`, and VISE upgrades must leave it intact. The root is the sibling of the configured scripts directory: `<runner-bin-dir>/packages/` with the default `scripts_dir=scripts` (`$VISE_ROOT_DIR/packages/` on Linux), and `<runner-bin-dir>/custom/packages/` with `scripts_dir=custom/scripts`. Core scanning, package-native loading, Luau discovery and asset lookup all use that one rule, so a launcher must not place packages anywhere else. There is no separate `vise.ini` key for it. A root that is itself a symbolic link, junction, or reparse point is not followed: the scan is skipped and one warning is logged.
+
+A mod is exactly one directory:
+
+```text
+packages/<id>/
+  vise.mod.json          # required; a folder without it is not a package
+  scripts/main.luau      # the one loaded entry (entry path from the manifest)
+  scripts/lib/*.luau     # package-local modules, never separate scripts
+  assets/*               # package assets
+  plugins/*.asi          # declared native files only (*.so on Linux)
+  mods/*                 # optional game-asset overrides; needs VFS package roots (not loaded yet)
+```
+
+`packages/.disabled/<id>/` is the disabled form: disable and enable a mod by renaming one directory, not by moving individual files.
+
+The manifest is JSON (`schema` always `"vise.mod.v1"`):
+
+```json
+{
+  "schema": "vise.mod.v1",
+  "id": "vise_trailer",
+  "name": "Trailer Hoes",
+  "version": "0.4.4",
+  "entry": "scripts/main.luau",
+  "plugins": ["plugins/vise-trailer-cash.asi"],
+  "load_order": 0
+}
+```
+
+| Field | Required | Rule |
+| --- | --- | --- |
+| `schema` | yes | Must be `"vise.mod.v1"`. |
+| `id` | yes | Must equal the folder name; `[A-Za-z0-9][A-Za-z0-9._-]{0,63}`; not `lib`, `examples`, `.data`, `.disabled`, or a Windows reserved device name; must not end with `.` or contain `..` (`vise.storage` stem rules). |
+| `entry` | yes | Relative regular `.luau` file inside the package, `/` separators, no escapes or symlinks. |
+| `name` | no | Display name; defaults to `id`. |
+| `version` | no | Free-form version string. |
+| `plugins` | no | Relative `.asi`/`.so` files inside the package. Only listed files load; bridge basenames (`vise-menu`, `vise-luau`, `vise-vfs`, `vise-mnk`, and their `lib`-prefixed `.so` equivalents) are rejected. Declared filenames are globally unique across packages (a later duplicate is skipped with one log line), and an absent declared file is skipped with one warning without invalidating the package. |
+| `load_order` | no | Integer ordering among packages only (default `0`). |
+
+Runtime rules a launcher can rely on:
+
+- **One entry script per package.** Every other `.luau` in the package is a module. `require("@/core")` resolves `<package>/scripts/lib/core.luau`; bare `require("name")` still resolves the shared `scripts/lib`.
+- **Identity and storage.** Logs and tracebacks use `<id>/<entry>`; `vise.storage` uses `scripts/.data/<id>.json`, not the entry stem. Scripts see a read-only `vise.mod = { id, name, version, entry }`.
+- **Load order.** Flat `plugins/*.asi` load first, exactly as today. Declared package natives then load sorted by `(load_order, id, package-relative path)`. A flat file with the same filename as a declared package native is skipped and the package wins (one log line). Luau entries load after flat scripts.
+- **Disabled and invalid packages.** `packages/.disabled/` is never loaded. If both `packages/<id>/` and `packages/.disabled/<id>/` are valid, the active copy loads and the disabled copy is logged as shadowed. A bad manifest, symlinked package directory, or over-cap package is skipped with one log line and does not affect other packages.
+- **Slots.** One package counts as one `max_scripts` slot. The Luau adapter caps a package at 256 files and 32 MiB.
+- **Hot reload.** The entry plus `scripts/lib/**/*.luau` reload with the same 250 ms two-snapshot, last-good rules as flat scripts. Discovery is a startup snapshot: adding or enabling a package folder (and discovering or unloading its native plugins) needs a restart (or a new watch session in an offline host). Removing a running package folder or moving it to `packages/.disabled/` unloads its Luau entry after two matching snapshots without a restart; already-loaded package natives stay loaded until restart.
+- **Coexistence.** Flat `scripts/` and `plugins/` behavior is unchanged. Packages are manifest-gated, so old runtimes that do not scan `packages/` simply ignore them. A package-only install may omit the flat `scripts/` folder when the sibling package root exists; an existing `scripts` path that is not a directory is still rejected.
+
+### Launcher Trust Note: Packages Can Contain Native Code
+
+`plugins` in `vise.mod.json` lets a package ship a native `.asi`/`.so`, loaded through the same trust boundary as a flat `plugins/*.asi`. VISE has no signature or per-plugin confirmation model, and currently neither `Install-VISE.cmd` nor `vise-manage` prompts for a native file. A package makes that native code less visible because it is no longer a file sitting directly in `plugins/`.
+
+- Read `vise.mod.json -> plugins` before installing; that list controls which native files the runtime loads *directly*. It is not a complete list of code that can execute: on Linux a declared plugin's unresolved dependencies are preloaded from the package plugin directory, so an undeclared sibling library named by the loader can also be mapped. Treat the whole `packages/<id>/plugins/` folder as native code, and report undeclared library files as a package inconsistency. An ELF dependency without a `DT_SONAME` (or its own `$ORIGIN` search path) may still fail to resolve even when present; the loader fallback cannot fix that.
+- Treat a package with a non-empty `plugins` list as executable code: require explicit user opt-in in the launcher UI, show the declared filenames, and say which package they belong to. Do not auto-install such a package from an untrusted source.
+- A package may not escalate: it cannot declare bridge status or replace `xinput1_4.dll`. Bridge identity remains first-party and path-based.
+- If VISE later adds a native-plugin prompt, it applies to flat and package natives alike; a launcher-side opt-in remains valid until then.
 
 ### Safe Upgrade Rules
 
@@ -143,10 +223,13 @@ When upgrading an existing VISE installation in `<runner-bin-dir>`:
    - `plugins/vise-mnk.ini`
    - Any additional path listed in `vise-bundle.json -> preserved_user_files`
 4. **Preserve user content directories unconditionally:**
+   - `packages/` and `packages/.disabled/` (the user mod root: never delete, overwrite, or rewrite a user package; no shipped installer writes there in this release, and a future installer-owned file follows the record contract below)
    - `mods/` and `mods/stream/` (never delete or overwrite user assets)
    - `scripts/` (never delete user `.luau` scripts; preserve `scripts/.disabled/`)
    - Third-party plugins in `plugins/` (never delete non-bundled `.asi` files or `plugins/.disabled/`)
 5. **Never touch runner or save files:** runner `.exe`, `SDL3.dll`, `*.toml`, `data/`, `saves/`.
+
+`packages/` is the user mod root, not an installer-managed runtime path. No VISE upgrade creates, moves, or deletes a package directory, and no shipped installer writes under `packages/` in this release. An installer that later records package files may update only files it recorded.
 
 ### Clean Enable / Disable Toggle (`xinput1_4.dll` <-> `xinput1_4.dll.off`)
 
@@ -160,6 +243,8 @@ Launchers that offer a VISE on/off switch without uninstalling should toggle the
 - **Upgrading while disabled:** if `xinput1_4.dll.off` exists and `xinput1_4.dll` does not, update `xinput1_4.dll.off` instead of re-enabling VISE behind the user's back (or explicitly reflect the enabled state in launcher UI).
 
 For per-plugin or per-script toggling, move individual files between `plugins/<name>.asi` <-> `plugins/.disabled/<name>.asi` and `scripts/<name>.luau` <-> `scripts/.disabled/<name>.luau`. This matches `tools/vise-manage.py` so CLI and GUI tools interoperate cleanly.
+
+For packages, toggle the whole directory: `packages/<id>/` <-> `packages/.disabled/<id>/`. Do not split a package's files across the two roots, and do not leave both copies active: the runtime loads the active folder and logs the disabled copy as shadowed if both are valid.
 
 ---
 
@@ -203,6 +288,10 @@ Automatic discovery reads VODKA's `paths.larpExe` from `%APPDATA%\app.skuza.vodk
 - When installing in place, the installer uses `SHA256SUMS.txt` and previous install hashes to distinguish shipped files from personal ones. It skips unrecorded files. Only missing README files are created under `mods/`. Uninstall ignores script saves under `scripts/.data/`, mod assets, and paths outside the installer payload even if an old manifest lists them.
 - Reads valid Windows `.vise-manage-manifest.json` records when upgrading or uninstalling a CLI install. The newer record supplies the hash for overlapping files. Uninstall removes both recognized records.
 - Writes `.vise-install-manifest.json` (`schema: "vise.installer_manifest.v1"`, with a SHA-256 per installed file in `file_hashes`) so `/uninstall` removes only VISE-owned files (including `vise-bundle.json`) and prunes VISE subdirectories only when completely empty.
+- **This release:** `Install-VISE.cmd` and `vise-manage` do not install package payloads. Their allowlists and install manifests cover only flat runtime paths, and neither writes under `packages/`; package installation is launcher-owned. Because every package is outside the installer payload, install, upgrade, and `/uninstall` leave package directories untouched.
+  - **Junction caveat:** those guarantees assume every traversed destination ancestor - `<runner>/scripts`, `<runner>/plugins`, and every directory below them on the path being written or removed (for example `scripts/lib`) - is a real directory, not a junction or reparse point. If any such ancestor resolves inside `packages/<id>/`, a write or removal under the flat path reaches the package's real files, so `Install-VISE.cmd`/`vise-manage` can modify or delete package bytes through it. Before writing or uninstalling, check every traversed ancestor and reject or detach such a junction; otherwise treat the reached files as installer-owned and apply the same record, hash, backup, and restore rules as flat files.
+- **Contract for an installer or launcher that adds package support:** record each file it owns under the real per-file path (`packages/<id>/vise.mod.json`, `packages/<id>/scripts/main.luau`, `packages/<id>/plugins/<name>.asi`, ...) in the same `{path, sha256}` map. A package can live in either location - active `packages/<id>/` or disabled `packages/.disabled/<id>/` - so record which location the install owns for each package and resolve every record against both roots (`<packages-root>/<id>/<relative>` and `<packages-root>/.disabled/<id>/<relative>`). Hash, update, back up, or remove the copy at the recorded location; keep a disabled package disabled when updating it, keep one record per package when it moves between the two locations, and never create a second record for the disabled path. If both locations hold the same recorded file, stop and report the conflict - do not choose a copy; the user decides which folder to keep. Accept only `packages/<id>/**` and `packages/.disabled/<id>/**` through a strict per-extension allowlist that rejects `..`, absolute paths, drive letters, symlinks/reparse points, and ids the `vise.mod.v1` folder-name rule rejects. Replace only unchanged recorded files, back up a user-edited one like an edited script, and on uninstall remove only unchanged recorded files - never an unrecorded package or an unrecorded `.disabled/<id>` folder. Prune a package directory only when the install emptied it and no unrecorded files remain, in whichever location it occupied.
+- A package is one install transaction: one record, one version, one delete. Do not merge package files into a flat `scripts/<id>.luau` receipt.
 
 For read-only health checks, plugin/script inventories, and log diagnostics in JSON, launchers can also invoke `tools/vise-manage.py doctor --target "<dir>" --json` (see [`docs/installer-cli.md`](installer-cli.md)).
 
@@ -217,7 +306,7 @@ Multiple modding frameworks cannot safely own `xinput1_4.dll` at the same time �
 Instead of replacing `xinput1_4.dll`, ship third-party hook adapters or compatibility shims (for example, a ViceHook or Kerosene loader bridge) as a **VISE C ABI 1.7 plugin** inside `plugins/*.asi`:
 
 - **Single entry proxy:** VISE owns `xinput1_4.dll` -> `vise_core.dll`, PE image matching (`VirtualQuery` + `profiles/1.0.2.1.json`), `.pdata` native discovery (`6,829 / 6,829` live handlers), SEH/POSIX fault containment, and the `0x03DE2550` script-thread tick bridge.
-- **Deterministic load order:** `vise_core.dll` loads every `plugins/*.asi` in lexicographical order after the title PE is matched.
+- **Deterministic load order:** `vise_core.dll` loads every `plugins/*.asi` in lexicographical order after the title PE is matched, then loads the native files declared by active packages (`vise.mod.json -> plugins`), sorted by `(load_order, package id, package-relative path)`. Package natives therefore always load after every flat plugin, including the bridges. A flat plugin whose filename a package declares is skipped; the package wins and one log line names the loser.
 - **Zero raw ABI coupling:** The bridge plugin links only against `sdk/include/vise.h` (or `vise.hpp`), negotiates ABI 1.7 (strictly backward compatible with ABI 1.0–1.6) at startup, and forwards native calls / ticks cleanly through `vise_host_api_v1`:
 
 ```c
@@ -290,9 +379,13 @@ VISE_ROOT_DIR=/home/deck/vise LD_PRELOAD=/home/deck/vise/libvise_core.so %comman
 
 | Variable | Default | Behavior |
 | --- | --- | --- |
-| `VISE_ROOT_DIR` | Directory of `libvise_core.so` (resolved via `dladdr`) | Root directory for `vise.ini`, `vise.log`, `profiles/`, `plugins/`, and `scripts/` |
+| `VISE_ROOT_DIR` | Directory of `libvise_core.so` (resolved via `dladdr`) | Root directory for `vise.ini`, `vise.log`, `profiles/`, `plugins/`, `scripts/`, and `packages/` |
 | `VISE_LINUX_DISABLE` | unset (`0`) | Set to `1` to prevent `__attribute__((constructor))` from auto-bootstrapping on load (for wrapper child processes or manual `dlopen` control) |
 | `VISE_LINUX_SKIP_TLS_CHECK` | unset (`0`) | Set to `1` to bypass the `ARCH_GET_GS` / TEB `[gs:0x58][0]+0x1454` script-thread probe on experimental runners with non-standard TLS layouts |
+
+### Linux Package Root
+
+Package discovery uses the sibling of the configured scripts directory — `$VISE_ROOT_DIR/packages/` by default, or `$VISE_ROOT_DIR/custom/packages/` with `scripts_dir=custom/scripts` — with the same manifest, `.disabled`, load-order, and trust rules as Windows. Core scanning/native loading and Luau discovery both resolve `<scripts_dir>/../packages/`, so they always agree. A package or package root outside `VISE_ROOT_DIR` is not supported: `libvise_core.so` does not follow a symlinked package directory or a manifest/entry that escapes the package, and a launcher must not point `VISE_ROOT_DIR` at a tree it does not own. Disable a package on Linux with `packages/<id>/` <-> `packages/.disabled/<id>/`; the runtime performs no writes under `packages/`.
 
 ### Programmatic Linux Bootstrap (`dlopen` + `vise_core_bootstrap_utf8`)
 

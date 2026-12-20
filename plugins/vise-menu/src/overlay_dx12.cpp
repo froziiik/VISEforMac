@@ -1009,6 +1009,8 @@ void OverlayDx12::render() {
         pad_nav.reset_all();
     }
 
+    ui_->apply_open_request(fg);
+
     // Publish final post-input open/filter flags to overlay swallow & IAT guard.
     const bool menu_open = ui_->is_open();
     const bool filter_now = menu_open && ui_->is_filter_active();

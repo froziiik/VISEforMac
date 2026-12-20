@@ -5,187 +5,123 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>VISE — GTA VI 1.0.2.1 Modding &amp; Reverse-Engineering Hub</title>
   <meta name="description" content="Open-source MIT-licensed C11, C++20 (ABI 1.6), ViceHook 0.9.1/ScriptHook-VI compat, and Luau modding framework &amp; GTA VI 1.0.2.1 RE Hub: native function hooks, pause-menu callbacks, cooperative fibers, 2D HUD draw API, host events, ui_kit, vise.perf, 6,829 binary-verified natives, 991 deep-disassembled natives across 17 RE datasets, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
-  <meta name="theme-color" content="#131416">
+  <meta name="theme-color" content="#211f2c">
   <meta property="og:title" content="VISE — GTA VI 1.0.2.1 Modding &amp; Reverse-Engineering Hub">
   <meta property="og:description" content="C++20 ABI 1.6 (hooks, pause_menu, fibers, 2D HUD, events, keyboard, menu_ext), ViceHook 0.9.1 &amp; ScriptHook-VI compat, Luau ui_kit/game_ui/perf/canvases, plus 6,829 verified GTA VI 1.0.2.1 natives, 991 deep-audited natives, 329 base vehicles (402 trainer presets), 117 weapons, and 227 ECS components.">
   <meta property="og:image" content="assets/banner.jpg">
   <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23131416'/%3E%3Cpath d='M14 16h10l8 24 8-24h10L36 50h-8L14 16z' fill='%23f08a4b'/%3E%3C/svg%3E">
+  <link rel="preload" href="fonts/outfit/outfit-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="fonts/oswald/oswald-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="stylesheet" href="styles.css">
 </head>
-<body>
+<body class="in-menu">
   <a class="skip-link" href="#natives">Skip to Native Database</a>
-  <!-- Sticky Navigation -->
-  <header class="topbar">
-    <div class="container topbar-inner">
-      <a class="brand" href="#top" aria-label="VISE home">
-        <svg class="brand-mark" viewBox="14 16 36 34" aria-hidden="true"><path d="M14 16h10l8 24 8-24h10L36 50h-8L14 16z" fill="currentColor"/></svg>
-        <span class="brand-text">
-          <strong>VISE</strong>
-          <span class="brand-sub">1.0.2.1</span>
-        </span>
-      </a>
-
-      <nav class="nav-links" aria-label="Primary navigation">
-        <a href="#overview">Overview</a>
-        <a href="#framework">Framework</a>
-        <a href="#natives">Natives</a>
-        <a href="#assets">Assets &amp; map</a>
-        <a href="#ecs">ECS</a>
-        <a href="#world-systems">World &amp; systems</a>
-        <a href="#showcase">Showcase</a>
-        <a href="#quickstart">Quick start</a>
-        <a href="#credits">Credits</a>
-      </nav>
-
-      <div class="topbar-actions">
-        <a class="topbar-link topbar-extra" href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Releases</a>
-        <a class="topbar-link topbar-extra" href="https://fluxer.gg/qVj9nZUv" target="_blank" rel="noopener noreferrer">Fluxer</a>
-        <span class="topbar-divider topbar-extra" aria-hidden="true"></span>
-        <button id="theme-toggle" class="theme-switch" type="button" title="Switch between the Vice Dusk and Midnight colour themes">
-          <span class="theme-swatch swatch-dusk" aria-hidden="true"></span>
-          <span class="theme-swatch swatch-midnight" aria-hidden="true"></span>
-          <span class="sr-only">Colour theme: <span id="theme-label">Vice Dusk</span></span>
-        </button>
-        <a class="btn btn-secondary btn-sm topbar-gh" href="https://github.com/letilav0/VISE" target="_blank" rel="noopener noreferrer" aria-label="VISE on GitHub">
-          <svg class="topbar-gh-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M15 22v-4a4.8 4.8 0 0 0-1-3.5c3 0 6-2 6-5.5.08-1.25-.27-2.48-1-3.5.28-1.15.28-2.35 0-3.5 0 0-1 0-3 1.5-2.64-.5-5.36-.5-8 0C6 2 5 2 5 2c-.3 1.15-.3 2.35 0 3.5A5.403 5.403 0 0 0 4 9c0 3.5 3 5.5 6 5.5-.39.49-.68 1.05-.85 1.65-.17.6-.22 1.23-.15 1.85v4"/><path d="M9 18c-4.51 2-5-2-7-2"/></svg>
-          <span class="topbar-gh-label">GitHub</span>
-        </a>
-      </div>
-    </div>
+  <header class="topbar" hidden>
+    <a class="menu-return" href="#overview">
+      <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20 12H4m7-7-7 7 7 7"/></svg> Menu
+    </a>
+    <nav class="nav-links" aria-label="Primary navigation">
+      <button type="button" class="key" data-cycle="-1" aria-label="Previous section" aria-keyshortcuts="q">Q</button>
+      <a href="#quickstart">Quick Start</a>
+      <a href="#natives">Reference</a>
+      <a href="#framework">Framework</a>
+      <a href="#showcase">Showcase</a>
+      <a href="#credits">Credits</a>
+      <button type="button" class="key" data-cycle="1" aria-label="Next section" aria-keyshortcuts="e">E</button>
+    </nav>
+    <time id="hud-clock" aria-label="Local time"></time>
   </header>
 
   <main id="top">
-    <!-- Hero Section -->
-    <section class="hero" id="overview">
-      <div class="container hero-grid">
-        <div class="hero-copy">
-          <p class="eyebrow">
-            <span>Verified in game on build 1.0.2.1</span>
-            <span class="sep" aria-hidden="true">&middot;</span>
-            <span id="hero-abi-label">C ABI 1.6</span>
-            <span class="sep" aria-hidden="true">&middot;</span>
-            <span>ViceHook 0.9.1 &amp; SHVI compat</span>
-            <span class="sep" aria-hidden="true">&middot;</span>
-            <span>Luau 0.748</span>
-          </p>
-          <h1>Write GTA VI mods in C11, C++20 and Luau</h1>
-          <p class="hero-lead">
-            <strong>VISE</strong>, the VI Script Extender, is an MIT-licensed modding runtime for offline single-player GTA VI on Windows x64 and Linux x64 — featuring C++20 ABI 1.6 (native game hooks, pause-menu callbacks, cooperative fibers, 2D HUD draw API, events, keyboard), drop-in ViceHook 0.9.1 &amp; ScriptHook-VI compatibility, and a native-look Luau UI/DX stack backed by x64 disassembly of build <code>1.0.2.1</code>.
-          </p>
-
-          <div class="hero-cta">
-            <a class="btn btn-primary btn-lg" href="#natives">
-              Browse 6,829 natives
-              <kbd class="kbd-inline">/</kbd>
-            </a>
-            <a class="btn btn-secondary btn-lg" href="#framework">Framework &amp; SDK APIs</a>
-            <a class="btn btn-ghost btn-lg" href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Latest release</a>
-          </div>
-        </div>
-
-        <div class="hero-visual">
-          <figure class="record" aria-label="A native record from the database: PLAYER::SET_PLAYER_WANTED_LEVEL">
-            <div class="record-head">
-              <span class="record-path">PLAYER::<strong>SET_PLAYER_WANTED_LEVEL</strong></span>
-              <span class="status-chip chip-disc-p3-high">DISCOVERED &middot; P3 &middot; HIGH</span>
-            </div>
-            <dl class="record-rows">
-              <div class="record-row"><dt>hash</dt><dd>0x88C97E5E37D82C5F</dd></div>
-              <div class="record-row is-current"><dt>rva</dt><dd>0x03E91DB0<span class="record-dim">va 0x143E91DB0</span></dd></div>
-              <div class="record-row"><dt>args</dt><dd>+0x00 Ped (16B scrGuid) ped<br>+0x10 int32_t wantedLevel (0..6)</dd></div>
-              <div class="record-row"><dt>ecs</dt><dd>CPedECS_C4A</dd></div>
-              <div class="record-row"><dt>note</dt><dd class="record-note">Replaces both GTA V SET_PLAYER_WANTED_LEVEL and SET_PLAYER_WANTED_LEVEL_NOW, which are absent in 1.0.2.1</dd></div>
-            </dl>
-            <div class="record-code">
-              <div class="record-code-head"><span>Luau</span><span>vise.native.call</span></div>
-              <pre><code>local ok = pcall(vise.native.call,
-  <span class="tok-str">"PLAYER::SET_PLAYER_WANTED_LEVEL"</span>, <span class="tok-str">"h,i32-&gt;"</span>, ped, <span class="tok-num">6</span>)</code></pre>
-            </div>
-            <figcaption class="record-caption">
-              <span>One of 6,829 records, found in pass 3</span>
-              <a href="#native=0x88C97E5E37D82C5F">Open in the database</a>
-            </figcaption>
-          </figure>
-        </div>
+    <section class="pause-menu" id="overview" aria-labelledby="project-title">
+      <div class="pause-panel">
+        <svg class="wordmark" viewBox="0 0 260 84" role="img" aria-label="VISE">
+          <path d="M3 3h26l13 31L55 3h26L42 80zM87 3h21v77H87zM185 3h70v19h-46v10h37v18h-37v11h46v19h-70z"/>
+          <path d="M175 9C164 2 154 1 144 2 127 3 117 13 117 27c0 15 11 20 24 24 8 2 12 4 12 7 0 4-4 5-9 5-7 0-15-3-21-8l-9 16c10 7 20 11 31 11 18 0 31-9 31-26 0-14-10-19-24-24-9-3-12-4-12-7s3-5 8-5c6 0 12 2 18 6z"/>
+        </svg>
+        <nav class="pause-list" aria-label="Main menu">
+          <a href="#quickstart" class="selected">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 4c4-1 7-1 10 1 3-2 6-2 10-1v16q-5-2-10 1-5-3-10-1zM12 5v16"/></svg>
+            Quick Start
+          </a>
+          <a href="#natives">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>
+            Native Database
+          </a>
+          <a href="#framework">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m7 6-6 6 6 6m10-12 6 6-6 6M14 3l-4 18"/></svg>
+            Framework &amp; SDK
+          </a>
+          <a href="#assets">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 6 7-3 6 3 7-3v15l-7 3-6-3-7 3zM9 3v15M15 6v15"/></svg>
+            Assets &amp; Map
+          </a>
+          <a href="#ecs">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg>
+            ECS Explorer
+          </a>
+          <a href="#world-systems">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>
+            World &amp; Systems
+          </a>
+          <a href="#showcase">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2 7h5l2-3h6l2 3h5v13H2z"/><circle cx="12" cy="13" r="4"/></svg>
+            Showcase
+          </a>
+          <a href="#credits">
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="4"/><path d="M2 21v-2a7 5 0 0 1 14 0v2M16 4a4 4 0 0 1 0 8m2 3q4 1 4 5v1"/></svg>
+            Credits
+          </a>
+        </nav>
       </div>
-
-      <div class="horizon" aria-hidden="true">
-        <img src="assets/banner.jpg" alt="" decoding="async">
-      </div>
-
-      <!-- Live Stats Strip -->
-      <div class="container">
-        <div class="stats-grid stats-grid-5" aria-label="VISE verified metrics">
-          <div class="stat-card">
-            <div class="stat-value" id="stat-total">6,829</div>
-            <div class="stat-label">Verified 1.0.2.1 natives</div>
-            <div class="stat-meta"><span id="stat-namespaces">58</span> namespaces &middot; <span id="stat-discovered">648</span> newly discovered</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value accent-amber" id="stat-patches">1,051</div>
-            <div class="stat-label">x64 ABI diffs</div>
-            <div class="stat-meta"><span id="stat-hazards">93</span> crash hazards &middot; <span id="stat-noops">110</span> NOOP stubs</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value accent-cyan"><span id="stat-vehicles">329</span> / <span id="stat-weapons">117</span></div>
-            <div class="stat-label">Base vehicles and weapons</div>
-            <div class="stat-meta"><span id="stat-veh-verified">86</span> binary-verified &middot; <span id="stat-landmarks">27</span> Leonida pins</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value accent-pink" id="stat-ecs-total">227</div>
-            <div class="stat-label">Mapped ECS components</div>
-            <div class="stat-meta"><span id="stat-ecs-fixed">159</span> fixed-domain &middot; <span id="stat-ecs-global">68</span> global IDs</div>
-          </div>
-          <div class="stat-card">
-            <div class="stat-value accent-emerald"><span id="stat-ws-deep">991</span> / <span id="stat-ws-datasets">17</span></div>
-            <div class="stat-label">Deep-audited natives and datasets</div>
-            <div class="stat-meta"><span id="stat-ws-stars">6</span>-star wanted &middot; <span id="stat-ws-ped-flags">1,116</span> ped flags &middot; <span id="stat-ws-enums">193</span> + <span id="stat-ws-mods">30</span> + <span id="stat-ws-tc-fx">56</span> tables</div>
-          </div>
-        </div>
-      </div>
-
-      <!-- Feature Highlights -->
-      <div class="container">
-        <div class="highlights-grid">
-          <article class="feature-card">
-            <div class="feature-tag">Disassembly</div>
-            <h3><a href="#natives">648 unnamed natives identified</a></h3>
-            <p>Named from the binary: <strong>427 high</strong> and <strong>221 medium</strong> confidence <code>1.0.2.1</code> handlers across pass 1 (349 core), pass 2 (110 secondary) and pass 3 (189 two-hop, ABI and ECS), using binary strings, exclusive callees, JOAAT32 constants, vtables and ECS field accessors.</p>
-          </article>
-          <article class="feature-card">
-            <div class="feature-tag">Assets and map</div>
-            <h3><a href="#assets">329 base vehicles, 117 weapons and Leonida</a></h3>
-            <p>The <code>1.0.2.1</code> vehicle catalog with 64-bit MurmurHash3 keys, 32-bit weapon keys, and a 2D map of Leonida clamped to the binary's playable bounds (<code>14.87 &times; 19.32 km</code>).</p>
-          </article>
-          <article class="feature-card">
-            <div class="feature-tag">RAGE ECS</div>
-            <h3><a href="#ecs">227 ECS components and 2,100 fields</a></h3>
-            <p>A reverse-engineered map of <code>CVehicleECS</code>, <code>CPedECS</code>, <code>CObjectECS</code> and <code>GlobalECS</code>: getters, dispatchers, the natives that touch each component, and struct field offsets.</p>
-          </article>
-          <article class="feature-card">
-            <div class="feature-tag">17 RE datasets</div>
-            <h3><a href="#world-systems">991 natives audited across 12 systems</a></h3>
-            <p>Zones, pathfind and the script VM (<code>scrVmContext</code>, <code>GtaThread</code>), 6-star <code>LAW::</code>, <code>CAMERA::</code> in radians, <code>CVehicleECS_C12</code> powertrain, paints, plates and 21 light groups, ped spawning and the 3x traffic cap, wallet, bank and stash with persistent cheat bits, Beaufort <code>-1..12</code> weather and water, <strong>1,116</strong> ped flags, JOAAT32 anims, explosions, player swap and PostFX.</p>
-          </article>
-        </div>
+      <div class="project-info">
+        <div class="build">GTA VI &nbsp;1.0.2.1</div>
+        <h1 id="project-title">VI Script Extender</h1>
+        <nav class="project-links" aria-label="Project links">
+          <a href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Download <span id="release-version">v0.9.1</span></a>
+          <a href="https://github.com/letilav0/VISE" target="_blank" rel="noopener noreferrer">View on GitHub</a>
+          <a href="https://fluxer.gg/qVj9nZUv" target="_blank" rel="noopener noreferrer">Join Fluxer</a>
+        </nav>
       </div>
     </section>
 
+    <nav class="reference-nav" hidden aria-label="Game reference">
+      <div class="container">
+        <a href="#natives">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><ellipse cx="12" cy="5" rx="8" ry="3"/><path d="M4 5v14c0 4 16 4 16 0V5M4 12c0 4 16 4 16 0"/></svg>
+          Native database <span id="stat-total">6,829</span>
+        </a>
+        <a href="#assets">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m2 6 7-3 6 3 7-3v15l-7 3-6-3-7 3zM9 3v15M15 6v15"/></svg>
+          Assets &amp; map
+        </a>
+        <a href="#ecs">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m12 2 9 5v10l-9 5-9-5V7zM3 7l9 5 9-5M12 12v10M7.5 4.5l9 5"/></svg>
+          ECS explorer
+        </a>
+        <a href="#world-systems">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="10"/><ellipse cx="12" cy="12" rx="4" ry="10"/><path d="M2 12h20"/></svg>
+          World &amp; systems
+        </a>
+        <button id="copy-filter-link" class="copy-link" type="button" title="Copy a link to this native search">
+          <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7L12 5M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7L12 19"/></svg>
+          <span>Copy link</span>
+        </button>
+      </div>
+    </nav>
+
     <!-- Modding Framework, ABI 1.6 & Compatibility Reference -->
-    <section class="section framework-section" id="framework">
+    <section hidden class="section framework-section" id="framework">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">Modding framework &amp; APIs &middot; C ABI 1.6 &middot; ViceHook 0.9.1 / SHVI &middot; Luau</span>
-            <h2>Framework, SDK &amp; compatibility reference</h2>
-            <p class="section-desc">
-              Search and browse VISE's full modding surface — from <strong>C++ SDK ABI 1.6</strong> (<code>hooks</code>, <code>pause_menu</code>, <code>events</code>, <code>fibers</code>, <code>overlay_draw</code>, <code>keyboard</code>, <code>menu_ext</code> 1.2) and drop-in <strong>ViceHook 0.9.1 / ScriptHook-VI</strong> <code>.asi</code> compatibility to the <strong>Luau</strong> <code>ui_kit</code>, <code>game_ui</code>, <code>vise.perf</code>, <code>entity_meta</code>, <code>prompt_hub</code>, and live RGBA8 canvas APIs.
-            </p>
+            <h2>Framework &amp; SDK</h2>
+            <p class="section-desc">Choose a module to view its API, code sample and documentation.</p>
           </div>
           <div class="section-header-actions fw-header-links">
-            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/docs/abi.md" target="_blank" rel="noopener noreferrer">C ABI 1.6 docs</a>
+            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/docs/abi.md" target="_blank" rel="noopener noreferrer">C ABI docs</a>
             <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/docs/compat-layer.md" target="_blank" rel="noopener noreferrer">Compat layer</a>
-            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/examples/README.md" target="_blank" rel="noopener noreferrer">Examples (<span id="fw-examples-count">8</span>)</a>
+            <a class="btn btn-ghost btn-sm" href="https://github.com/letilav0/VISE/blob/main/examples/README.md" target="_blank" rel="noopener noreferrer">Examples <span id="fw-examples-count">8</span></a>
           </div>
         </div>
 
@@ -198,7 +134,7 @@
                 id="fw-search"
                 class="search-input"
                 type="search"
-                placeholder="Filter APIs, capabilities, headers, or Luau libs (hooks, pause_menu, fibers, overlay_draw, ViceHook, ui_kit, perf, canvas)"
+                placeholder="Search APIs, headers and Luau libraries"
                 autocomplete="off"
                 spellcheck="false"
               >
@@ -210,25 +146,25 @@
                 All APIs <span class="pill-count" data-fw-count="all">17</span>
               </button>
               <button class="filter-pill pill-cyan" data-fw-cat="cpp-abi" type="button" aria-pressed="false">
-                C++ SDK ABI 1.6 <span class="pill-count" data-fw-count="cpp-abi">8</span>
+                C++ SDK <span class="pill-count" data-fw-count="cpp-abi">8</span>
               </button>
               <button class="filter-pill pill-amber" data-fw-cat="compat" type="button" aria-pressed="false">
-                ViceHook &amp; SHVI Compat <span class="pill-count" data-fw-count="compat">3</span>
+                Compatibility <span class="pill-count" data-fw-count="compat">3</span>
               </button>
               <button class="filter-pill pill-emerald" data-fw-cat="luau-dx" type="button" aria-pressed="false">
-                Luau &amp; Modder DX <span class="pill-count" data-fw-count="luau-dx">6</span>
+                Luau <span class="pill-count" data-fw-count="luau-dx">6</span>
               </button>
             </div>
           </div>
 
           <div class="sub-meta-row fw-meta-row">
-            <div class="results-summary" id="fw-summary">Showing all 17 framework modules &amp; APIs</div>
+            <div class="results-summary" id="fw-summary" aria-live="polite">Showing all 17 framework modules &amp; APIs</div>
             <div class="results-tools">
               <button id="fw-reset" class="btn btn-ghost btn-xs hidden" type="button">Reset filter</button>
             </div>
           </div>
 
-          <div class="fw-grid" id="fw-grid" aria-live="polite">
+          <div class="fw-grid" id="fw-grid">
             <div class="loading-state">
               <div class="spinner" aria-hidden="true"></div>
               <span>Loading VISE framework reference</span>
@@ -239,32 +175,18 @@
     </section>
 
     <!-- Interactive Native DB Browser -->
-    <section class="section natives-section" id="natives">
+    <section hidden class="section natives-section" id="natives">
       <div class="container">
-        <div class="section-header">
-          <div>
-            <span class="section-kicker">Interactive reference &middot; build 1.0.2.1</span>
-            <h2>GTA VI <code>1.0.2.1</code> native database</h2>
-            <p class="section-desc">
-              Fuzzy search runs in your browser across all <strong>6,829</strong> binary-verified natives, merged with <strong>648</strong> binary-proven unnamed discoveries (pass 1&ndash;3), <strong>1,051</strong> x64 ABI diffs, <strong>2,261</strong> ECS component cross-links, and C++20 and Luau snippets you can copy.
-            </p>
-          </div>
-          <div class="section-header-actions">
-            <button id="copy-filter-link" class="btn btn-ghost btn-sm" type="button" title="Copy direct URL to current search and filter">
-              Copy permalink
-            </button>
-            <button id="toggle-ns-drawer" class="btn btn-secondary btn-sm mobile-only" type="button" aria-expanded="false" aria-controls="ns-sidebar">
-              Namespace: <span id="mobile-ns-active">All</span>
-            </button>
-          </div>
-        </div>
-
+        <h2 class="sr-only">Native database</h2>
+        <button id="toggle-ns-drawer" class="btn btn-secondary mobile-only" type="button" aria-expanded="false" aria-controls="ns-sidebar">
+          Namespaces <span id="mobile-ns-active">All</span> <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
         <div class="browser-shell" id="browser-shell">
           <!-- Namespace Sidebar -->
           <aside class="ns-sidebar" id="ns-sidebar" aria-label="Native namespaces">
             <div class="ns-sidebar-head">
-              <label class="sr-only" for="ns-search">Filter namespaces</label>
-              <input id="ns-search" class="ns-search-input" type="search" placeholder="Filter namespaces" autocomplete="off" spellcheck="false">
+              <label for="ns-search">Namespaces <span id="stat-namespaces">58</span></label>
+              <input id="ns-search" class="ns-search-input" type="search" placeholder="Find a namespace" autocomplete="off" spellcheck="false">
             </div>
             <div class="ns-list" id="ns-list" role="listbox" aria-label="Namespaces">
               <div class="loading-placeholder">Loading namespaces</div>
@@ -275,24 +197,30 @@
           <div class="browser-main">
             <!-- Search & Controls -->
             <div class="browser-controls">
-              <div class="search-wrap">
-                <span class="search-icon" aria-hidden="true">&#8981;</span>
-                <label class="sr-only" for="native-search">Search natives by name, 64-bit hash, RVA, namespace, evidence string, ECS tag, or ABI note</label>
-                <input
-                  id="native-search"
-                  class="search-input"
-                  type="search"
-                  placeholder="Search by name, hash, RVA, evidence string, ECS tag or ABI note"
-                  autocomplete="off"
-                  spellcheck="false"
-                  aria-keyshortcuts="/"
-                >
-                <button id="clear-search" class="clear-btn hidden" type="button" aria-label="Clear search">&times;</button>
-                <kbd class="search-kbd" aria-hidden="true" title="Press / to focus search">/</kbd>
+              <div class="native-toolbar">
+                <div class="search-wrap">
+                  <span class="search-icon" aria-hidden="true">&#8981;</span>
+                  <label class="sr-only" for="native-search">Search natives by name, 64-bit hash, RVA, namespace, evidence string, ECS tag, or ABI note</label>
+                  <input
+                    id="native-search"
+                    class="search-input"
+                    type="search"
+                    placeholder="Search natives…" title="Search by name, hash, RVA, evidence, ECS tag or ABI note"
+                    autocomplete="off"
+                    spellcheck="false"
+                    aria-keyshortcuts="/"
+                  >
+                  <button id="clear-search" class="clear-btn hidden" type="button" aria-label="Clear search">&times;</button>
+                  <kbd class="search-kbd" aria-hidden="true" title="Press / to focus search">/</kbd>
+                </div>
+                <button type="button" class="btn btn-secondary" id="toggle-filters" aria-controls="filter-pills" aria-expanded="false">
+                  <svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h3m4 0h11M3 17h11m4 0h3M6 4h4v6H6zM14 14h4v6h-4z"/></svg>
+                  Filters
+                </button>
               </div>
 
               <div class="filter-bar">
-                <div class="filter-pills" id="filter-pills" role="group" aria-label="Filter natives">
+                <div class="filter-pills" hidden id="filter-pills" role="group" aria-label="Filter natives">
                   <button class="filter-pill active" data-filter="all" type="button" aria-pressed="true">
                     All <span class="pill-count" data-count="all">6,829</span>
                   </button>
@@ -365,9 +293,9 @@
             <!-- Table Header -->
             <div class="native-table-head" aria-hidden="true">
               <span>Native symbol</span>
-              <span>Audit / discovery status</span>
+              <span>Audit status</span>
               <span>64-bit hash</span>
-              <span>1.0.2.1 RVA</span>
+              <span>RVA</span>
             </div>
 
             <!-- Paginated Native Rows -->
@@ -389,15 +317,12 @@
     </section>
 
     <!-- Vehicles, Weapons & Leonida 2D Map Section -->
-    <section class="section assets-section" id="assets">
+    <section hidden class="section assets-section" id="assets">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">Game data and coordinates &middot; build 1.0.2.1</span>
-            <h2>Vehicles, weapons and the Leonida map</h2>
-            <p class="section-desc">
-              Search <strong>329</strong> base vehicle models (402 trainer spawn presets with Police/Service/Military variants) by their 64-bit <code>MurmurHash3_x64_128</code> model keys and <strong>117</strong> weapons by their verified 32-bit keys, and plot all <strong>27</strong> binary-verified Leonida landmarks on a coordinate map.
-            </p>
+            <h2>Assets &amp; map</h2>
+            <p class="section-desc">Look up <strong id="stat-vehicles">329</strong> vehicles and <strong id="stat-weapons">117</strong> weapons by name or hash, or explore <strong id="stat-landmarks">27</strong> landmarks on the Leonida map.</p>
           </div>
         </div>
 
@@ -542,15 +467,12 @@
     </section>
 
     <!-- ECS Component Explorer Section -->
-    <section class="section ecs-section" id="ecs">
+    <section hidden class="section ecs-section" id="ecs">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">RAGE entity component system &middot; build 1.0.2.1</span>
-            <h2>ECS component explorer</h2>
-            <p class="section-desc">
-              Inspect all <strong>159 fixed-domain</strong> components (<code>CVehicleECS</code>, <code>CPedECS</code>, <code>CObjectECS</code>) and <strong>68 global polymorphic</strong> ECS IDs, with getter RVAs, visitor dispatchers, <strong>2,261</strong> touching natives and <strong>2,100</strong> observed struct field offsets.
-            </p>
+            <h2>ECS explorer</h2>
+            <p class="section-desc">Inspect <strong id="stat-ecs-total">227</strong> components across vehicle, ped, object and global domains. Trace native calls, getter addresses and field offsets.</p>
           </div>
         </div>
 
@@ -651,15 +573,12 @@
     </section>
 
     <!-- 1.0.2.1 World & Systems Explorer Section -->
-    <section class="section world-section" id="world-systems">
+    <section hidden class="section world-section" id="world-systems">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">17 binary datasets &middot; 12 domains &middot; build 1.0.2.1</span>
-            <h2>World and systems reference</h2>
-            <p class="section-desc">
-              All <strong>17</strong> binary-verified <code>1.0.2.1</code> reverse-engineering datasets, covering <strong>12</strong> domains and <strong>991</strong> deep-disassembled natives, from the <strong>6-star</strong> <code>LAW::</code> wanted system to <code>CAMERA::</code> in radians and <code>MM3-64</code> streaming hashes. Pick a dataset to search its enums, hashes, struct offsets and natives.
-            </p>
+            <h2>World &amp; systems</h2>
+            <p class="section-desc">Explore <strong id="stat-ws-deep">991</strong> audited natives across <strong id="stat-ws-datasets">17</strong> datasets. Choose a system to look up its enums, hashes and struct offsets.</p>
           </div>
         </div>
 
@@ -1351,15 +1270,12 @@
     </section>
 
     <!-- Showcase Gallery -->
-    <section class="section showcase-section" id="showcase">
+    <section hidden class="section showcase-section" id="showcase">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">Clean-room first-party trainer</span>
             <h2>VISE Menu</h2>
-            <p class="section-desc">
-              A trainer built only on the public VISE <code>C ABI 1.6</code> (plus plugin <code>menu_ext</code> ABI 1.2) and binary-verified <code>1.0.2.1</code> hashes: DX12/D3D11 overlay with 5 palettes, <strong>402</strong> vehicle spawn presets (329 base models + 73 Police/Service/Military variants), persistent <strong>My Garage</strong> &amp; <strong>Saved Prop Sets</strong>, <strong>117</strong> weapons and loadouts, <strong>266</strong> Story Flow nodes (<strong>220</strong> named missions), <strong>Save Protection</strong>, <strong>2,319</strong> categorized peds, <strong>6,311</strong> wardrobe items, <strong>27</strong> Leonida teleports, DualSense SDL3 prompts, and 6-DoF cinematic freecam. <code>vise-mnk.asi</code> adds PC mouse and keyboard controls, and <code>vise-vfs.asi</code> loose-file and stream modding. Click an image to see it full size.
-            </p>
+            <p class="section-desc">The built-in trainer includes 402 vehicle presets, 117 weapons, saved garages, mission controls and a cinematic free camera. Select a preview to view it full size.</p>
           </div>
         </div>
 
@@ -1398,34 +1314,31 @@
     </section>
 
     <!-- Quick Start Tabs -->
-    <section class="section quickstart-section" id="quickstart">
+    <section hidden class="section quickstart-section" id="quickstart">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">Install, script, build</span>
-            <h2>Quick start and SDK</h2>
-            <p class="section-desc">
-              Install and diagnose VISE with <code>vise-manage.py doctor</code>, write C++20 ABI 1.6 plugins (hooks, pause menu, fibers, 2D HUD, keyboard, events), drop in or recompile ViceHook 0.9.1 / ScriptHook-VI <code>.asi</code> mods, or hot-reload sandboxed Luau scripts with <code>ui_kit</code>, <code>vise.perf</code>, <code>entity_meta</code>, and live RGBA8 canvases.
-            </p>
+            <h2>Quick start</h2>
+            <p class="section-desc">Build offline, single-player GTA VI mods with C11, C++20 and Luau on Windows and Linux.</p>
           </div>
         </div>
 
         <div class="tabs-shell">
           <div class="tab-list" role="tablist" aria-label="Quick start guides">
             <button class="tab-btn active" role="tab" aria-selected="true" aria-controls="panel-cli" id="tab-cli" data-tab="cli" type="button">
-              CLI &amp; doctor (vise-manage)
+              Install &amp; diagnose
             </button>
             <button class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-cpp" id="tab-cpp" data-tab="cpp" type="button">
-              C++20 SDK (ABI 1.6 &amp; vise_game)
+              C++20 SDK
             </button>
             <button class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-compat" id="tab-compat" data-tab="compat" type="button">
               ViceHook &amp; SHVI Compat
             </button>
             <button class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-luau" id="tab-luau" data-tab="luau" type="button">
-              Luau APIs (ui_kit / perf / canvases)
+              Luau
             </button>
             <button class="tab-btn" role="tab" aria-selected="false" aria-controls="panel-build" id="tab-build" data-tab="build" type="button">
-              Build from source (Win / Linux)
+              Build from source
             </button>
           </div>
 
@@ -1747,11 +1660,10 @@ VISE_ROOT_DIR="$PWD/vise-runtime" \
     </section>
 
     <!-- Open-Source Credits -->
-    <section class="section credits-section" id="credits">
+    <section hidden class="section credits-section" id="credits">
       <div class="container">
         <div class="section-header">
           <div>
-            <span class="section-kicker">Community and open source</span>
             <h2>Credits</h2>
             <p class="section-desc">
               VISE builds on work from the open-source RAGE reverse-engineering and modding community.
@@ -1860,11 +1772,11 @@ VISE_ROOT_DIR="$PWD/vise-runtime" \
     </section>
   </main>
 
-  <a class="to-top" id="to-top" href="#top" aria-label="Back to top" title="Back to top" aria-hidden="true" tabindex="-1" inert>
+  <button class="to-top" id="to-top" type="button" aria-label="Back to top" title="Back to top" aria-hidden="true" tabindex="-1" inert>
     <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m5 12 7-7 7 7"/><path d="M12 19V5"/></svg>
-  </a>
+  </button>
 
-  <footer class="footer">
+  <footer class="footer" hidden>
     <div class="container footer-inner">
       <div>
         <strong>VISE — VI Script Extender</strong>
@@ -1876,27 +1788,42 @@ VISE_ROOT_DIR="$PWD/vise-runtime" \
         </p>
       </div>
       <div class="footer-links">
+        <strong>Project</strong>
         <a href="https://github.com/letilav0/VISE" target="_blank" rel="noopener noreferrer">Repository</a>
         <a href="https://github.com/letilav0/VISE/releases/latest" target="_blank" rel="noopener noreferrer">Latest release</a>
         <a href="https://fluxer.gg/qVj9nZUv" target="_blank" rel="noopener noreferrer">Fluxer community</a>
-        <a href="https://github.com/letilav0/VISE/blob/main/docs/abi.md" target="_blank" rel="noopener noreferrer">C ABI 1.6</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/live-verification.md" target="_blank" rel="noopener noreferrer">Live verification</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/story-flow.md" target="_blank" rel="noopener noreferrer">Story flow</a>
+      </div>
+      <div class="footer-links">
+        <strong>Development</strong>
+        <a href="https://github.com/letilav0/VISE/blob/main/docs/abi.md" target="_blank" rel="noopener noreferrer">C ABI</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/compat-layer.md" target="_blank" rel="noopener noreferrer">Compat layer</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/modder-dx.md" target="_blank" rel="noopener noreferrer">Modder DX</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/ui/kit.md" target="_blank" rel="noopener noreferrer">UI kit</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/ui/README.md" target="_blank" rel="noopener noreferrer">Native GameUI</a>
         <a href="https://github.com/letilav0/VISE/blob/main/examples/README.md" target="_blank" rel="noopener noreferrer">Examples</a>
+        <a href="https://github.com/letilav0/VISE/blob/main/docs/ragetools-diff-report.md" target="_blank" rel="noopener noreferrer">ABI diff report</a>
+      </div>
+      <div class="footer-links">
+        <strong>Guides</strong>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/modding-guide.md" target="_blank" rel="noopener noreferrer">Modding guide</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/luau-cookbook.md" target="_blank" rel="noopener noreferrer">Luau cookbook</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/mnk-controls.md" target="_blank" rel="noopener noreferrer">MnK controls</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/vfs-modding-guide.md" target="_blank" rel="noopener noreferrer">VFS guide</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/launcher-integration.md" target="_blank" rel="noopener noreferrer">Launcher API</a>
-        <a href="https://github.com/letilav0/VISE/blob/main/docs/ragetools-diff-report.md" target="_blank" rel="noopener noreferrer">ABI diff report</a>
         <a href="https://github.com/letilav0/VISE/blob/main/docs/linux-runner-guide.md" target="_blank" rel="noopener noreferrer">Linux guide</a>
       </div>
     </div>
   </footer>
+
+  <nav class="hud-prompts" aria-label="Shortcuts">
+    <button id="theme-toggle" type="button" aria-keyshortcuts="t" title="Switch between Vice Dusk and Midnight">Theme <span class="sr-only" id="theme-label">Vice Dusk</span><kbd>T</kbd></button>
+    <button id="hud-search" type="button" aria-keyshortcuts="/" title="Search the native database">Search <kbd>/</kbd></button>
+    <span class="move-hint">Navigate <kbd>↑</kbd><kbd>↓</kbd></span>
+    <button id="hud-select" type="button" aria-keyshortcuts="Enter">Select <kbd>Enter</kbd></button>
+    <a id="hud-back" href="#overview" aria-keyshortcuts="Escape" hidden>Back <kbd>Esc</kbd></a>
+  </nav>
 
   <!-- Lightbox Modal -->
   <div id="lightbox" class="lightbox hidden" role="dialog" aria-modal="true" aria-label="Image preview">

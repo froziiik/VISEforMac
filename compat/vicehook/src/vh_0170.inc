@@ -2,6 +2,8 @@
 namespace {
 void registry_tick() noexcept;
 void registry_cleanup(HMODULE owner) noexcept;
+void extended020_cleanup(HMODULE owner) noexcept;
+int extended020_feature(const char* name) noexcept;
 
 struct LabelOverride {
     std::string text;
@@ -114,6 +116,7 @@ void extended_tick() noexcept
 void extended_cleanup(HMODULE owner) noexcept
 {
     registry_cleanup(owner);
+    extended020_cleanup(owner);
     vise::compat::audio_cleanup(owner);
     try {
         auto& state = extended_state();
@@ -162,7 +165,6 @@ int extended_feature(const char* name) noexcept
         {"hudSubtitle", 0x5649534553554231ull}, {"hudSubtitleClear", 0x5649534553554230ull},
         {"timecycleSet", vise::natives::GRAPHICS::_SET_TIMECYCLE_MODIFIER_BY_HASH},
         {"timecycleClear", vise::natives::GRAPHICS::CLEAR_TIMECYCLE_MODIFIER},
-        {"moneyAdd", vise::core::cash_native_hash},
     };
     for (const auto& feature : native_features)
         if (!std::strcmp(name, feature.name)) return nativeExists(feature.hash) ? 1 : 0;
@@ -182,6 +184,12 @@ int extended_feature(const char* name) noexcept
         vise_gameui_api_v1 api{};
         return ui_api(api) && VH_UI_HAS(api, prompt_show_for) && api.available ? 1 : 0;
     }
+    if (!std::strcmp(name, "moneyGet"))
+        return nativeExists(vise::core::cash_native_hash) || nativeExists(vise::core::bank_balance_native_hash) ? 1 : 0;
+    if (!std::strcmp(name, "moneyAdd"))
+        return nativeExists(vise::core::cash_native_hash) || nativeExists(vise::core::bank_credit_native_hash) ? 1 : 0;
+    if (const int ext020 = extended020_feature(name); ext020 != -2)
+        return ext020;
     return -2;
 }
 int game_picture_texture(const char* name)
@@ -417,3 +425,5 @@ VH_API BOOL mapMarkerScale(int id, float scale)
 #include "vh_registry.inc"
 
 #include "vh_platform.inc"
+
+#include "vh_0200.inc"

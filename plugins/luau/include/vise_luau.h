@@ -19,7 +19,9 @@ typedef vise_status_t (VISE_CALL *vise_luau_queue_source_fn)(vise_str_view_t sou
     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_queue_source
 
 /* Select one trusted, absolute UTF-8 directory on the host thread before
- * queueing source. Watches regular direct .luau children in filename order. */
+ * queueing source. Watches regular direct .luau children in filename order.
+ * One-folder packages are discovered once as <directory>/../packages/<id>/vise.mod.json;
+ * packages/.disabled is skipped and each package contributes exactly one entry. */
 typedef vise_status_t (VISE_CALL *vise_luau_watch_directory_fn)(vise_str_view_t directory);
 
 #define VISE_LUAU_WATCH_DIRECTORY \
@@ -198,6 +200,23 @@ typedef struct vise_luau_ui_bridge_v1 {
         float a,
         float rounding,
         float thickness);
+
+    /* One UV rectangle of the static game atlas. The host uploads that picture
+     * once. Check size >= offsetof(field) + sizeof(field) before calling. */
+    int (VISE_CALL *draw_game_atlas)(
+        void *ctx,
+        float x,
+        float y,
+        float w,
+        float h,
+        float u0,
+        float v0,
+        float u1,
+        float v1,
+        float r,
+        float g,
+        float b,
+        float a);
 } vise_luau_ui_bridge_v1;
 
 /* Bind or clear the optional host UI bridge. Passing NULL clears the bridge.
